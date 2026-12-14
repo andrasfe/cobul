@@ -1,0 +1,5 @@
+# cobul: local build and install trees
+/build/
+/_inst/
+__pycache__/
+.pytest_cache/
