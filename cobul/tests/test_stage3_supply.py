@@ -5,9 +5,9 @@ import subprocess
 import pytest
 
 from cobulctl import CobulError, Controller
-from common import (CARDDEMO_DIR, FORK_COBC, STOCK_COBC, build_cobul,
-                    carddemo_includes, clean_env, compile_prog, dir_files,
-                    own_program, read_trace, run)
+from common import (STOCK_COBC, build_cobul, carddemo_env, carddemo_setup,
+                    clean_env, compile_prog, dir_files, own_program,
+                    read_trace, run)
 
 
 def start(ctl, exe, cwd, env=None):
@@ -217,71 +217,7 @@ def test_supply_call_results(tmp_path):
 
 @pytest.fixture(scope="module")
 def cbact01c(tmp_path_factory):
-    """CBACT01C built with stock and with cobul, its indexed input file
-    loaded from CardDemo's sample data, and a stand-in for the assembler
-    routine it calls."""
-    d = tmp_path_factory.mktemp("cbact01c")
-    src = CARDDEMO_DIR / "cbl" / "CBACT01C.cbl"
-    data = CARDDEMO_DIR / "data" / "ASCII" / "acctdata.txt"
-    loader = compile_prog(STOCK_COBC, own_program("LOADACCT"), d)
-    compile_prog(STOCK_COBC, own_program("COBDATFT"), d, exe=False)
-    r = run([loader], cwd=d, env=clean_env({"DD_INFILE": str(data),
-                                            "DD_ACCTFILE": str(d / "acct.idx")}))
-    assert r.out == b"LOADED 00050\n"
-    stock = compile_prog(STOCK_COBC, src, d / "stock",
-                         includes=carddemo_includes())
-    fork = compile_prog(FORK_COBC, src, d / "fork", flags=["-fcobul"],
-                        includes=carddemo_includes())
-    return {"dir": d, "stock": stock, "fork": fork,
-            "records": data.read_text().splitlines()}
-
-
-def carddemo_env(cb, rundir, extra=None):
-    rundir.mkdir(parents=True, exist_ok=True)
-    env = {"DD_ACCTFILE": str(cb["dir"] / "acct.idx"),
-           "DD_OUTFILE": str(rundir / "out.dat"),
-           "DD_ARRYFILE": str(rundir / "arry.dat"),
-           "DD_VBRCFILE": str(rundir / "vbrc.dat"),
-           "COB_LIBRARY_PATH": str(cb["dir"])}
-    env.update(extra or {})
-    return clean_env(env)
-
-
-def test_carddemo_real_run_matches_stock(cbact01c, tmp_path):
-    """T2 on a realistic program with files: CBACT01C reads its indexed
-    file and writes three files, the same under stock and under cobul
-    (plain, traced, and under a controller)."""
-    cb = cbact01c
-    want = run([cb["stock"]], cwd=tmp_path,
-               env=carddemo_env(cb, tmp_path / "s"))
-    assert want.rc == 0 and want.out.count(b"\n") == 752
-    want_files = dir_files(tmp_path / "s")
-    assert len(want_files) == 3
-
-    got = run([cb["fork"]], cwd=tmp_path, env=carddemo_env(cb, tmp_path / "f1"))
-    assert (got.rc, got.out, got.err) == (want.rc, want.out, want.err)
-    assert dir_files(tmp_path / "f1") == want_files
-
-    trace = tmp_path / "trace.jsonl"
-    got = run([cb["fork"]], cwd=tmp_path,
-              env=carddemo_env(cb, tmp_path / "f2",
-                               {"COBUL_TRACE": str(trace)}))
-    assert (got.rc, got.out, got.err) == (want.rc, want.out, want.err)
-    assert dir_files(tmp_path / "f2") == want_files
-    events = read_trace(trace)
-    reads = [e for e in events if e.get("stmt") == "READ"]
-    assert len(reads) == 51 and reads[-1]["status"] == "10"
-    assert reads[0]["record"] == cb["records"][0]
-
-    with Controller() as ctl:
-        s = ctl.start([cb["fork"]], cwd=tmp_path,
-                      env=carddemo_env(cb, tmp_path / "f3"),
-                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        stops = s.run()
-        out, err = s.proc.communicate()
-    assert (s.proc.returncode, out, err) == (want.rc, want.out, want.err)
-    assert dir_files(tmp_path / "f3") == want_files
-    assert stops == [e for e in events if e["ev"] != "external"]
+    return carddemo_setup("CBACT01C", tmp_path_factory.mktemp("cbact01c"))
 
 
 def test_carddemo_with_every_file_operation_supplied(cbact01c, tmp_path):
@@ -324,10 +260,10 @@ def test_carddemo_with_every_file_operation_supplied(cbact01c, tmp_path):
     assert err == b""                       # no file was open at the end
     assert list((tmp_path / "empty").iterdir()) == []
     real = dir_files(tmp_path / "s")
-    assert written["OUT-FILE"] == real["out.dat"]
-    assert written["ARRY-FILE"] == real["arry.dat"]
+    assert written["OUT-FILE"] == real["outfile.dat"]
+    assert written["ARRY-FILE"] == real["arryfile.dat"]
     # the variable-length file holds each record after a 4-byte header
-    blob, pos = real["vbrc.dat"], 0
+    blob, pos = real["vbrcfile.dat"], 0
     for rec in written["VBRC-FILE"]:
         size = int.from_bytes(blob[pos:pos + 2], "big")
         assert blob[pos + 4:pos + 4 + size] == rec[:size]

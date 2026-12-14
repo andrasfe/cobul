@@ -370,7 +370,7 @@ COB_LIBRARY_PATH=build  ./CICSRUN COSGN00C        # under a controller
 ## Tests
 
 ```
-cd cobul/tests && pytest -q        # about five minutes, 1068 tests
+cd cobul/tests && pytest -q        # about five minutes, 1075 tests
 python3 memcheck.py                # macOS: the runtime under Guard Malloc
 python3 bench.py                   # speed
 ```
@@ -388,7 +388,21 @@ python3 bench.py                   # speed
 | `test_stage2_rerun.py` | stage 2: its three tests on 71 programs, and the rules for copies |
 | `test_stage5_cics.py` | stage 5: the 17 CardDemo CICS programs compile; `COSGN00C` under a controller playing CICS |
 | `test_stage4_decisions.py` | stage 4: outcomes and parts against clang's branch counts, on 76 programs |
-| `test_stage3_supply.py` | stage 3: feeding a real file's records; `CBACT01C` run for real (T2) and with everything supplied |
+| `test_stage3_supply.py` | stage 3: feeding a real file's records; `CBACT01C` with everything supplied |
+| `test_carddemo_runs.py` | T2 on four CardDemo batch programs run for real, with their indexed input loaded from the sample data |
+
+What is run of spec section 10:
+
+- **Small programs (58) and control flow (13)**: every test.
+- **CardDemo batch (11)**: all are compiled and checked for T1 and T5.
+  `CBACT01C`, `CBACT02C`, `CBACT03C` and `CBCUS01C` are also run (T2): each
+  reads one indexed file, which the tests load from `app/data/ASCII`; for
+  `CBACT01C` a stand-in replaces the assembler routine `COBDATFT`. The other
+  seven need several files and the JCL's set-up (`CBACT04C`, `CBTRN01C`,
+  `CBTRN02C`, `CBTRN03C`), are subprograms (`CBSTM03B`, `CSUTLDTC`) or wait
+  on an assembler routine (`COBSWAIT`); they are not run.
+- **Specter samples (3)**: not used. Comparing with Specter is the tools'
+  side.
 
 The programs of spec section 10 are read from where the spec says they are;
 `tests/common.py` names the environment variables that override the places.
@@ -427,6 +441,29 @@ What the code does today, until they are decided:
 5. **Java side**: not decided here. Paragraphs are identified by name and,
    in the field table file, by id and line; decisions by id and line.
 6. **Running a paragraph the program has not reached**: not built.
+
+## The spec's notes for the implementer (section 13)
+
+Read against the compiler source, as M0 asks:
+
+- **Paragraph starts have a hook**: yes, `output_section_info` in
+  `cobc/codegen.c`. cobul's call sits a little earlier, right after the
+  paragraph's label, and does not depend on the trace flags.
+- **How `PERFORM` works**: as described. One addition: with `-std=ibm` the
+  return block searches the whole frame stack (`perform-osvs`), so one return
+  can close several open `PERFORM`s. The generated code therefore passes the
+  frame depth to the runtime at each `PERFORM` and return, and the runtime
+  keeps no count of its own.
+- **Telling the kinds apart**: as described. An altered `GO TO` is not the
+  `GO TO` statement at all but a `switch` at the start of its paragraph; that
+  is where `altered: true` comes from.
+- **A walk over all fields exists** (`output_display_fields`): cobul has its
+  own walk, because it needs every item, also unreferenced ones, and their
+  88-levels.
+- **External operations are single runtime calls**: yes; the compiler emits
+  them from `cobc/typeck.c` and cobul wraps them by function name when the
+  statement is generated.
+- **Hooks go after the paragraph's label**: yes.
 
 ## How it is built
 

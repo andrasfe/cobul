@@ -223,3 +223,101 @@ def own_program(name: str) -> Path:
 def build_cobul(src: Path, outdir: Path, flags=(), includes=()) -> Path:
     return compile_prog(FORK_COBC, src, outdir, flags=["-fcobul", *flags],
                         includes=includes)
+
+
+# --------------------------------------------- CardDemo programs that run
+
+# The batch programs that can be run as they are: each reads one indexed
+# file, loaded here from CardDemo's sample data.
+#   program: (DD name of the input, data file, record length, key length,
+#             DD names of its output files)
+CARDDEMO_RUNS = {
+    "CBACT01C": ("ACCTFILE", "acctdata.txt", 300, 11,
+                 ["OUTFILE", "ARRYFILE", "VBRCFILE"]),
+    "CBACT02C": ("CARDFILE", "carddata.txt", 150, 16, []),
+    "CBACT03C": ("XREFFILE", "cardxref.txt", 50, 16, []),
+    "CBCUS01C": ("CUSTFILE", "custdata.txt", 500, 9, []),
+}
+
+_LOADER = """\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. LOADIDX.
+      * Loads lines of text into an indexed file keyed on their start.
+       ENVIRONMENT DIVISION.
+       INPUT-OUTPUT SECTION.
+       FILE-CONTROL.
+           SELECT IN-FILE ASSIGN TO INFILE
+               ORGANIZATION IS LINE SEQUENTIAL
+               FILE STATUS IS WS-IN-STATUS.
+           SELECT OUT-FILE ASSIGN TO OUTFILE
+               ORGANIZATION IS INDEXED
+               ACCESS MODE IS SEQUENTIAL
+               RECORD KEY IS OUT-KEY
+               FILE STATUS IS WS-OUT-STATUS.
+       DATA DIVISION.
+       FILE SECTION.
+       FD  IN-FILE.
+       01  IN-REC           PIC X({reclen}).
+       FD  OUT-FILE.
+       01  OUT-REC.
+           05  OUT-KEY      PIC X({keylen}).
+           05  FILLER       PIC X({rest}).
+       WORKING-STORAGE SECTION.
+       01  WS-IN-STATUS     PIC XX.
+       01  WS-OUT-STATUS    PIC XX.
+       01  WS-COUNT         PIC 9(5) VALUE 0.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           OPEN INPUT IN-FILE
+           OPEN OUTPUT OUT-FILE
+           PERFORM UNTIL WS-IN-STATUS NOT = '00'
+               READ IN-FILE
+                   NOT AT END
+                       MOVE IN-REC TO OUT-REC
+                       WRITE OUT-REC
+                       ADD 1 TO WS-COUNT
+               END-READ
+           END-PERFORM
+           CLOSE IN-FILE OUT-FILE
+           DISPLAY 'LOADED ' WS-COUNT
+           STOP RUN.
+"""
+
+
+def carddemo_setup(name: str, d: Path) -> dict:
+    """Build one runnable CardDemo batch program with stock and with
+    cobul, and load its indexed input file.  Returns what a test needs."""
+    dd, data_name, reclen, keylen, outputs = CARDDEMO_RUNS[name]
+    d.mkdir(parents=True, exist_ok=True)
+    data = CARDDEMO_DIR / "data" / "ASCII" / data_name
+    src = d / "LOADIDX.cbl"
+    src.write_text(_LOADER.format(reclen=reclen, keylen=keylen,
+                                  rest=reclen - keylen))
+    loader = compile_prog(STOCK_COBC, src, d)
+    index = d / "input.idx"
+    r = run([loader], cwd=d, env=clean_env({"DD_INFILE": str(data),
+                                            "DD_OUTFILE": str(index)}))
+    records = [line.ljust(reclen) for line in data.read_text().splitlines()]
+    assert r.out == b"LOADED %05d\n" % len(records), r.err
+    # a stand-in for the assembler routine CBACT01C calls
+    compile_prog(STOCK_COBC, own_program("COBDATFT"), d, exe=False)
+    prog = [p for p in carddemo_programs() if p.stem == name][0]
+    return {
+        "name": name, "dir": d, "dd": dd, "index": index,
+        "outputs": outputs, "records": records,
+        "stock": compile_prog(STOCK_COBC, prog, d / "stock",
+                              includes=carddemo_includes()),
+        "fork": compile_prog(FORK_COBC, prog, d / "fork", flags=["-fcobul"],
+                             includes=carddemo_includes()),
+    }
+
+
+def carddemo_env(cb: dict, rundir: Path, extra: dict | None = None) -> dict:
+    """The environment of one run: where its files are."""
+    rundir.mkdir(parents=True, exist_ok=True)
+    env = {"DD_" + cb["dd"]: str(cb["index"]),
+           "COB_LIBRARY_PATH": str(cb["dir"])}
+    for dd in cb["outputs"]:
+        env["DD_" + dd] = str(rundir / (dd.lower() + ".dat"))
+    env.update(extra or {})
+    return clean_env(env)
