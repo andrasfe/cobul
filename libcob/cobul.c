@@ -67,6 +67,14 @@
 #define EV_BOUNDARY		0x02
 #define EV_PROG_EXIT		0x04
 #define EV_EXTERNAL		0x08
+#define EV_PENDING		0x10	/* before an external operation */
+
+/* what kind of external operation a pending stop is about */
+#define PEND_NONE		0
+#define PEND_FILE		1
+#define PEND_CALL		2
+#define PEND_CALL_HANDLED	3	/* CALL with ON EXCEPTION */
+#define PEND_ACCEPT		4
 
 /* boundary kinds */
 #define K_NONE			0
@@ -114,6 +122,8 @@ struct act {
 	int		at_entry;	/* no paragraph started yet */
 	struct pframe	*frames;
 	int		frames_alloc;
+	int		supplied;	/* the operation's result was supplied */
+	int		supplied_rc;
 	/* CALL in progress */
 	int		call_pending;
 	int		call_entered;
@@ -179,6 +189,8 @@ static struct {
 	int		fin_level;
 	int		fin_depth;
 	int		fin_by_perform;
+	/* stage 3: the result the controller supplied at a pending stop */
+	struct jv	*supply;
 	FILE		*trace;
 	int		trace_state;	/* COBUL_TRACE_STATE=changes */
 	int		fd;		/* controller socket, -1: none */
@@ -198,7 +210,7 @@ static struct {
 	size_t		rcap;
 } g = { 0, 0, 0, 0, 0,
 	0, 0, 0, 0, 0, NULL, 0, 0, 0, 0, 0, 0, 0, 0,
-	NULL, 0, -1, 0, 0, 0, 0,
+	NULL, NULL, 0, -1, 0, 0, 0, 0,
 	EV_PROG_ENTER | EV_BOUNDARY | EV_PROG_EXIT, NULL, 0, 0, NULL,
 	NULL, 0, 0 };
 
@@ -1753,6 +1765,8 @@ cmd_stops (const struct jv *cmd)
 				mask |= EV_PROG_EXIT;
 			} else if (!strcmp (s, "external")) {
 				mask |= EV_EXTERNAL;
+			} else if (!strcmp (s, "external_pending")) {
+				mask |= EV_PENDING;
 			} else {
 				return "unknown event type";
 			}
@@ -2408,14 +2422,60 @@ static const char *cmd_drop_mark (const struct jv *cmd)
 
 /* Waits for the controller at a stop and serves its commands until
    one resumes the program. */
+static const char *
+check_supply (const struct jv *cmd, const int pending)
+{
+	const char	*status = j_str (cmd, "status");
+	const struct jv	*v;
+
+	switch (pending) {
+	case PEND_FILE:
+		if (!status || strlen (status) != 2
+		 || !isdigit ((unsigned char)status[0])
+		 || !isdigit ((unsigned char)status[1])) {
+			return "a file operation is supplied with status: "
+			       "two digits, as in \"00\" or \"10\"";
+		}
+		v = j_get (cmd, "record");
+		if (v && v->t != J_STR) {
+			return "record must be a string";
+		}
+		return NULL;
+	case PEND_CALL:
+		if (j_bool (cmd, "exception")) {
+			return "this CALL has no ON EXCEPTION: a failure cannot "
+			       "be supplied";
+		}
+		/* Fall through */
+	case PEND_CALL_HANDLED:
+		v = j_get (cmd, "args");
+		if (v && v->t != J_ARR) {
+			return "args must be a list";
+		}
+		return NULL;
+	case PEND_ACCEPT:
+		v = j_get (cmd, "value");
+		if (!v || (v->t != J_STR && v->t != J_NUM)) {
+			return "an ACCEPT is supplied with value";
+		}
+		return NULL;
+	default:
+		return "supply is only for an external_pending stop";
+	}
+}
+
+/* pending: PEND_xxx when this is the stop before an external operation.
+   Such a stop does not end a run_to or finish that is under way. */
 static void
-do_stop (const struct sb *ev)
+do_stop (const struct sb *ev, const int pending)
 {
 	struct sb	b = { NULL, 0, 0 };
 
-	free (g.run_to);
-	g.run_to = NULL;
-	g.fin_on = 0;
+	if (!pending) {
+		free (g.run_to);
+		g.run_to = NULL;
+		g.fin_on = 0;
+	}
 	flush_all ();
 again:
 	b.n = 0;
@@ -2441,18 +2501,31 @@ again:
 		reply_ok (&b, cmd);
 		if (!strcmp (name, "continue")) {
 			resume = 1;
+		} else if (!strcmp (name, "supply")) {
+			err = check_supply (cmd, pending);
+			if (!err) {
+				/* kept for the operation that is waiting */
+				sb_putc (&b, '}');
+				ctl_send_sb (&b);
+				g.supply = cmd;
+				break;
+			}
 		} else if (!strcmp (name, "run_to")) {
 			const char *para = j_str (cmd, "para");
 			if (!para) {
 				err = "run_to needs para";
 			} else {
+				free (g.run_to);
 				g.run_to = xstrdup (para);
+				g.fin_on = 0;
 				resume = 1;
 			}
 		} else if (!strcmp (name, "finish")) {
 			if (g.ls_type == EV_PROG_EXIT) {
 				err = "the program is ending: nothing to finish";
 			} else {
+				free (g.run_to);
+				g.run_to = NULL;
 				g.fin_on = 1;
 				g.fin_level = g.ls_level;
 				g.fin_depth = g.ls_depth;
@@ -2554,7 +2627,7 @@ ev_emit (struct sb *b, const unsigned int type, const int kind,
 		g.ls_kind = kind;
 		g.ls_level = level;
 		g.ls_depth = depth;
-		do_stop (b);
+		do_stop (b, PEND_NONE);
 	}
 }
 
@@ -2989,30 +3062,127 @@ ev_at (struct sb *b, const struct act *a)
 	ev_loc (b, "at", a->p, a->cur_para, a->p->stmt);
 }
 
+/* Is the controller to be asked before external operations? */
+static int
+pending_wanted (void)
+{
+	return g.fd >= 0 && !g.dead && (g.stop_mask & EV_PENDING);
+}
+
+/* {"ev":"external_pending","prog":..,"src":..,"op":"..","at":{..}
+   It has no seq: it is not an event of the trace, only a stop. */
+static void
+pending_begin (struct sb *b, const struct act *a, const char *op)
+{
+	b->n = 0;
+	sb_put (b, "{\"ev\":\"external_pending\",\"prog\":");
+	sb_json_str (b, a->p->prog_id);
+	sb_put (b, ",\"src\":");
+	sb_json_str (b, base_name (a->p->nsources ? a->p->sources[0] : NULL));
+	sb_printf (b, ",\"op\":\"%s\"", op);
+	ev_at (b, a);
+}
+
+/* Stops before an external operation.  Returns what the controller
+   supplied, or NULL when the operation is to happen. */
+static struct jv *
+pending_stop (struct sb *b, const struct act *a, const int kind)
+{
+	sb_putc (b, '}');
+	g.supply = NULL;
+	g.ls_type = EV_PENDING;
+	g.ls_kind = K_NONE;
+	g.ls_level = (int)(a - acts) + 1;
+	g.ls_depth = a->depth;
+	do_stop (b, kind);
+	return g.supply;
+}
+
+/* bytes of a supplied value: "hex" or the string itself */
+static unsigned char *
+supplied_bytes (const struct jv *v, size_t *len)
+{
+	unsigned char	*out;
+
+	if (!v || v->t != J_STR) {
+		return NULL;
+	}
+	out = xmalloc (v->len + 1);
+	memcpy (out, v->s, v->len);
+	*len = v->len;
+	return out;
+}
+
+/* In a copy a real file operation would disturb the original run, which
+   shares the open files: the copy ends instead. */
+static void
+copy_blocked_io (void)
+{
+	while (nacts) {
+		struct act *a = top_act ();
+		emit_prog_exit (a, HOW_BLOCKED_IO, return_code_of (a->p));
+		act_pop ();
+	}
+	copy_exit (0);
+}
+
 /* Before a file statement.  Returns 1 when the operation must not
-   really be done because its result was supplied (stage 3).  In a copy
-   a real file operation would disturb the original run, which shares
-   the open files: the copy ends instead, unless it was started with
-   allow_io. */
+   really be done because the controller supplied its result: the file
+   status and, for a READ, the record. */
 int
 cob_cobul_file_pre (cob_cobul_prog *p, cob_file *f, const int op,
 		    cob_field *fnstatus)
 {
 	struct act	*a = find_act (p);
 
-	(void)f;
-	(void)op;
-	(void)fnstatus;
-	if (g.dead || !a) {
+	if (g.dead || !a || !f) {
 		return 0;
 	}
-	if (g.is_copy && !g.allow_io) {
-		while (nacts) {
-			a = top_act ();
-			emit_prog_exit (a, HOW_BLOCKED_IO, return_code_of (a->p));
-			act_pop ();
+	if (pending_wanted ()) {
+		struct sb	b = { NULL, 0, 0 };
+		struct jv	*sup;
+
+		pending_begin (&b, a, "file");
+		sb_put (&b, ",\"file\":");
+		sb_json_str (&b, f->select_name);
+		sb_printf (&b, ",\"stmt\":\"%s\"", file_ops[op]);
+		sup = pending_stop (&b, a, PEND_FILE);
+		sb_free (&b);
+		if (sup) {
+			const char	*status = j_str (sup, "status");
+			const int	st = (status[0] - '0') * 10 + (status[1] - '0');
+			size_t		len = 0;
+			unsigned char	*rec = supplied_bytes (j_get (sup, "record"), &len);
+
+			if (op == COB_COBUL_OP_READ && status[0] == '0'
+			 && rec && f->record && f->record->data) {
+				if (len > f->record_max) {
+					len = f->record_max;
+				}
+				memcpy (f->record->data, rec, len);
+				memset (f->record->data + len, ' ', f->record_max - len);
+				if (f->organization == COB_ORG_LINE_SEQUENTIAL
+				 || f->record_min != f->record_max) {
+					f->record->size = len;
+				} else {
+					f->record->size = f->record_max;
+				}
+				if (f->variable_record) {
+					cob_set_int (f->variable_record,
+						     (int)f->record->size);
+				}
+				f->flag_read_done = 1;
+			}
+			free (rec);
+			cob_cobul_save_status (f, fnstatus, st);
+			a->supplied = 1;
+			jv_free (sup);
+			g.supply = NULL;
+			return 1;
 		}
-		copy_exit (0);
+	}
+	if (g.is_copy && !g.allow_io) {
+		copy_blocked_io ();
 	}
 	return 0;
 }
@@ -3055,8 +3225,44 @@ cob_cobul_file (cob_cobul_prog *p, cob_file *f, const int op,
 			sb_json_bytes (&b, record->data, record->size);
 		}
 	}
+	if (a->supplied) {
+		a->supplied = 0;
+		sb_put (&b, ",\"supplied\":true");
+	}
 	ev_emit (&b, EV_EXTERNAL, K_NONE, NULL, (int)(a - acts) + 1, a->depth);
 	sb_free (&b);
+}
+
+/* Before an ACCEPT.  Returns 1 when the controller supplied the value. */
+int
+cob_cobul_accept_pre (cob_cobul_prog *p, cob_field *f, const char *source)
+{
+	struct act	*a = find_act (p);
+	struct sb	b = { NULL, 0, 0 };
+	struct jv	*sup;
+
+	if (g.dead || !a || !f || !pending_wanted ()) {
+		return 0;
+	}
+	pending_begin (&b, a, "accept");
+	sb_put (&b, ",\"source\":");
+	sb_json_str (&b, source);
+	sup = pending_stop (&b, a, PEND_ACCEPT);
+	sb_free (&b);
+	if (!sup) {
+		return 0;
+	}
+	if (f->data) {
+		const struct jv *v = j_get (sup, "value");
+		if (set_by_value (f, v->s, v->len)) {
+			/* not a number for a numeric item: store the text */
+			move_alnum (f, (const unsigned char *)v->s, v->len, 0);
+		}
+	}
+	a->supplied = 1;
+	jv_free (sup);
+	g.supply = NULL;
+	return 1;
 }
 
 /* After an ACCEPT */
@@ -3079,6 +3285,10 @@ cob_cobul_accept (cob_cobul_prog *p, cob_field *f, const char *source)
 		fmt_value_member (&b, f, 0);
 	} else {
 		sb_put (&b, "\"value\":null");
+	}
+	if (a->supplied) {
+		a->supplied = 0;
+		sb_put (&b, ",\"supplied\":true");
 	}
 	ev_emit (&b, EV_EXTERNAL, K_NONE, NULL, (int)(a - acts) + 1, a->depth);
 	sb_free (&b);
@@ -3104,10 +3314,12 @@ call_clear (struct act *a)
 }
 
 /* Before a CALL: remember the arguments as they are now.  The name is
-   a literal, or the content of a field. */
-void
+   a literal, or the content of a field.  flags: 1 when the CALL has ON
+   EXCEPTION.  Returns 0 when the CALL is to happen, 1 when the
+   controller supplied its result, 2 when it supplied a failure. */
+int
 cob_cobul_call_pre (cob_cobul_prog *p, const char *name, cob_field *name_field,
-		    const int nargs)
+		    const int nargs, const int flags)
 {
 	struct act	*a = find_act (p);
 	cob_global	*glob = cob_get_global_ptr ();
@@ -3115,7 +3327,7 @@ cob_cobul_call_pre (cob_cobul_prog *p, const char *name, cob_field *name_field,
 	int		i;
 
 	if (g.dead || !a) {
-		return;
+		return 0;
 	}
 	call_clear (a);
 	if (name) {
@@ -3135,22 +3347,81 @@ cob_cobul_call_pre (cob_cobul_prog *p, const char *name, cob_field *name_field,
 	a->call_pending = 1;
 	params = glob && glob->cob_current_module
 	       ? glob->cob_current_module->cob_procedure_params : NULL;
-	if (!params || nargs <= 0) {
-		return;
-	}
-	a->call_nargs = nargs;
-	a->call_fields = xmalloc (sizeof (cob_field *) * (size_t)nargs);
-	a->call_before = xmalloc (sizeof (char *) * (size_t)nargs);
-	for (i = 0; i < nargs; i++) {
-		struct sb	v = { NULL, 0, 0 };
-		a->call_fields[i] = params[i];
-		if (params[i]) {
-			(void)fmt_value (&v, params[i]);
-		} else {
-			sb_put (&v, "null");
+	if (params && nargs > 0) {
+		a->call_nargs = nargs;
+		a->call_fields = xmalloc (sizeof (cob_field *) * (size_t)nargs);
+		a->call_before = xmalloc (sizeof (char *) * (size_t)nargs);
+		for (i = 0; i < nargs; i++) {
+			struct sb	v = { NULL, 0, 0 };
+			a->call_fields[i] = params[i];
+			if (params[i]) {
+				(void)fmt_value (&v, params[i]);
+			} else {
+				sb_put (&v, "null");
+			}
+			a->call_before[i] = v.s;
 		}
-		a->call_before[i] = v.s;
 	}
+	if (pending_wanted ()) {
+		struct sb	b = { NULL, 0, 0 };
+		struct jv	*sup;
+
+		pending_begin (&b, a, "call");
+		sb_put (&b, ",\"name\":");
+		sb_json_str (&b, a->call_name);
+		sb_put (&b, ",\"args\":[");
+		for (i = 0; i < a->call_nargs; i++) {
+			if (i) {
+				sb_putc (&b, ',');
+			}
+			sb_put (&b, a->call_before[i]);
+		}
+		sb_putc (&b, ']');
+		sup = pending_stop (&b, a,
+				    (flags & 1) ? PEND_CALL_HANDLED : PEND_CALL);
+		sb_free (&b);
+		if (sup) {
+			const struct jv	*args = j_get (sup, "args");
+			const struct jv	*rc = j_get (sup, "return_code");
+			const int	failed = j_bool (sup, "exception");
+
+			/* the arguments as they should be afterwards */
+			for (i = 0; args && i < args->n && i < a->call_nargs; i++) {
+				const struct jv	*v = args->items[i];
+				cob_field	*f = a->call_fields[i];
+
+				if (!f || !f->data) {
+					continue;
+				}
+				if (v->t == J_STR || v->t == J_NUM) {
+					if (set_by_value (f, v->s, v->len)) {
+						move_alnum (f, (const unsigned char *)v->s,
+							    v->len, 0);
+					}
+				}
+			}
+			a->supplied_rc = rc && rc->t == J_NUM ? atoi (rc->s) : 0;
+			if (!failed && p->return_code >= 0) {
+				unsigned char *addr = field_addr (p, p->return_code, NULL);
+				if (addr) {
+					memcpy (addr, &a->supplied_rc, sizeof (int));
+				}
+			}
+			a->supplied = 1;
+			jv_free (sup);
+			g.supply = NULL;
+			return failed ? 2 : 1;
+		}
+	}
+	return 0;
+}
+
+/* RETURNING value of a CALL whose result was supplied */
+int
+cob_cobul_call_rc (cob_cobul_prog *p)
+{
+	const struct act *a = find_act (p);
+	return a ? a->supplied_rc : 0;
 }
 
 /* After a CALL.  No event when the program called was itself compiled
@@ -3192,6 +3463,10 @@ cob_cobul_call_post (cob_cobul_prog *p, const int failed)
 	sb_printf (&b, "],\"return_code\":%d", return_code_of (p));
 	if (failed) {
 		sb_put (&b, ",\"exception\":true");
+	}
+	if (a->supplied) {
+		a->supplied = 0;
+		sb_put (&b, ",\"supplied\":true");
 	}
 	call_clear (a);
 	ev_emit (&b, EV_EXTERNAL, K_NONE, NULL, (int)(a - acts) + 1, a->depth);

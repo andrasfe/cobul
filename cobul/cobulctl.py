@@ -180,6 +180,20 @@ class Session:
         self.stop = None
         self.close()
 
+    # ---- stage 3: supplying the result of an external operation
+
+    def supply(self, **result) -> dict | None:
+        """At an external_pending stop: give the operation's result instead
+        of letting it happen, and resume.  Returns the next stop.
+
+        * file:   status="00" and, for a READ, record="..."
+        * CALL:   args=[...] (None leaves an argument as it is),
+                  return_code=0, exception=True for a failure
+        * ACCEPT: value="..."
+        """
+        self.cmd("supply", **result)
+        return self._next_stop()
+
     def kill(self) -> None:
         """End the run now (exit status 97)."""
         try:

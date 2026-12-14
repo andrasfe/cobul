@@ -1404,6 +1404,14 @@ save_status (cob_file *f, cob_field *fnstatus, const int status)
 	}
 }
 
+/* cobul: store a file status the controller supplied in place of a
+   real operation, with the exception that goes with it */
+void
+cob_cobul_save_status (cob_file *f, cob_field *fnstatus, const int status)
+{
+	save_status (f, fnstatus, status);
+}
+
 /* Regular file */
 
 /* Translate errno status to COBOL status,

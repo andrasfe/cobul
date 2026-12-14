@@ -14,7 +14,8 @@ the choices made where the spec left room.
 | M2 field table, controller, `stops`, `get`, `changes`, `continue`, `run_to` | done |
 | M3 `set`, entry values, edited flag (stage 1 complete) | done |
 | M4 stage 2: `mark`, `rerun`, `finish`, `drop` | done |
-| M5 – M7 (stages 3 to 5) | see the end of this file |
+| M5 stage 3: the controller supplies external results | done |
+| M6, M7 (stages 4 and 5) | see the end of this file |
 
 ## Build
 
@@ -231,6 +232,40 @@ s.cont()                              # the original run goes on
   With `allow_io` the operation happens, on the files shared with the
   original, at the controller's risk.
 
+## Stage 3: the controller supplies external results
+
+```python
+s.stops(events=["external_pending"])
+stop = s.cont()
+# {"ev":"external_pending","prog":"FILES","src":"FILES.cbl","op":"file",
+#  "at":{"para":"READ-ONE","line":48},"file":"IN-FILE","stmt":"READ"}
+stop = s.supply(status="00", record="001RECORD")   # or s.cont(): let it happen
+```
+
+- **`external_pending`** is a stop before an external operation, asked for
+  with `stops`. It is only a stop: it has no `seq` and is not written to the
+  trace. It carries `op`, `at` and: `file` and `stmt`; or `name` and `args`
+  (the arguments as they are); or `source`.
+- **`supply`** gives the result and resumes; `continue` lets the operation
+  happen.
+  - File: `"status":"00"` (two digits) and, for a `READ`, `"record"`. The
+    status is stored as the runtime stores it, with the exception that goes
+    with it, so `AT END`, `INVALID KEY` and the declaratives behave as after a
+    real operation. The record is padded with spaces to the record area.
+  - `CALL`: `"args":[...]` (the arguments as they should be afterwards;
+    `null` leaves one as it is), `"return_code"`, and `"exception":true` to
+    take the `ON EXCEPTION` branch. A failure is refused for a `CALL` without
+    `ON EXCEPTION`. A `CALL` of a cobul-compiled program can be supplied too.
+  - `ACCEPT`: `"value"`.
+- The `external` event that follows says `"supplied": true`.
+- Supplying does not make a run edited.
+- A pending stop does not end a `run_to` or `finish` that is under way.
+- In a copy (stage 2) a supplied file operation is not a real one, so the
+  copy goes on; an operation the controller lets happen still ends the copy.
+- With every operation supplied, no file is opened: CardDemo's `CBACT01C`
+  runs in an empty directory and gives the output of a real run
+  (`test_stage3_supply.py`).
+
 ## Tests
 
 ```
@@ -248,6 +283,7 @@ cd cobul/tests && pytest -q        # about three minutes
 | `test_t6_edited.py` | T6 |
 | `test_events.py` | the events, on `tests/programs/*.cbl` |
 | `test_stage2_rerun.py` | stage 2: its three tests on 71 programs, and the rules for copies |
+| `test_stage3_supply.py` | stage 3: feeding a real file's records; `CBACT01C` run for real (T2) and with everything supplied |
 
 The programs of spec section 10 are read from where the spec says they are;
 `tests/common.py` names the environment variables that override the places.

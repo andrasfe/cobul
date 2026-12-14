@@ -7006,7 +7006,7 @@ output_call (struct cb_call *p)
 	/* cobul: the arguments as they are before the CALL */
 	if (cb_flag_cobul) {
 		output_prefix ();
-		output ("if (cobul_p.on) cob_cobul_call_pre (&cobul_p, ");
+		output ("cobul_r = !cobul_p.on ? 0 : cob_cobul_call_pre (&cobul_p, ");
 		if (name_is_literal_or_prototype) {
 			output_cobul_c_string (get_program_id_str (p->name));
 			output (", NULL");
@@ -7019,7 +7019,8 @@ output_call (struct cb_call *p)
 			output ("NULL, ");
 			output_param (p->name, -1);
 		}
-		output (", %d);", (int)cb_list_length (p->args));
+		output (", %d, %d);", (int)cb_list_length (p->args),
+			p->stmt1 ? 1 : 0);
 		output_newline ();
 	}
 
@@ -7036,6 +7037,9 @@ output_call (struct cb_call *p)
 		output (";");
 		output_newline ();
 		output_prefix ();
+		if (cb_flag_cobul) {
+			output ("if (cobul_r == 0) ");
+		}
 		if (p->call_returning == cb_null) {
 			output ("cob_unifunc.funcnull");
 		} else if (ret_ptr) {
@@ -7056,6 +7060,9 @@ output_call (struct cb_call *p)
 		}
 	} else if (!dynamic_link) {
 		/* Static link */
+		if (cb_flag_cobul) {
+			output ("if (cobul_r == 0) ");
+		}
 		if (p->call_returning != cb_null) {
 			if (ret_ptr) {
 #ifdef	COB_NON_ALIGNED
@@ -7105,6 +7112,10 @@ output_call (struct cb_call *p)
 			name_str = cb_encode_program_id (s, 1, cb_fold_call);
 			lookup_call (name_str);
 
+			if (cb_flag_cobul) {
+				output ("if (cobul_r == 0)");
+				output_newline ();
+			}
 			output_line ("if (unlikely(call_%s.funcvoid == NULL || cob_glob_ptr->cob_physical_cancel == 1))", name_str);
 			output_block_open ();
 			output_prefix ();
@@ -7126,6 +7137,9 @@ output_call (struct cb_call *p)
 		} else {
 			name_str = NULL;
 			needs_unifunc = 1;
+			if (cb_flag_cobul) {
+				output ("if (cobul_r == 0) ");
+			}
 			output ("cob_unifunc.funcvoid = cob_call_field (");
 			output_param (p->name, -1);
 			if (current_prog->nested_prog_list) {
@@ -7139,7 +7153,11 @@ output_call (struct cb_call *p)
 			output_newline ();
 		}
 		if (p->stmt1) {
-			if (name_str) {
+			if (cb_flag_cobul && name_str) {
+				output_line ("if (unlikely(cobul_r == 2 || (cobul_r == 0 && call_%s.funcvoid == NULL)))", name_str);
+			} else if (cb_flag_cobul) {
+				output_line ("if (unlikely(cobul_r == 2 || (cobul_r == 0 && cob_unifunc.funcvoid == NULL)))");
+			} else if (name_str) {
 				output_line ("if (unlikely(call_%s.funcvoid == NULL))", name_str);
 			} else {
 				output_line ("if (unlikely(cob_unifunc.funcvoid == NULL))");
@@ -7156,6 +7174,9 @@ output_call (struct cb_call *p)
 			output_block_open ();
 		}
 		output_prefix ();
+		if (cb_flag_cobul) {
+			output ("if (cobul_r == 0) ");
+		}
 		/* call frame cast prototype */
 		if (ret_ptr) {
 #ifdef	COB_NON_ALIGNED
@@ -7274,6 +7295,9 @@ output_call (struct cb_call *p)
 	output (");");
 	output_newline ();
 	if (cb_flag_cobul) {
+		if (p->call_returning && p->call_returning != cb_null && !ret_ptr) {
+			output_line ("if (cobul_r != 0) ret = cob_cobul_call_rc (&cobul_p);");
+		}
 		output_line ("if (cobul_p.on) cob_cobul_call_post (&cobul_p, 0);");
 	}
 
@@ -12224,6 +12248,7 @@ output_cobul_tables (struct cb_program *prog, cb_tree parameter_list)
 	}
 	output ("\n};\n");
 
+	output ("int\t\tcobul_r = 0;\t/* result of a CALL was supplied */\n");
 	output ("static cob_cobul_prog\tcobul_p = {\n\t0, 0, ");
 	output_cobul_c_string (prog->orig_program_id);
 	output (",\n\t");
@@ -12285,14 +12310,27 @@ cobul_ext_index (const struct cb_funcall *p)
 	return -1;
 }
 
-/* Before the call of a runtime function that is a file operation:
+/* Before the call of a runtime function that is an external operation:
    the start of an if statement whose body is the real call. */
 static void
 output_cobul_before_funcall (const struct cb_funcall *p)
 {
 	const int i = cobul_ext_index (p);
 
-	if (i < 0 || cobul_ext_tab[i].op < 0) {
+	if (i < 0) {
+		return;
+	}
+	if (cobul_ext_tab[i].op < 0) {
+		const int arg = cobul_ext_tab[i].record_arg >= 0
+			      ? cobul_ext_tab[i].record_arg : 0;
+		if (p->argc <= arg) {
+			return;
+		}
+		output_prefix ();
+		output ("if (!(cobul_p.on && cob_cobul_accept_pre (&cobul_p, ");
+		output_param (p->argv[arg], 0);
+		output (", \"%s\")))", cobul_ext_tab[i].source);
+		output_newline ();
 		return;
 	}
 	output_prefix ();
