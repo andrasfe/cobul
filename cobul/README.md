@@ -13,7 +13,8 @@ the choices made where the spec left room.
 | M1 `-fcobul`, events, trace file | done |
 | M2 field table, controller, `stops`, `get`, `changes`, `continue`, `run_to` | done |
 | M3 `set`, entry values, edited flag (stage 1 complete) | done |
-| M4 – M7 (stages 2 to 5) | see the end of this file |
+| M4 stage 2: `mark`, `rerun`, `finish`, `drop` | done |
+| M5 – M7 (stages 3 to 5) | see the end of this file |
 
 ## Build
 
@@ -191,6 +192,45 @@ program has displayed so far).
 - **`run_to`** stops at the next `perform`, `goto` or `fall_through` whose `to`
   is the named paragraph.
 
+## Stage 2: rerunning a paragraph
+
+```python
+stop = s.run_to("2000-PROCESS")       # the boundary into the paragraph
+m = s.mark()
+for value in ("LOW", "MID", "HIGH"):
+    copy = s.rerun(m, stdout=f"/tmp/out-{value}")
+    copy.set("WS-LEVEL", value)
+    end = copy.finish()               # the paragraph has ended
+    print(end["event"], copy.changes())
+    copy.drop()
+s.drop(m)
+s.cont()                              # the original run goes on
+```
+
+- **`mark`** forks the program; the child stays paused. Reply: `"mark": id`.
+  Standard output, error and the trace are flushed first, so nothing buffered
+  can be written twice.
+- **`rerun`** `{"cmd":"rerun","mark":1,"stdout":"path","stderr":"path",
+  "max_events":1000,"allow_io":false}` makes the mark fork a copy. Reply:
+  `"pid"`. The copy connects to the same socket and says
+  `{"hello":1,...,"copy":{"mark":1,"of":<pid of the marked run>}}`, then sends
+  the marked stop again as its stop 1. `rerun` and `drop` of a mark are sent
+  on the session that made the mark, at any of its stops.
+- **`finish`** works in any session, also the original run.
+- **`drop`** with `"mark"` releases a mark; without, in a copy, ends the copy.
+  Marks are also released when the run that made them ends.
+- **`changes` in a copy** compares with the marked state, so after `set` and
+  `finish` it lists the values set and what the paragraph did.
+- **A copy ends** without closing or flushing anything but its own standard
+  output and error: the COBOL files it has open belong to the original run.
+  Its trace is off, its `edited` is true, its event limit counts from the
+  mark.
+- **A real file operation in a copy** ends it: every running program reports
+  `prog_exit` with `how: blocked_io`, `from` being the file statement. The
+  main program's `prog_exit` is a stop as always, so the state can be read.
+  With `allow_io` the operation happens, on the files shared with the
+  original, at the controller's risk.
+
 ## Tests
 
 ```
@@ -207,6 +247,7 @@ cd cobul/tests && pytest -q        # about three minutes
 | `test_t5_field_table.py` | T5 on all programs |
 | `test_t6_edited.py` | T6 |
 | `test_events.py` | the events, on `tests/programs/*.cbl` |
+| `test_stage2_rerun.py` | stage 2: its three tests on 71 programs, and the rules for copies |
 
 The programs of spec section 10 are read from where the spec says they are;
 `tests/common.py` names the environment variables that override the places.
@@ -234,4 +275,4 @@ Limits:
   taken as fixed.
 - A recursive program's parameters and LOCAL-STORAGE are those of its
   innermost call.
-- The man page and `cobc --help` text for the new flags are not regenerated.
+- The man page does not list the new flags (`cobc --help` does).

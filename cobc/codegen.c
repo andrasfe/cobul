@@ -840,6 +840,7 @@ cobul_alter_ref (const struct cb_label *lp)
 }
 
 static void	output_cobul_after_funcall (const struct cb_funcall *);
+static void	output_cobul_before_funcall (const struct cb_funcall *);
 
 static void
 output_cobul_c_string (const char *s)
@@ -9298,6 +9299,9 @@ output_stmt (cb_tree x)
 			output (");");
 			output_newline ();
 		}
+		if (cb_flag_cobul && inside_check == 0) {
+			output_cobul_before_funcall (CB_FUNCALL (x));
+		}
 		output_prefix ();
 		output_funcall (x);
 		if (inside_check == 0) {
@@ -12239,46 +12243,78 @@ static const struct {
 	int		op;		/* COB_COBUL_OP_xxx, -1: ACCEPT */
 	int		record_arg;	/* argument holding the record, -1 */
 	const char	*source;	/* ACCEPT: where the value comes from */
+	int		status_arg;	/* file: argument holding FILE STATUS */
 } cobul_ext_tab[] = {
-	{"cob_open",			COB_COBUL_OP_OPEN, -1, NULL},
-	{"cob_close",			COB_COBUL_OP_CLOSE, -1, NULL},
-	{"cob_read",			COB_COBUL_OP_READ, -1, NULL},
-	{"cob_read_next",		COB_COBUL_OP_READ, -1, NULL},
-	{"cob_write",			COB_COBUL_OP_WRITE, 1, NULL},
-	{"cob_rewrite",			COB_COBUL_OP_REWRITE, 1, NULL},
-	{"cob_delete",			COB_COBUL_OP_DELETE, -1, NULL},
-	{"cob_start",			COB_COBUL_OP_START, -1, NULL},
-	{"cob_accept",			-1, -1, "CONSOLE"},
-	{"cob_accept_date",		-1, -1, "DATE"},
-	{"cob_accept_date_yyyymmdd",	-1, -1, "DATE YYYYMMDD"},
-	{"cob_accept_day",		-1, -1, "DAY"},
-	{"cob_accept_day_yyyyddd",	-1, -1, "DAY YYYYDDD"},
-	{"cob_accept_day_of_week",	-1, -1, "DAY-OF-WEEK"},
-	{"cob_accept_time",		-1, -1, "TIME"},
-	{"cob_accept_microsecond_time",	-1, -1, "MICROSECOND-TIME"},
-	{"cob_accept_command_line",	-1, -1, "COMMAND-LINE"},
-	{"cob_accept_environment",	-1, -1, "ENVIRONMENT"},
-	{"cob_get_environment",		-1, 1, "ENVIRONMENT"},
-	{"cob_accept_arg_number",	-1, -1, "ARGUMENT-NUMBER"},
-	{"cob_accept_arg_value",	-1, -1, "ARGUMENT-VALUE"},
-	{"cob_accept_user_name",	-1, -1, "USER NAME"},
-	{"cob_accept_escape_key",	-1, -1, "ESCAPE KEY"},
-	{"cob_accept_exception_status",	-1, -1, "EXCEPTION STATUS"},
-	{NULL, 0, 0, NULL}
+	{"cob_open",			COB_COBUL_OP_OPEN, -1, NULL, 3},
+	{"cob_close",			COB_COBUL_OP_CLOSE, -1, NULL, 1},
+	{"cob_read",			COB_COBUL_OP_READ, -1, NULL, 2},
+	{"cob_read_next",		COB_COBUL_OP_READ, -1, NULL, 1},
+	{"cob_write",			COB_COBUL_OP_WRITE, 1, NULL, 3},
+	{"cob_rewrite",			COB_COBUL_OP_REWRITE, 1, NULL, 3},
+	{"cob_delete",			COB_COBUL_OP_DELETE, -1, NULL, 1},
+	{"cob_start",			COB_COBUL_OP_START, -1, NULL, 4},
+	{"cob_accept",			-1, -1, "CONSOLE", 0},
+	{"cob_accept_date",		-1, -1, "DATE", 0},
+	{"cob_accept_date_yyyymmdd",	-1, -1, "DATE YYYYMMDD", 0},
+	{"cob_accept_day",		-1, -1, "DAY", 0},
+	{"cob_accept_day_yyyyddd",	-1, -1, "DAY YYYYDDD", 0},
+	{"cob_accept_day_of_week",	-1, -1, "DAY-OF-WEEK", 0},
+	{"cob_accept_time",		-1, -1, "TIME", 0},
+	{"cob_accept_microsecond_time",	-1, -1, "MICROSECOND-TIME", 0},
+	{"cob_accept_command_line",	-1, -1, "COMMAND-LINE", 0},
+	{"cob_accept_environment",	-1, -1, "ENVIRONMENT", 0},
+	{"cob_get_environment",		-1, 1, "ENVIRONMENT", 0},
+	{"cob_accept_arg_number",	-1, -1, "ARGUMENT-NUMBER", 0},
+	{"cob_accept_arg_value",	-1, -1, "ARGUMENT-VALUE", 0},
+	{"cob_accept_user_name",	-1, -1, "USER NAME", 0},
+	{"cob_accept_escape_key",	-1, -1, "ESCAPE KEY", 0},
+	{"cob_accept_exception_status",	-1, -1, "EXCEPTION STATUS", 0},
+	{NULL, 0, 0, NULL, 0}
 };
 
-/* after the call of a runtime function that is an external operation */
-static void
-output_cobul_after_funcall (const struct cb_funcall *p)
+static int
+cobul_ext_index (const struct cb_funcall *p)
 {
 	int	i;
 
 	for (i = 0; cobul_ext_tab[i].name; i++) {
 		if (!strcmp (p->name, cobul_ext_tab[i].name)) {
-			break;
+			return p->argc >= 1 ? i : -1;
 		}
 	}
-	if (!cobul_ext_tab[i].name || p->argc < 1) {
+	return -1;
+}
+
+/* Before the call of a runtime function that is a file operation:
+   the start of an if statement whose body is the real call. */
+static void
+output_cobul_before_funcall (const struct cb_funcall *p)
+{
+	const int i = cobul_ext_index (p);
+
+	if (i < 0 || cobul_ext_tab[i].op < 0) {
+		return;
+	}
+	output_prefix ();
+	output ("if (!(cobul_p.on && cob_cobul_file_pre (&cobul_p, ");
+	output_param (p->argv[0], 0);
+	output (", %d, ", cobul_ext_tab[i].op);
+	if (p->argc > cobul_ext_tab[i].status_arg) {
+		output_param (p->argv[cobul_ext_tab[i].status_arg], 1);
+	} else {
+		output ("NULL");
+	}
+	output (")))");
+	output_newline ();
+}
+
+/* after the call of a runtime function that is an external operation */
+static void
+output_cobul_after_funcall (const struct cb_funcall *p)
+{
+	const int i = cobul_ext_index (p);
+
+	if (i < 0) {
 		return;
 	}
 	output_prefix ();

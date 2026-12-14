@@ -80,8 +80,10 @@ static const char * const kind_names[] = {
 	"", "perform", "goto", "goto", "fall_through", "return"
 };
 static const char * const how_names[] = {
-	"end_of_program", "goback", "exit_program", "stop_run", "abend"
+	"end_of_program", "goback", "exit_program", "stop_run", "abend",
+	"blocked_io"
 };
+#define HOW_BLOCKED_IO		5
 static const char * const file_ops[] = {
 	"OPEN", "CLOSE", "READ", "WRITE", "REWRITE", "DELETE", "START"
 };
@@ -160,6 +162,23 @@ static struct {
 	int		dead;		/* run is ending: no more events */
 	int		in_signal;
 	int		hello_sent;
+	/* stage 2: copies */
+	int		is_copy;	/* this process is a copy */
+	int		allow_io;	/* a copy may do real file operations */
+	int		copy_mark;	/* the mark it was started from */
+	long		copy_of;	/* pid of the run that was marked */
+	int		mark_seq;
+	char		*ctl_path;
+	/* the stop the program is at, for "finish" */
+	unsigned int	ls_type;
+	int		ls_kind;
+	int		ls_level;
+	int		ls_depth;
+	/* "finish" in progress */
+	int		fin_on;
+	int		fin_level;
+	int		fin_depth;
+	int		fin_by_perform;
 	FILE		*trace;
 	int		trace_state;	/* COBUL_TRACE_STATE=changes */
 	int		fd;		/* controller socket, -1: none */
@@ -177,7 +196,9 @@ static struct {
 	char		*rbuf;
 	size_t		rlen;
 	size_t		rcap;
-} g = { 0, 0, 0, 0, 0, NULL, 0, -1, 0, 0, 0, 0,
+} g = { 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, NULL, 0, 0, 0, 0, 0, 0, 0, 0,
+	NULL, 0, -1, 0, 0, 0, 0,
 	EV_PROG_ENTER | EV_BOUNDARY | EV_PROG_EXIT, NULL, 0, 0, NULL,
 	NULL, 0, 0 };
 
@@ -185,6 +206,18 @@ static struct act	*acts = NULL;
 static int		nacts = 0;
 static int		acts_alloc = 0;
 static struct prog_rt	*progs = NULL;
+
+/* a mark: a paused child process holding the program's state */
+struct mark {
+	int		id;
+	int		fd;	/* socket to the paused process */
+	long		pid;
+	struct mark	*next;
+};
+static struct mark	*marks = NULL;
+
+static void	copy_exit (const int status) COB_A_NORETURN;
+static void	marks_release (const int wait);
 
 static void	cobul_end_run (const int status, const char *how) COB_A_NORETURN;
 
@@ -1537,7 +1570,9 @@ ctl_lost (const char *why)
 		close (g.fd);
 		g.fd = -1;
 	}
-	fprintf (stderr, "cobul: %s\n", why);
+	if (!g.is_copy) {
+		fprintf (stderr, "cobul: %s\n", why);
+	}
 	cobul_end_run (COBUL_EXIT_CTL, "killed");
 }
 
@@ -1610,12 +1645,18 @@ ctl_connect (const char *path)
 		fprintf (stderr, "cobul: COBUL_CTL path is too long\n");
 		exit (COBUL_EXIT_CTL);
 	}
+	if (!g.ctl_path) {
+		g.ctl_path = xstrdup (path);
+	}
 	g.fd = socket (AF_UNIX, SOCK_STREAM, 0);
 	memset (&addr, 0, sizeof (addr));
 	addr.sun_family = AF_UNIX;
 	strcpy (addr.sun_path, path);
 	if (g.fd < 0
 	 || connect (g.fd, (struct sockaddr *)&addr, sizeof (addr)) < 0) {
+		if (g.is_copy) {
+			_exit (COBUL_EXIT_CTL);
+		}
 		fprintf (stderr, "cobul: cannot connect to controller at %s: %s\n",
 			 path, strerror (errno));
 		exit (COBUL_EXIT_CTL);
@@ -1963,6 +2004,10 @@ flush_all (void)
 static void
 cobul_end_run (const int status, const char *how)
 {
+	if (g.is_copy) {
+		copy_exit (status);
+	}
+	marks_release (1);
 	if (!g.dead) {
 		g.dead = 1;
 		if (g.trace) {
@@ -2016,11 +2061,14 @@ ev_loc (struct sb *b, const char *key, const cob_cobul_prog *p,
 	sb_putc (b, '}');
 }
 
+/* level: which running program the event belongs to (1 is the main
+   program); depth: its open PERFORMs after the event */
 static int
 should_stop (const unsigned int type, const int kind, const char *to_para,
-	     const int is_main)
+	     const int level, const int depth)
 {
-	int	i;
+	const int	is_main = level == 1;
+	int		i;
 
 	if (g.fd < 0) {
 		return 0;
@@ -2028,6 +2076,19 @@ should_stop (const unsigned int type, const int kind, const char *to_para,
 	/* the main program's start and end are always stops */
 	if (is_main && (type == EV_PROG_ENTER || type == EV_PROG_EXIT)) {
 		return 1;
+	}
+	if (g.fin_on) {
+		/* stop when the paragraph "finish" was asked for has ended */
+		if (type == EV_PROG_EXIT) {
+			return level <= g.fin_level;
+		}
+		if (type != EV_BOUNDARY || level != g.fin_level) {
+			return 0;
+		}
+		if (kind == K_RETURN) {
+			return depth < g.fin_depth;
+		}
+		return !g.fin_by_perform && depth == g.fin_depth;
 	}
 	if (g.run_to) {
 		return type == EV_BOUNDARY && kind != K_RETURN
@@ -2047,6 +2108,304 @@ should_stop (const unsigned int type, const int kind, const char *to_para,
 	return 1;
 }
 
+
+/* ---------------------------------------------------------------- */
+/* stage 2: marks and copies                                         */
+/* ---------------------------------------------------------------- */
+
+#ifdef	COBUL_HAVE_SOCKET
+
+/* A copy ends here, whatever made it end.  Nothing may be flushed or
+   closed on the way out except its own standard output and error: the
+   COBOL files it has open are the original run's. */
+static void
+copy_exit (const int status)
+{
+	fflush (stdout);
+	fflush (stderr);
+	marks_release (0);
+	_exit (status);
+}
+
+/* Lets go of every mark: their paused processes end. */
+static void
+marks_release (const int wait)
+{
+	while (marks) {
+		struct mark *m = marks;
+		marks = m->next;
+		close (m->fd);
+		if (wait) {
+			int st;
+			while (waitpid ((pid_t)m->pid, &st, 0) < 0 && errno == EINTR) {
+				;
+			}
+		}
+		free (m);
+	}
+}
+
+static int
+fd_read_line (const int fd, struct sb *b)
+{
+	b->n = 0;
+	sb_need (b, 1);
+	b->s[0] = 0;
+	for (;;) {
+		char		c;
+		const ssize_t	n = read (fd, &c, 1);
+		if (n < 0 && errno == EINTR) {
+			continue;
+		}
+		if (n <= 0) {
+			return 0;
+		}
+		if (c == '\n') {
+			return 1;
+		}
+		sb_putc (b, c);
+	}
+}
+
+static void
+fd_write_all (const int fd, const char *s, size_t len)
+{
+	while (len) {
+		const ssize_t n = write (fd, s, len);
+		if (n < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			return;
+		}
+		s += n;
+		len -= (size_t)n;
+	}
+}
+
+static void
+redirect (const int fd, const char *path, const int flags)
+{
+	const int nfd = open (path && *path ? path : "/dev/null", flags, 0666);
+	if (nfd >= 0) {
+		if (nfd != fd) {
+			(void)dup2 (nfd, fd);
+			close (nfd);
+		}
+	}
+}
+
+/* This process has just been forked from a mark and becomes a copy of
+   the program as it was when the mark was made. */
+static void
+copy_begin (const struct jv *opts, const int mark_id, const long original)
+{
+	const struct jv	*n = j_get (opts, "max_events");
+	struct prog_rt	*rt;
+	struct sb	b = { NULL, 0, 0 };
+
+	(void)signal (SIGCHLD, SIG_DFL);
+	g.is_copy = 1;
+	g.copy_mark = mark_id;
+	g.copy_of = original;
+	g.edited = 1;		/* a copy is always an edited run */
+	g.allow_io = j_bool (opts, "allow_io");
+	g.max_events = 0;
+	if (n && n->t == J_NUM && atol (n->s) > 0) {
+		g.max_events = g.seq + (unsigned long)atol (n->s);
+	}
+	/* its output goes where the controller says, never to the
+	   original's; the buffers are empty, they were flushed before
+	   the mark was made */
+	redirect (0, NULL, O_RDONLY);
+	redirect (1, j_str (opts, "stdout"), O_WRONLY | O_CREAT | O_TRUNC);
+	redirect (2, j_str (opts, "stderr"), O_WRONLY | O_CREAT | O_TRUNC);
+	if (g.trace) {
+		close (fileno (g.trace));
+		g.trace = NULL;
+	}
+	g.trace_state = 0;
+	g.nstops = 0;
+	g.rlen = 0;
+	g.fin_on = 0;
+	free (g.run_to);
+	g.run_to = NULL;
+	/* "changes" in a copy compares with the marked state */
+	for (rt = progs; rt; rt = rt->next) {
+		int	i;
+		if (!rt->snap[SNAP_CTL]) {
+			continue;
+		}
+		for (i = 0; i < rt->p->nbases; i++) {
+			snap_take (rt->p, SNAP_CTL, i);
+		}
+	}
+	ctl_connect (g.ctl_path);
+	sb_put (&b, "{\"hello\":1,\"prog\":");
+	sb_json_str (&b, nacts ? acts[0].p->prog_id : NULL);
+	sb_printf (&b, ",\"pid\":%ld,\"fields\":", (long)getpid ());
+	sb_json_str (&b, nacts ? acts[0].p->fields_file : NULL);
+	sb_printf (&b, ",\"copy\":{\"mark\":%d,\"of\":%ld}}", mark_id, original);
+	ctl_send_sb (&b);
+	sb_free (&b);
+}
+
+/* "mark": fork a process that stays paused at this stop.  Returns 0 in
+   the run that asked, with the mark's id appended to the reply; returns
+   1 in a copy later started from the mark, and -1 on failure. */
+static int
+cmd_mark (struct sb *reply)
+{
+	int		sv[2];
+	pid_t		pid;
+	struct mark	*m;
+	const int	id = ++g.mark_seq;
+	const long	original = (long)getpid ();
+
+	if (socketpair (AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
+		return -1;
+	}
+	/* nothing buffered may be written twice */
+	fflush (stdout);
+	fflush (stderr);
+	flush_all ();
+	pid = fork ();
+	if (pid < 0) {
+		close (sv[0]);
+		close (sv[1]);
+		return -1;
+	}
+	if (pid == 0) {
+		struct sb	line = { NULL, 0, 0 };
+
+		/* the mark: wait to be asked for copies */
+		close (sv[0]);
+		if (g.fd >= 0) {
+			close (g.fd);
+			g.fd = -1;
+		}
+		while (marks) {
+			m = marks;
+			marks = m->next;
+			close (m->fd);
+			free (m);
+		}
+		(void)signal (SIGCHLD, SIG_IGN);
+		(void)signal (SIGINT, SIG_DFL);
+		(void)signal (SIGTERM, SIG_DFL);
+		(void)signal (SIGHUP, SIG_DFL);
+		(void)signal (SIGPIPE, SIG_IGN);
+		for (;;) {
+			pid_t	cpid;
+			char	num[32];
+
+			if (!fd_read_line (sv[1], &line)) {
+				_exit (0);	/* dropped, or the run ended */
+			}
+			cpid = fork ();
+			if (cpid == 0) {
+				struct jv *opts = j_parse (line.s);
+				close (sv[1]);
+				(void)signal (SIGPIPE, SIG_DFL);
+				copy_begin (opts, id, original);
+				jv_free (opts);
+				sb_free (&line);
+				return 1;
+			}
+			snprintf (num, sizeof (num), "%ld\n", (long)cpid);
+			fd_write_all (sv[1], num, strlen (num));
+		}
+	}
+	close (sv[1]);
+	m = xmalloc (sizeof (struct mark));
+	m->id = id;
+	m->fd = sv[0];
+	m->pid = (long)pid;
+	m->next = marks;
+	marks = m;
+	sb_printf (reply, ",\"mark\":%d", id);
+	return 0;
+}
+
+static struct mark *
+mark_find (const struct jv *cmd)
+{
+	const struct jv	*v = j_get (cmd, "mark");
+	struct mark	*m;
+
+	if (!v || v->t != J_NUM) {
+		return NULL;
+	}
+	for (m = marks; m; m = m->next) {
+		if (m->id == atoi (v->s)) {
+			return m;
+		}
+	}
+	return NULL;
+}
+
+/* "rerun": ask the mark for a copy; line is the command as received */
+static const char *
+cmd_rerun (const struct jv *cmd, const char *line, struct sb *reply)
+{
+	struct mark	*m = mark_find (cmd);
+	struct sb	ans = { NULL, 0, 0 };
+	long		pid;
+
+	if (!m) {
+		return "rerun needs the id of a mark made in this session";
+	}
+	fd_write_all (m->fd, line, strlen (line));
+	fd_write_all (m->fd, "\n", 1);
+	if (!fd_read_line (m->fd, &ans)) {
+		sb_free (&ans);
+		return "the mark is gone";
+	}
+	pid = atol (ans.s);
+	sb_free (&ans);
+	if (pid <= 0) {
+		return "the copy could not be started";
+	}
+	sb_printf (reply, ",\"pid\":%ld", pid);
+	return NULL;
+}
+
+/* "drop" of a mark */
+static const char *
+cmd_drop_mark (const struct jv *cmd)
+{
+	struct mark	*m = mark_find (cmd);
+	struct mark	**pp;
+	int		st;
+
+	if (!m) {
+		return "no such mark in this session";
+	}
+	for (pp = &marks; *pp != m; pp = &(*pp)->next) {
+		;
+	}
+	*pp = m->next;
+	close (m->fd);
+	while (waitpid ((pid_t)m->pid, &st, 0) < 0 && errno == EINTR) {
+		;
+	}
+	free (m);
+	return NULL;
+}
+
+#else	/* !COBUL_HAVE_SOCKET */
+
+static void copy_exit (const int status) { _exit (status); }
+static void marks_release (const int wait) { (void)wait; }
+static int cmd_mark (struct sb *reply) { (void)reply; return -1; }
+static const char *cmd_rerun (const struct jv *cmd, const char *line,
+	struct sb *reply)
+{ (void)cmd; (void)line; (void)reply; return "not supported here"; }
+static const char *cmd_drop_mark (const struct jv *cmd)
+{ (void)cmd; return "not supported here"; }
+
+#endif
+
 /* Waits for the controller at a stop and serves its commands until
    one resumes the program. */
 static void
@@ -2056,7 +2415,10 @@ do_stop (const struct sb *ev)
 
 	free (g.run_to);
 	g.run_to = NULL;
+	g.fin_on = 0;
 	flush_all ();
+again:
+	b.n = 0;
 	sb_printf (&b, "{\"stop\":%lu,\"event\":", ++g.nstops);
 	sb_put (&b, ev->s);
 	sb_putc (&b, '}');
@@ -2086,6 +2448,40 @@ do_stop (const struct sb *ev)
 			} else {
 				g.run_to = xstrdup (para);
 				resume = 1;
+			}
+		} else if (!strcmp (name, "finish")) {
+			if (g.ls_type == EV_PROG_EXIT) {
+				err = "the program is ending: nothing to finish";
+			} else {
+				g.fin_on = 1;
+				g.fin_level = g.ls_level;
+				g.fin_depth = g.ls_depth;
+				g.fin_by_perform = g.ls_type == EV_BOUNDARY
+						&& g.ls_kind == K_PERFORM;
+				resume = 1;
+			}
+		} else if (!strcmp (name, "mark")) {
+			const int r = cmd_mark (&b);
+			if (r > 0) {
+				/* a copy starts here, at the marked stop */
+				jv_free (cmd);
+				goto again;
+			}
+			if (r < 0) {
+				err = "the program could not be marked";
+			}
+		} else if (!strcmp (name, "rerun")) {
+			err = cmd_rerun (cmd, line, &b);
+		} else if (!strcmp (name, "drop")) {
+			if (j_get (cmd, "mark")) {
+				err = cmd_drop_mark (cmd);
+			} else if (g.is_copy) {
+				sb_putc (&b, '}');
+				ctl_send_sb (&b);
+				copy_exit (0);
+			} else {
+				err = "drop ends a copy or releases a mark; "
+				      "this is the original run (use kill)";
 			}
 		} else if (!strcmp (name, "stops")) {
 			err = cmd_stops (cmd);
@@ -2136,7 +2532,7 @@ do_stop (const struct sb *ev)
    if the controller asked to stop here. */
 static void
 ev_emit (struct sb *b, const unsigned int type, const int kind,
-	 const char *to_para, const int is_main)
+	 const char *to_para, const int level, const int depth)
 {
 	if (g.max_events && g.seq >= g.max_events) {
 		cobul_end_run (COBUL_EXIT_LIMIT, "event_limit");
@@ -2153,7 +2549,11 @@ ev_emit (struct sb *b, const unsigned int type, const int kind,
 		fputs (b->s, g.trace);
 		fputc ('\n', g.trace);
 	}
-	if (should_stop (type, kind, to_para, is_main)) {
+	if (should_stop (type, kind, to_para, level, depth)) {
+		g.ls_type = type;
+		g.ls_kind = kind;
+		g.ls_level = level;
+		g.ls_depth = depth;
 		do_stop (b);
 	}
 }
@@ -2352,8 +2752,23 @@ cob_cobul_enter (cob_cobul_prog *p, const int para)
 		sb_putc (&b, ']');
 	}
 	ev_emit (&b, EV_PROG_ENTER, K_NONE,
-		 para >= 0 ? p->paras[para].name : NULL, is_main);
+		 para >= 0 ? p->paras[para].name : NULL, nacts, 0);
 	sb_free (&b);
+}
+
+/* value of a program's RETURN-CODE */
+static int
+return_code_of (const cob_cobul_prog *p)
+{
+	if (p->return_code >= 0) {
+		const unsigned char *a = field_addr (p, p->return_code, NULL);
+		if (a) {
+			int v;
+			memcpy (&v, a, sizeof (v));
+			return v;
+		}
+	}
+	return 0;
 }
 
 static void
@@ -2368,7 +2783,7 @@ emit_prog_exit (struct act *a, const int how, const int rc)
 	if (is_main) {
 		sb_printf (&b, ",\"edited\":%s", g.edited ? "true" : "false");
 	}
-	ev_emit (&b, EV_PROG_EXIT, K_NONE, NULL, is_main);
+	ev_emit (&b, EV_PROG_EXIT, K_NONE, NULL, (int)(a - acts) + 1, a->depth);
 	sb_free (&b);
 }
 
@@ -2392,23 +2807,11 @@ cob_cobul_exit (cob_cobul_prog *p, const int rc)
 	emit_prog_exit (a, a->how, rc);
 	act_pop ();
 	if (nacts == 0) {
+		if (g.is_copy) {
+			copy_exit (return_code_of (p));
+		}
 		flush_all ();
 	}
-}
-
-/* value of a program's RETURN-CODE */
-static int
-return_code_of (const cob_cobul_prog *p)
-{
-	if (p->return_code >= 0) {
-		const unsigned char *a = field_addr (p, p->return_code, NULL);
-		if (a) {
-			int v;
-			memcpy (&v, a, sizeof (v));
-			return v;
-		}
-	}
-	return 0;
 }
 
 /* STOP RUN: every running program ends, the innermost first */
@@ -2424,6 +2827,9 @@ cob_cobul_stop_run (cob_cobul_prog *p, const int rc)
 				a->p == p ? rc : return_code_of (a->p));
 		act_pop ();
 	}
+	if (g.is_copy) {
+		copy_exit (rc);
+	}
 	flush_all ();
 }
 
@@ -2438,6 +2844,9 @@ cob_cobul_terminate (const int in_signal)
 	if (in_signal) {
 		/* not safe to do more than give up */
 		g.dead = 1;
+		if (g.is_copy) {
+			_exit (1);
+		}
 		return;
 	}
 	if (!g.dead) {
@@ -2449,6 +2858,10 @@ cob_cobul_terminate (const int in_signal)
 		}
 		g.dead = 1;
 	}
+	if (g.is_copy) {
+		copy_exit (1);
+	}
+	marks_release (1);
 	flush_all ();
 }
 
@@ -2491,7 +2904,8 @@ cob_cobul_paragraph (cob_cobul_prog *p, const int para)
 	}
 	a->cur_para = para;
 	p->stmt = p->paras[para].stmt;
-	ev_emit (&b, EV_BOUNDARY, kind, p->paras[para].name, 0);
+	ev_emit (&b, EV_BOUNDARY, kind, p->paras[para].name,
+		 (int)(a - acts) + 1, a->depth);
 	sb_free (&b);
 }
 
@@ -2564,7 +2978,7 @@ cob_cobul_return (cob_cobul_prog *p, const int depth)
 	a->cur_para = f->from_para;
 	p->stmt = f->stmt;
 	to = f->from_para >= 0 ? p->paras[f->from_para].name : NULL;
-	ev_emit (&b, EV_BOUNDARY, K_RETURN, to, 0);
+	ev_emit (&b, EV_BOUNDARY, K_RETURN, to, (int)(a - acts) + 1, a->depth);
 	sb_free (&b);
 }
 
@@ -2573,6 +2987,34 @@ static void
 ev_at (struct sb *b, const struct act *a)
 {
 	ev_loc (b, "at", a->p, a->cur_para, a->p->stmt);
+}
+
+/* Before a file statement.  Returns 1 when the operation must not
+   really be done because its result was supplied (stage 3).  In a copy
+   a real file operation would disturb the original run, which shares
+   the open files: the copy ends instead, unless it was started with
+   allow_io. */
+int
+cob_cobul_file_pre (cob_cobul_prog *p, cob_file *f, const int op,
+		    cob_field *fnstatus)
+{
+	struct act	*a = find_act (p);
+
+	(void)f;
+	(void)op;
+	(void)fnstatus;
+	if (g.dead || !a) {
+		return 0;
+	}
+	if (g.is_copy && !g.allow_io) {
+		while (nacts) {
+			a = top_act ();
+			emit_prog_exit (a, HOW_BLOCKED_IO, return_code_of (a->p));
+			act_pop ();
+		}
+		copy_exit (0);
+	}
+	return 0;
 }
 
 /* After a file statement.  record is the record written, when the
@@ -2613,7 +3055,7 @@ cob_cobul_file (cob_cobul_prog *p, cob_file *f, const int op,
 			sb_json_bytes (&b, record->data, record->size);
 		}
 	}
-	ev_emit (&b, EV_EXTERNAL, K_NONE, NULL, 0);
+	ev_emit (&b, EV_EXTERNAL, K_NONE, NULL, (int)(a - acts) + 1, a->depth);
 	sb_free (&b);
 }
 
@@ -2638,7 +3080,7 @@ cob_cobul_accept (cob_cobul_prog *p, cob_field *f, const char *source)
 	} else {
 		sb_put (&b, "\"value\":null");
 	}
-	ev_emit (&b, EV_EXTERNAL, K_NONE, NULL, 0);
+	ev_emit (&b, EV_EXTERNAL, K_NONE, NULL, (int)(a - acts) + 1, a->depth);
 	sb_free (&b);
 }
 
@@ -2752,6 +3194,6 @@ cob_cobul_call_post (cob_cobul_prog *p, const int failed)
 		sb_put (&b, ",\"exception\":true");
 	}
 	call_clear (a);
-	ev_emit (&b, EV_EXTERNAL, K_NONE, NULL, 0);
+	ev_emit (&b, EV_EXTERNAL, K_NONE, NULL, (int)(a - acts) + 1, a->depth);
 	sb_free (&b);
 }

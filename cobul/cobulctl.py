@@ -143,6 +143,43 @@ class Session:
             self.cont()
         return events
 
+    # ---- stage 2: rerunning from a mark
+
+    def mark(self) -> int:
+        """Remember this stop.  Returns the mark's id."""
+        return self.cmd("mark")["mark"]
+
+    def rerun(self, mark: int, *, stdout: str | None = None,
+              stderr: str | None = None, max_events: int | None = None,
+              allow_io: bool = False, timeout: float = 30) -> "Session":
+        """Start a copy from a mark.  Returns the copy's session, stopped
+        at the marked point.  stdout and stderr name files that receive the
+        copy's output (default: discarded)."""
+        pid = self.cmd("rerun", mark=mark, stdout=stdout, stderr=stderr,
+                       max_events=max_events,
+                       allow_io=True if allow_io else None)["pid"]
+        return self.controller.accept_copy(pid, timeout=timeout)
+
+    def finish(self) -> dict | None:
+        """Resume until the paragraph that was about to run at this stop
+        has ended."""
+        self.cmd("finish")
+        return self._next_stop()
+
+    def drop(self, mark: int | None = None) -> None:
+        """End this copy, or (with a mark id) release a mark."""
+        if mark is not None:
+            self.cmd("drop", mark=mark)
+            return
+        try:
+            self.cmd("drop")
+        except CobulError:
+            if not self.ended:
+                raise
+        self.ended = True
+        self.stop = None
+        self.close()
+
     def kill(self) -> None:
         """End the run now (exit status 97)."""
         try:
@@ -194,6 +231,7 @@ class Controller:
         self.listener.bind(path)
         self.listener.listen(16)
         self.sessions: list[Session] = []
+        self._early: dict[int, Session] = {}
 
     def start(self, argv, *, cwd=None, env=None, stdin=subprocess.DEVNULL,
               stdout=None, stderr=None, timeout: float = 30) -> Session:
@@ -220,6 +258,16 @@ class Controller:
         session = Session(self, conn, proc)
         self.sessions.append(session)
         return session
+
+    def accept_copy(self, pid: int, timeout: float = 30) -> Session:
+        """The session of the copy with this process id."""
+        if pid in self._early:
+            return self._early.pop(pid)
+        while True:
+            session = self.accept(timeout=timeout)
+            if session.hello.get("pid") == pid:
+                return session
+            self._early[session.hello.get("pid")] = session
 
     def close(self) -> None:
         for s in self.sessions:

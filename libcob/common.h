@@ -1911,6 +1911,8 @@ COB_EXPIMP void	cob_cobul_perform	(cob_cobul_prog *, const int,
 COB_EXPIMP void	cob_cobul_goto		(cob_cobul_prog *, const unsigned int,
 					 const int);
 COB_EXPIMP void	cob_cobul_return	(cob_cobul_prog *, const int);
+COB_EXPIMP int	cob_cobul_file_pre	(cob_cobul_prog *, cob_file *,
+					 const int, cob_field *);
 COB_EXPIMP void	cob_cobul_file		(cob_cobul_prog *, cob_file *,
 					 const int, cob_field *);
 COB_EXPIMP void	cob_cobul_accept	(cob_cobul_prog *, cob_field *,
