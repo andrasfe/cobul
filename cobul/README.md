@@ -15,7 +15,8 @@ the choices made where the spec left room.
 | M3 `set`, entry values, edited flag (stage 1 complete) | done |
 | M4 stage 2: `mark`, `rerun`, `finish`, `drop` | done |
 | M5 stage 3: the controller supplies external results | done |
-| M6, M7 (stages 4 and 5) | see the end of this file |
+| M6 stage 4: decisions | done |
+| M7 stage 5: CICS | see the end of this file |
 
 ## Build
 
@@ -266,6 +267,43 @@ stop = s.supply(status="00", record="001RECORD")   # or s.cont(): let it happen
   runs in an empty directory and gives the output of a real run
   (`test_stage3_supply.py`).
 
+## Stage 4: decisions
+
+```
+cobc -x -fcobul -fcobul-decisions ... PROG.cbl
+```
+
+```json
+{"seq":2,"ev":"decision","prog":"C12","src":"12_nested_logic.cbl","id":0,"stmt":"IF",
+ "at":{"para":"A-MAIN","line":9},"outcome":false,
+ "parts":[{"n":1,"op":"=","result":true,"left":"Y","right":"Y"},
+          {"n":2,"op":"=","result":false,"left":"N","right":"Y"}]}
+```
+
+- **When**: after the condition of each `IF`, `WHEN` (of `EVALUATE` and
+  `SEARCH`) and `UNTIL` has been evaluated, and after each statement that has
+  an `AT END`, `INVALID KEY`, `END-OF-PAGE`, `ON SIZE ERROR`, `ON OVERFLOW` or
+  `ON EXCEPTION` phrase (or its `NOT` form): `outcome` says whether the
+  exception happened. A `CALL ... ON EXCEPTION` is not a decision; its
+  `external` event says `exception`.
+- **`id`** numbers the decision within the program; `"decisions"` in the field
+  table file lists id, `stmt` and line.
+- **`parts`**: the comparisons joined by `AND` and `OR`, numbered `n` from 1 in
+  source order. Only the parts that were evaluated are listed: for
+  `A = 'Y' OR B = 'Y'` with A equal to `Y` there is one. An 88-level name is
+  the comparison with its value; an abbreviated condition (`X = 1 OR 2`) is
+  one part per comparison. `NOT` is not a part: `result` is the comparison's
+  own result.
+- **`left`, `right`**: the values compared, in the fixed form, when the
+  operand is a data item, a literal or a figurative constant. An operand that
+  is an expression or a function is left out, because reporting it would mean
+  computing it a second time. `op` is `=`, `<`, `<=`, `>`, `>=`, `<>`, or the
+  name of a class test (`NUMERIC`, `ALPHABETIC`, ...).
+- **Stops**: `"decision"` can be named in `stops`; it is not a stop by
+  default.
+- The condition's own code is unchanged: each comparison is passed through a
+  runtime function that notes its result and returns it.
+
 ## Tests
 
 ```
@@ -283,6 +321,7 @@ cd cobul/tests && pytest -q        # about three minutes
 | `test_t6_edited.py` | T6 |
 | `test_events.py` | the events, on `tests/programs/*.cbl` |
 | `test_stage2_rerun.py` | stage 2: its three tests on 71 programs, and the rules for copies |
+| `test_stage4_decisions.py` | stage 4: outcomes and parts against clang's branch counts, on 76 programs |
 | `test_stage3_supply.py` | stage 3: feeding a real file's records; `CBACT01C` run for real (T2) and with everything supplied |
 
 The programs of spec section 10 are read from where the spec says they are;

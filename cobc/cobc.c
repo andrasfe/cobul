@@ -9173,6 +9173,7 @@ process_file (struct filename *fn, int status)
 			cobc_free (mptrt);
 		}
 		cobc_parsemem_base = NULL;
+		cb_cobul_forget_conds ();
 		clear_local_codegen_vars ();
 		/* Restore default flags */
 		cb_odoslide = save_odoslide;

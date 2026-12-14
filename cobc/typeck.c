@@ -7169,6 +7169,50 @@ swap_condition_operands (struct cb_binary_op *p)
 	else if (p->op == ']') p->op = '[';
 }
 
+/* cobul: comparisons and their left operands, for -fcobul-decisions */
+
+struct cobul_cond_note {
+	struct cobul_cond_note	*next;
+	cb_tree			cond;
+	cb_tree			left;
+};
+static struct cobul_cond_note	*cobul_cond_notes = NULL;
+
+void
+cb_cobul_note_cond (cb_tree cond, cb_tree left)
+{
+	struct cobul_cond_note *n = cobc_malloc (sizeof (struct cobul_cond_note));
+
+	n->cond = cond;
+	n->left = left;
+	n->next = cobul_cond_notes;
+	cobul_cond_notes = n;
+}
+
+cb_tree
+cb_cobul_cond_left (const cb_tree cond)
+{
+	const struct cobul_cond_note *n;
+
+	for (n = cobul_cond_notes; n; n = n->next) {
+		if (n->cond == cond) {
+			return n->left;
+		}
+	}
+	return NULL;
+}
+
+/* the trees are about to be freed */
+void
+cb_cobul_forget_conds (void)
+{
+	while (cobul_cond_notes) {
+		struct cobul_cond_note *n = cobul_cond_notes;
+		cobul_cond_notes = n->next;
+		cobc_free (n);
+	}
+}
+
 cb_tree
 cb_build_cond (cb_tree x)
 {
@@ -7258,6 +7302,10 @@ cb_build_cond (cb_tree x)
 			ret = cb_build_binary_op (ret, p->op, p->y);
 			if (CB_VALID_TREE (ret)) {
 				CB_BINARY_OP (ret)->flag = p->flag;
+			}
+			if (cb_flag_cobul_decisions
+			 && CB_VALID_TREE (ret) && CB_BINARY_OP_P (ret)) {
+				cb_cobul_note_cond (ret, p->x);
 			}
 		}
 		if (ret != cb_true && ret != cb_false) {

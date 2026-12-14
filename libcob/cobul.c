@@ -68,6 +68,7 @@
 #define EV_PROG_EXIT		0x04
 #define EV_EXTERNAL		0x08
 #define EV_PENDING		0x10	/* before an external operation */
+#define EV_DECISION		0x20
 
 /* what kind of external operation a pending stop is about */
 #define PEND_NONE		0
@@ -1767,6 +1768,8 @@ cmd_stops (const struct jv *cmd)
 				mask |= EV_EXTERNAL;
 			} else if (!strcmp (s, "external_pending")) {
 				mask |= EV_PENDING;
+			} else if (!strcmp (s, "decision")) {
+				mask |= EV_DECISION;
 			} else {
 				return "unknown event type";
 			}
@@ -3471,4 +3474,103 @@ cob_cobul_call_post (cob_cobul_prog *p, const int failed)
 	call_clear (a);
 	ev_emit (&b, EV_EXTERNAL, K_NONE, NULL, (int)(a - acts) + 1, a->depth);
 	sb_free (&b);
+}
+
+/* ---------------------------------------------------------------- */
+/* stage 4: decisions (-fcobul-decisions)                            */
+/* ---------------------------------------------------------------- */
+
+/* the parts of the condition being evaluated, as JSON */
+static struct sb	dec_parts = { NULL, 0, 0 };
+static int		dec_nparts = 0;
+
+static const char *
+part_op_name (const char *op)
+{
+	static const struct {
+		const char *func;
+		const char *name;
+	} tab[] = {
+		{"cob_is_numeric", "NUMERIC"},
+		{"cob_is_alpha", "ALPHABETIC"},
+		{"cob_is_upper", "ALPHABETIC-UPPER"},
+		{"cob_is_lower", "ALPHABETIC-LOWER"},
+		{"cob_is_omitted", "OMITTED"},
+		{NULL, NULL}
+	};
+	int	i;
+
+	for (i = 0; tab[i].func; i++) {
+		if (!strcmp (op, tab[i].func)) {
+			return tab[i].name;
+		}
+	}
+	return op;
+}
+
+/* One part of a condition has been evaluated: a comparison, or a test
+   such as IS NUMERIC.  n numbers the parts of the condition from 1, in
+   source order; left and right are the operands when they are data
+   items or literals.  Returns result. */
+int
+cob_cobul_part (cob_cobul_prog *p, const int n, const char *op,
+		const int result, cob_field *left, cob_field *right)
+{
+	if (!p->on || g.dead) {
+		return result;
+	}
+	if (dec_nparts++) {
+		sb_putc (&dec_parts, ',');
+	}
+	sb_printf (&dec_parts, "{\"n\":%d,\"op\":", n);
+	sb_json_str (&dec_parts, part_op_name (op));
+	sb_printf (&dec_parts, ",\"result\":%s", result ? "true" : "false");
+	if (left) {
+		sb_put (&dec_parts, ",\"left\":");
+		(void)fmt_value (&dec_parts, left);
+	}
+	if (right) {
+		sb_put (&dec_parts, ",\"right\":");
+		(void)fmt_value (&dec_parts, right);
+	}
+	sb_putc (&dec_parts, '}');
+	return result;
+}
+
+/* A condition has been evaluated.  id numbers the decision within the
+   program (as in the field table file); kind is IF, WHEN, UNTIL, AT END
+   and so on.  Returns outcome. */
+int
+cob_cobul_decision (cob_cobul_prog *p, const int id, const unsigned int stmt,
+		    const char *kind, const int outcome)
+{
+	struct act	*a;
+	struct sb	b = { NULL, 0, 0 };
+
+	if (!p->on || g.dead) {
+		return outcome;
+	}
+	a = find_act (p);
+	if (!a) {
+		dec_parts.n = 0;
+		dec_nparts = 0;
+		return outcome;
+	}
+	ev_begin (&b, "decision", p);
+	sb_printf (&b, ",\"id\":%d,\"stmt\":\"%s\"", id, kind);
+	ev_loc (&b, "at", p, a->cur_para, stmt);
+	sb_printf (&b, ",\"outcome\":%s", outcome ? "true" : "false");
+	if (dec_nparts) {
+		sb_put (&b, ",\"parts\":[");
+		sb_put (&b, dec_parts.s);
+		sb_putc (&b, ']');
+	}
+	dec_parts.n = 0;
+	if (dec_parts.s) {
+		dec_parts.s[0] = 0;
+	}
+	dec_nparts = 0;
+	ev_emit (&b, EV_DECISION, K_NONE, NULL, (int)(a - acts) + 1, a->depth);
+	sb_free (&b);
+	return outcome;
 }

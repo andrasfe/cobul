@@ -839,6 +839,29 @@ cobul_alter_ref (const struct cb_label *lp)
 				  cobul_source (lp->common.source_file));
 }
 
+/* decisions (-fcobul-decisions) */
+struct cobul_dec {
+	unsigned int	ref;
+	const char	*kind;
+};
+static struct cobul_dec		*cobul_decs = NULL;
+static int			cobul_ndecs = 0;
+static int			cobul_decs_alloc = 0;
+
+static int
+cobul_add_decision (const unsigned int ref, const char *kind)
+{
+	if (cobul_ndecs == cobul_decs_alloc) {
+		cobul_decs_alloc = cobul_decs_alloc * 2 + 64;
+		cobul_decs = cobc_realloc (cobul_decs,
+			sizeof (struct cobul_dec) * (size_t)cobul_decs_alloc);
+	}
+	cobul_decs[cobul_ndecs].ref = ref;
+	cobul_decs[cobul_ndecs].kind = kind;
+	return cobul_ndecs++;
+}
+
+static void	output_decision_cond (cb_tree, const int, cb_tree, const char *);
 static void	output_cobul_after_funcall (const struct cb_funcall *);
 static void	output_cobul_before_funcall (const struct cb_funcall *);
 
@@ -6125,7 +6148,7 @@ output_search_all (cb_tree table, struct cb_field *p, cb_tree at_end,
 	}
 	output_prefix ();
 	output ("if (");
-	output_cond (when_cond, 1);
+	output_decision_cond (when_cond, 1, when_cond, "WHEN");
 	output (")");
 	output_newline ();
 	output_block_open ();
@@ -7854,7 +7877,7 @@ output_perform_until (struct cb_perform *p, cb_tree l)
 
 	output_prefix ();
 	output ("if (");
-	output_cond (v->until, 0);
+	output_decision_cond (v->until, 0, v->until, "UNTIL");
 	output (")");
 	output_newline ();
 	output_line ("  break;");
@@ -8337,7 +8360,8 @@ output_if (const struct cb_if *ip)
 		skip_else = 0;
 		output_prefix ();
 		output ("if (");
-		output_cond (ip->test, 0);
+		output_decision_cond (ip->test, 0, ip->test,
+				      ip->statement == STMT_IF ? "IF" : "WHEN");
 		output (")");
 		output_newline ();
 		output_block_open ();
@@ -8860,9 +8884,12 @@ output_ec_condition_for_handler (const enum cb_handler_type handler_type)
 	}
 }
 
+static void	output_cobul_handler_decision (const struct cb_statement *);
+
 static void
 output_handler (const struct cb_statement *stmt)
 {
+	output_cobul_handler_decision (stmt);
 	if (stmt->file) {
 		output_ferror_stmt (stmt);
 		return;
@@ -11571,6 +11598,204 @@ cobul_stmt_ref (void)
 	return current_statement ? cobul_ref (CB_TREE (current_statement)) : 0;
 }
 
+/* An operand of a comparison, for the runtime to report its value.
+   Only what the program has in storage or wrote as a literal: anything
+   that would have to be computed again is left out. */
+static void
+output_cobul_operand (cb_tree x, const int id)
+{
+	if (x && CB_REFERENCE_P (x)
+	 && CB_FIELD_P (CB_REFERENCE (x)->value)
+	 && CB_FIELD (CB_REFERENCE (x)->value)->level != 88
+	 && !CB_REFERENCE (x)->check) {
+		output_param (x, id);
+	} else if (x && CB_LITERAL_P (x)) {
+		output_param (x, id);
+	} else if (x == cb_zero || x == cb_space || x == cb_high
+		|| x == cb_low || x == cb_quote) {
+		output_param (x, id);
+	} else {
+		output ("NULL");
+	}
+}
+
+static const char *
+cobul_op_name (const int op)
+{
+	switch (op) {
+	case '=':
+		return "=";
+	case '<':
+		return "<";
+	case '[':
+		return "<=";
+	case '>':
+		return ">";
+	case ']':
+		return ">=";
+	case '~':
+		return "<>";
+	default:
+		return "?";
+	}
+}
+
+static int	cobul_part_no = 0;	/* parts of the condition so far */
+
+/* A condition, with each part that is evaluated reported to the
+   runtime.  The parts are the operands of AND and OR; C's && and ||
+   leave out the same parts COBOL leaves out. */
+static void
+output_cond_cobul (cb_tree x, const int save_flag)
+{
+	const char	*op = "test";
+	cb_tree		left = NULL;
+	cb_tree		right = NULL;
+
+	if (CB_TREE_TAG (x) == CB_TAG_CONST) {
+		output_cond (x, save_flag);
+		return;
+	}
+	if (CB_TREE_TAG (x) == CB_TAG_BINARY_OP) {
+		const struct cb_binary_op	*p = CB_BINARY_OP (x);
+
+		switch (p->op) {
+		case '!':
+			output ("!");
+			output_cond_cobul (p->x, save_flag);
+			return;
+		case '&':
+		case '|':
+			output ("(");
+			output_cond_cobul (p->x, save_flag);
+			output (p->op == '&' ? " && " : " || ");
+			output_newline ();
+			output_prefix ();
+			output ("    ");
+			output_cond_cobul (p->y, save_flag);
+			output (")");
+			return;
+		case '=':
+		case '<':
+		case '[':
+		case '>':
+		case ']':
+		case '~':
+			left = cb_cobul_cond_left (x);
+			right = p->y;
+			op = cobul_op_name (p->op);
+			if (p->flag == BOP_OPERANDS_SWAPPED) {
+				/* report it as the source has it */
+				const cb_tree t = left;
+				left = right;
+				right = t;
+				op = p->op == '<' ? ">" : p->op == '>' ? "<"
+				   : p->op == '[' ? ">=" : p->op == ']' ? "<=" : op;
+			}
+			break;
+		default:
+			break;
+		}
+	} else if (CB_TREE_TAG (x) == CB_TAG_FUNCALL) {
+		const struct cb_funcall *f = CB_FUNCALL (x);
+		op = f->name;
+		if (f->argc >= 1) {
+			left = f->argv[0];
+		}
+	}
+	output ("cob_cobul_part (&cobul_p, %d, \"%s\", ", ++cobul_part_no, op);
+	output_cond (x, save_flag);
+	output (", ");
+	output_cobul_operand (left, 4);
+	output (", ");
+	output_cobul_operand (right, 5);
+	output (")");
+}
+
+/* The condition of an IF, WHEN or UNTIL.  With -fcobul-decisions its
+   outcome goes through the runtime, which reports the decision. */
+static void
+output_decision_cond (cb_tree cond, const int save_flag, cb_tree where,
+		      const char *kind)
+{
+	unsigned int	ref;
+
+	if (!cb_flag_cobul || !cb_flag_cobul_decisions
+	 || CB_TREE_TAG (cond) == CB_TAG_CONST) {
+		output_cond (cond, save_flag);
+		return;
+	}
+	ref = where && where->source_line ? cobul_ref (where) : cobul_stmt_ref ();
+	output ("cob_cobul_decision (&cobul_p, %d, 0x%08X, \"%s\", ",
+		cobul_add_decision (ref, kind), ref, kind);
+	cobul_part_no = 0;
+	output_cond_cobul (cond, save_flag);
+	output (")");
+}
+
+/* The implicit condition of a statement with AT END, INVALID KEY, ON
+   SIZE ERROR and the like (or their NOT forms): did the exception
+   happen?  Reported by an if of its own, placed before the code that
+   acts on it. */
+static void
+output_cobul_handler_decision (const struct cb_statement *stmt)
+{
+	const char	*kind;
+	unsigned int	ref;
+	int		id;
+
+	if (!cb_flag_cobul || !cb_flag_cobul_decisions
+	 || (!stmt->ex_handler && !stmt->not_ex_handler)) {
+		return;
+	}
+	switch (stmt->handler_type) {
+	case AT_END_HANDLER:
+		kind = "AT END";
+		break;
+	case EOP_HANDLER:
+		kind = "END-OF-PAGE";
+		break;
+	case INVALID_KEY_HANDLER:
+		kind = "INVALID KEY";
+		break;
+	case SIZE_ERROR_HANDLER:
+		kind = "ON SIZE ERROR";
+		break;
+	case OVERFLOW_HANDLER:
+		kind = "ON OVERFLOW";
+		break;
+	default:
+		kind = "ON EXCEPTION";
+		break;
+	}
+	ref = cobul_ref (CB_TREE (stmt));
+	id = cobul_add_decision (ref, kind);
+	output_prefix ();
+	output ("if (cob_cobul_decision (&cobul_p, %d, 0x%08X, \"%s\", ",
+		id, ref, kind);
+	switch (stmt->handler_type) {
+	case AT_END_HANDLER:
+	case EOP_HANDLER:
+	case INVALID_KEY_HANDLER:
+		output ("cob_glob_ptr->cob_exception_code == 0x%04x",
+			get_ec_code_for_handler (stmt->handler_type));
+		break;
+	case SIZE_ERROR_HANDLER:
+		output ("(cob_glob_ptr->cob_exception_code & 0xff00) == 0x%04x",
+			CB_EXCEPTION_CODE (COB_EC_SIZE));
+		break;
+	case OVERFLOW_HANDLER:
+		output ("(cob_glob_ptr->cob_exception_code & 0xff00) == 0x%04x",
+			CB_EXCEPTION_CODE (COB_EC_OVERFLOW));
+		break;
+	default:
+		output ("cob_glob_ptr->cob_exception_code != 0");
+		break;
+	}
+	output (")) {;}");
+	output_newline ();
+}
+
 /* Lists the paragraphs of the program in source order.  Every statement
    belongs to a paragraph: where the source has none, the parser made an
    unnamed one.  Sections get no entry of their own; a PERFORM of a
@@ -11755,6 +11980,7 @@ cobul_collect (struct cb_program *prog)
 	cobul_ncnds = 0;
 	cobul_nbases = 0;
 	cobul_nsources = 0;
+	cobul_ndecs = 0;
 	(void)cobul_source (prog->common.source_file);
 
 	cobul_scan_paras (prog);
@@ -12005,6 +12231,19 @@ cobul_write_json (struct cb_program *prog, const char *path)
 			fputs (",\"declarative\":true", fp);
 		}
 		fputc ('}', fp);
+	}
+	if (cobul_ndecs) {
+		fputs ("\n],\n\"decisions\":[", fp);
+		for (i = 0; i < cobul_ndecs; i++) {
+			fprintf (fp, "%s\n {\"id\":%d,\"stmt\":\"%s\",\"line\":%u",
+				 i ? "," : "", i, cobul_decs[i].kind,
+				 COB_GET_LINE_NUM (cobul_decs[i].ref));
+			if (COB_GET_FILE_NUM (cobul_decs[i].ref)) {
+				fprintf (fp, ",\"source\":%u",
+					 COB_GET_FILE_NUM (cobul_decs[i].ref));
+			}
+			fputc ('}', fp);
+		}
 	}
 	fputs ("\n],\n\"fields\":[", fp);
 	for (i = 0; i < cobul_nflds; i++) {

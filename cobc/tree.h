@@ -2370,6 +2370,12 @@ extern void		cb_validate_program_body (struct cb_program *);
 extern cb_tree		cb_build_expr (cb_tree);
 extern cb_tree		cb_build_cond (cb_tree);
 
+/* cobul (-fcobul-decisions): the left operand of a comparison built by
+   cb_build_cond, which the comparison itself no longer carries */
+extern void		cb_cobul_note_cond (cb_tree, cb_tree);
+extern cb_tree		cb_cobul_cond_left (const cb_tree);
+extern void		cb_cobul_forget_conds (void);
+
 extern void		cb_end_cond (cb_tree);
 extern void		cb_save_cond (void);
 extern void		cb_terminate_cond (void);

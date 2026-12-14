@@ -1922,6 +1922,12 @@ COB_EXPIMP int	cob_cobul_accept_pre	(cob_cobul_prog *, cob_field *,
 COB_EXPIMP int	cob_cobul_call_pre	(cob_cobul_prog *, const char *,
 					 cob_field *, const int, const int);
 COB_EXPIMP int	cob_cobul_call_rc	(cob_cobul_prog *);
+COB_EXPIMP int	cob_cobul_part		(cob_cobul_prog *, const int,
+					 const char *, const int,
+					 cob_field *, cob_field *);
+COB_EXPIMP int	cob_cobul_decision	(cob_cobul_prog *, const int,
+					 const unsigned int, const char *,
+					 const int);
 COB_EXPIMP void	cob_cobul_save_status	(cob_file *, cob_field *, const int);
 COB_EXPIMP void	cob_cobul_call_post	(cob_cobul_prog *, const int);
 /* called by the runtime itself */
