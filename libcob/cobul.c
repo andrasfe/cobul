@@ -159,6 +159,7 @@ static struct {
 	int		enabled;
 	int		dead;		/* run is ending: no more events */
 	int		in_signal;
+	int		hello_sent;
 	FILE		*trace;
 	int		trace_state;	/* COBUL_TRACE_STATE=changes */
 	int		fd;		/* controller socket, -1: none */
@@ -176,7 +177,7 @@ static struct {
 	char		*rbuf;
 	size_t		rlen;
 	size_t		rcap;
-} g = { 0, 0, 0, 0, NULL, 0, -1, 0, 0, 0, 0,
+} g = { 0, 0, 0, 0, 0, NULL, 0, -1, 0, 0, 0, 0,
 	EV_PROG_ENTER | EV_BOUNDARY | EV_PROG_EXIT, NULL, 0, 0, NULL,
 	NULL, 0, 0 };
 
@@ -2310,6 +2311,15 @@ cob_cobul_enter (cob_cobul_prog *p, const int para)
 	/* the initial values are what "changes" compares with */
 	if (g.fd >= 0) {
 		snap_baseline (p, SNAP_CTL);
+		if (!g.hello_sent) {
+			g.hello_sent = 1;
+			sb_put (&b, "{\"hello\":1,\"prog\":");
+			sb_json_str (&b, p->prog_id);
+			sb_printf (&b, ",\"pid\":%ld,\"fields\":", (long)getpid ());
+			sb_json_str (&b, p->fields_file);
+			sb_putc (&b, '}');
+			ctl_send_sb (&b);
+		}
 	}
 	if (g.trace_state && g.trace) {
 		snap_baseline (p, SNAP_TRACE);

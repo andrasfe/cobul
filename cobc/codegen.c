@@ -715,6 +715,7 @@ output_local (const char *fmt, ...)
 
 struct cobul_para {
 	const struct cb_label	*label;
+	const struct cb_label	*section;	/* NULL: program has no sections */
 	cb_tree			first_stmt;	/* its first statement, if any */
 	unsigned int		flags;
 };
@@ -11549,6 +11550,7 @@ cobul_stmt_ref (void)
 static void
 cobul_scan_paras (struct cb_program *prog)
 {
+	const struct cb_label	*section = NULL;
 	cb_tree	l;
 	int	cur = -1;
 	int	i;
@@ -11583,6 +11585,9 @@ cobul_scan_paras (struct cb_program *prog)
 			cobul_nentries++;
 			continue;
 		}
+		if (lp->flag_section && !lp->flag_skip_label) {
+			section = lp->flag_dummy_section ? NULL : lp;
+		}
 		if (lp->flag_section
 		 || lp->flag_dummy_exit
 		 || lp->flag_next_sentence
@@ -11597,10 +11602,10 @@ cobul_scan_paras (struct cb_program *prog)
 		}
 		cur = cobul_nparas++;
 		cobul_paras[cur].label = lp;
+		cobul_paras[cur].section = section;
 		cobul_paras[cur].first_stmt = NULL;
 		cobul_paras[cur].flags = 0;
-		if (lp->flag_dummy_paragraph
-		 && lp->section && !lp->section->flag_dummy_section) {
+		if (lp->flag_dummy_paragraph && section) {
 			cobul_paras[cur].flags |= COB_COBUL_PARA_SECTION;
 		}
 		if (lp->flag_declaratives) {
@@ -11959,9 +11964,9 @@ cobul_write_json (struct cb_program *prog, const char *path)
 		const struct cb_label *lp = cobul_paras[i].label;
 		fprintf (fp, "%s\n {\"id\":%d,\"name\":", i ? "," : "", i);
 		cobul_json_text (fp, lp->flag_dummy_paragraph ? NULL : (const char *)lp->name);
-		if (lp->section && !lp->section->flag_dummy_section) {
+		if (cobul_paras[i].section) {
 			fputs (",\"section\":", fp);
-			cobul_json_text (fp, (const char *)lp->section->name);
+			cobul_json_text (fp, (const char *)cobul_paras[i].section->name);
 		}
 		fprintf (fp, ",\"line\":%d", CB_TREE (lp)->source_line);
 		if (cobul_source (CB_TREE (lp)->source_file)) {
@@ -12027,7 +12032,8 @@ cobul_write_json (struct cb_program *prog, const char *path)
 		}
 		if (f->flag_occurs) {
 			fprintf (fp, ",\"occurs\":{\"min\":%d,\"max\":%d",
-				 f->occurs_min, f->occurs_max);
+				 f->depending ? f->occurs_min : f->occurs_max,
+				 f->occurs_max);
 			if (f->depending) {
 				fprintf (fp, ",\"depending\":%d",
 					 cobul_field_index (cb_code_field (f->depending)));
@@ -12119,8 +12125,8 @@ output_cobul_tables (struct cb_program *prog, cb_tree parameter_list)
 			output_cobul_c_string ((const char *)lp->name);
 		}
 		output (", ");
-		if (lp->section && !lp->section->flag_dummy_section) {
-			output_cobul_c_string ((const char *)lp->section->name);
+		if (cobul_paras[i].section) {
+			output_cobul_c_string ((const char *)cobul_paras[i].section->name);
 		} else {
 			output ("NULL");
 		}

@@ -209,3 +209,17 @@ def dir_files(d: Path, ignore=()) -> dict:
         if p.is_file() and p.name not in ignore:
             out[str(p.relative_to(d))] = p.read_bytes()
     return out
+
+
+# ------------------------------------------------------- own test programs
+
+PROGRAMS_DIR = Path(__file__).parent / "programs"
+
+
+def own_program(name: str) -> Path:
+    return PROGRAMS_DIR / (name + ".cbl")
+
+
+def build_cobul(src: Path, outdir: Path, flags=(), includes=()) -> Path:
+    return compile_prog(FORK_COBC, src, outdir, flags=["-fcobul", *flags],
+                        includes=includes)

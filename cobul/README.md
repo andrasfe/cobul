@@ -1,0 +1,237 @@
+# cobul
+
+A fork of GnuCOBOL 3.2.0 whose compiled programs can be traced, paused and
+edited while they run. `SPEC.md` in the top directory says what it is for and
+what it must do; this file says how to build and use what exists, and records
+the choices made where the spec left room.
+
+## Status
+
+| Step | State |
+|---|---|
+| M0 stock build in the fork | done |
+| M1 `-fcobul`, events, trace file | done |
+| M2 field table, controller, `stops`, `get`, `changes`, `continue`, `run_to` | done |
+| M3 `set`, entry values, edited flag (stage 1 complete) | done |
+| M4 – M7 (stages 2 to 5) | see the end of this file |
+
+## Build
+
+```
+cobul/build.sh          # builds into ./_inst; the compiler is _inst/bin/cobc
+```
+
+Needs a C compiler, make, GMP, Berkeley DB, json-c, libxml2 and ncurses
+(Homebrew: `gmp berkeley-db json-c`). No autotools, bison or help2man: the
+tree carries GnuCOBOL's generated files, and the script touches them so that
+make does not try to regenerate them after a git checkout.
+
+## Use
+
+```
+_inst/bin/cobc -x -fcobul -std=ibm -Wno-dialect -frelax-syntax-checks PROG.cbl
+```
+
+writes `PROG` and `<PROGRAM-ID>.cobul.json` (the field table) into the
+directory of the output file.
+
+| Run with | Effect |
+|---|---|
+| nothing | runs as usual |
+| `COBUL_TRACE=<file>` | every event, one JSON object per line |
+| `COBUL_TRACE_STATE=changes` | boundaries also list the fields that changed since the previous boundary |
+| `COBUL_CTL=<socket>` | connect to a controller on this Unix socket |
+| `COBUL_MAX_EVENTS=<n>` | end the run with status 98 when event n+1 would be reported |
+
+`cobul/cobulctl.py` is a controller in Python (standard library only):
+
+```python
+from cobulctl import Controller
+
+with Controller() as ctl:
+    s = ctl.start(["./CBACT01C"])
+    s.set("WS-MAX-RECORDS", "3")       # entry value
+    stop = s.run_to("1000-ACCTFILE-GET-NEXT")
+    print(stop["event"], s.changes())
+    s.run()                            # continue to the end
+```
+
+## Events
+
+Every event has `seq`, `ev`, `prog` and `src` (the file name of the program's
+source, without directory). A place in the program is written
+`{"para": ..., "section": ..., "line": ...}`: `section` only when the program
+has sections, and `src` inside it only when the line is in another file (a
+copybook) than the program's own.
+
+```json
+{"seq":1,"ev":"prog_enter","prog":"TEST04","src":"test04_perform.cbl","to":{"para":"MAIN-PARA","line":9}}
+{"seq":2,"ev":"boundary","prog":"TEST04","src":"test04_perform.cbl","kind":"perform","from":{"para":"MAIN-PARA","line":10},"to":{"para":"ADD-ONE","line":20},"depth":1}
+{"seq":3,"ev":"boundary","prog":"TEST04","src":"test04_perform.cbl","kind":"return","from":{"para":"ADD-ONE","line":21},"to":{"para":"MAIN-PARA","line":10},"depth":0}
+{"seq":6,"ev":"external","prog":"FILES","src":"FILES.cbl","op":"file","at":{"para":"WRITE-ONE","line":46},"file":"OUT-FILE","stmt":"WRITE","status":"00","record":"001RECORD "}
+{"seq":6,"ev":"external","prog":"CALLS","src":"CALLS.cbl","op":"call","at":{"para":"MAIN-PARA","line":16},"name":"C$TOUPPER","args":[{"before":"hello","after":"HELLO"},{"before":"5","after":"5"}],"return_code":0}
+{"seq":2,"ev":"external","prog":"FILES","src":"FILES.cbl","op":"accept","at":{"para":"MAIN-PARA","line":32},"source":"DATE","value":"261214"}
+{"seq":11,"ev":"prog_exit","prog":"TEST04","src":"test04_perform.cbl","from":{"para":"MAIN-PARA","line":19},"how":"stop_run","return_code":0,"edited":false}
+```
+
+Lines:
+
+- **Into a paragraph** (`to` of `prog_enter`, `perform`, `goto`,
+  `fall_through`): the line of the paragraph header.
+- **`from` of `perform` and `goto`**: the line of the `PERFORM` or `GO TO`.
+- **`from` of `fall_through`, `return`, `prog_exit`**: the line of the last
+  statement that executed in the paragraph being left. Clauses (`WHEN`,
+  `ELSE`, `UNTIL`) are not statements. After a `PERFORM` returns, the last
+  statement executed is that `PERFORM`.
+- **`to` of `return`**: the line of the `PERFORM` returned to.
+
+Details the spec leaves open:
+
+- **The first paragraph** is named by `prog_enter`; no boundary is reported
+  for entering it. So the paragraphs a run enters are `prog_enter.to` followed
+  by the `to` of every `perform`, `fall_through` and `goto`. That list is what
+  T3 compares with stock GnuCOBOL's `-ftraceall` output.
+- **Statements outside any paragraph** (at the start of the PROCEDURE
+  DIVISION or of a section) are in a paragraph with `"para": null`.
+- **`prog_enter` of a called program** adds `caller` and `args`: the
+  `PROCEDURE DIVISION USING` items with their values.
+- **`prog_exit`** carries `return_code`; `edited` only for the main program.
+  `STOP RUN` in a called program ends every running program, innermost first,
+  each with `how: stop_run`.
+- **`abend`** is reported when the runtime shuts down while programs are still
+  running (a runtime error). It is a stop like any `prog_exit` of the main
+  program, so the final values can be read. When the run is ended by a signal
+  nothing more is reported: it is not safe to.
+- **A failed `CALL`** with `ON EXCEPTION` is an `external` event with
+  `"exception": true`.
+- **Ends that are not the program's doing**: the trace gets a last `prog_exit`
+  with `how` `event_limit` (status 98) or `killed` (status 97: the `kill`
+  command, a closed connection, a message that cannot be parsed).
+- **Declaratives** (open question 1): entering a `USE` procedure is a
+  `perform` with `"declarative": true`. Not a fifth kind, for now.
+- **Leaving a `PERFORM` by `GO TO`** (open question 2): a `goto`, `depth`
+  unchanged, as the spec proposes.
+- **`open_performs`** is added to boundaries after
+  `{"cmd":"stops","open_performs":true}`; the `performs` command returns it at
+  any stop. Each entry: `{"ends_at": <paragraph or section>, "returns_to":
+  {"para", "line"}}`, innermost first.
+
+## Variables
+
+**Field table.** `<program>.cobul.json` holds `program`, `sources`,
+`paragraphs` and `fields`. A field:
+
+```json
+{"id":7,"name":"T-COMP3","qname":"T-COMP3","storage":"WORKING-STORAGE","level":1,
+ "parent":null,"offset":0,"size":5,"type":"numeric","picture":"S9(7)V99",
+ "digits":9,"scale":2,"signed":true,"usage":"COMP-3","line":15}
+```
+
+plus `occurs` (`min`, `max`, `depending`: a field id), `redefines` (a field
+id), `conditions` (the 88-level names with their values) and `source` (index
+into `sources`, when not the program's own file). `offset` is from the start
+of the level 01 item; `size` is one occurrence. `RETURN-CODE` is in the table
+(id 0); other special registers only when the program uses them.
+
+**Naming a field** in `get` and `set`: `NAME`, `NAME(2)`, `NAME(2,3)`,
+`NAME OF GROUP`, `GROUP.NAME`, `#12` or the number 12 (its id), `#12(3)`.
+Letter case does not matter. A name that fits several fields is refused; the
+message says to qualify it. Without `"prog"`, the running programs are
+searched from the innermost outwards, then the other loaded ones.
+
+**Values** (spec 6.2): a number is a string with the declared decimal places
+(`"-123.45"`, `"7.00"`, `"3"`); everything else is a string of exactly the
+field's size. One character per byte: a byte that is not printable ASCII is
+sent as `\u00XX`, and a controller gets the bytes back by encoding the string
+as Latin-1. `COMP-1` and `COMP-2` are written with as many digits as
+identify the value (`"1.5"`).
+
+**`get`**: `{"cmd":"get","fields":["A","B(2)",12]}`, or `"all":true`.
+Options: `"raw":true` adds `hex`; `"groups":true` includes group items in
+`all`; `"prog":"NAME"`. A table item named without subscripts gives every
+occurrence (for `OCCURS DEPENDING ON`, as many as there are now). Reply:
+`"fields":[{"name":"B(2)","id":4,"value":"..."}]`; an invalid number has
+`"value":null,"valid":false`; an item without an address (a LINKAGE item that
+was not passed) has `"value":null,"available":false` (open question 3).
+
+**`changes`**: the elementary items whose bytes differ from the previous
+`changes` call; the first call compares with the state at program start.
+`"groups":true` adds the groups that contain them. Items that redefine
+changed bytes are listed too.
+
+**`set`**: `{"cmd":"set","name":"A","value":"3"}` or `"hex":"F0F1"`.
+
+- A numeric item takes a decimal number (`"-12.5"`, or a JSON number) and is
+  set as `MOVE -12.5 TO A` would: truncation, sign and decimal alignment by
+  COBOL's rules. Anything else is refused; use `hex` to store other bytes.
+- Every other item (alphanumeric, alphabetic, edited, group) is set as
+  `MOVE 'value' TO A` would.
+- An 88-level name takes `true`.
+- T4 checks all of this against a COBOL program compiled with *stock*
+  GnuCOBOL that does the same `MOVE`s (253 cases).
+
+**Edited runs**: a successful `set` at any stop after the first makes the run
+edited. `prog_exit` of the main program says `"edited": true`, both at the
+stop and in the trace. A `set` at the `prog_exit` stop itself comes after the
+event was written.
+
+## Controller protocol
+
+As spec section 8. Commands: `stops`, `get`, `changes`, `set`, `continue`,
+`run_to`, `kill`, and two additions: `performs` (above) and `flush` (flush the
+program's standard output and error, so a controller can read what the
+program has displayed so far).
+
+- **`stops`**: `{"cmd":"stops","events":["boundary","external"],"paras":["1000-*"]}`.
+  `events` replaces the set of event types to stop at (`prog_enter`,
+  `boundary`, `prog_exit`, `external`). `paras` limits boundary stops to those
+  whose `to` paragraph matches one of the patterns; `[]` removes the limit.
+- **Always stops**: the main program's `prog_enter` and `prog_exit`, whatever
+  `stops` says, also during `run_to`.
+- **`run_to`** stops at the next `perform`, `goto` or `fall_through` whose `to`
+  is the named paragraph.
+
+## Tests
+
+```
+cd cobul/tests && pytest -q        # about three minutes
+```
+
+| File | Checks |
+|---|---|
+| `test_t1_no_flag.py` | T1 on all 82 programs; M0 |
+| `test_t2_same_behaviour.py` | T2 without variables, with tracing, with state tracing |
+| `test_controller.py` | T2 under a controller; the protocol |
+| `test_t3_paragraph_order.py` | T3 against stock `-ftraceall` (71 programs) and the hand-written references (13) |
+| `test_t4_set_like_move.py` | T4 |
+| `test_t5_field_table.py` | T5 on all programs |
+| `test_t6_edited.py` | T6 |
+| `test_events.py` | the events, on `tests/programs/*.cbl` |
+
+The programs of spec section 10 are read from where the spec says they are;
+`tests/common.py` names the environment variables that override the places.
+The stock compiler is `/opt/homebrew/bin/cobc` (`COBUL_STOCK_COBC`).
+
+## How it is built
+
+- **`cobc/flag.def`**: the flags `-fcobul` and `-fcobul-decisions`.
+- **`cobc/codegen.c`**: everything marked `cobul`. With the flag, each program
+  function gets a `cobul_p` structure describing its paragraphs and data
+  items, and calls to the runtime: at program start and end, after each
+  paragraph label, before the jump of each `PERFORM` and `GO TO`, in the
+  implicit `PERFORM` return block, around `CALL`, after file and `ACCEPT`
+  calls. Each statement stores its line in `cobul_p.stmt`. Every call is
+  guarded by `if (cobul_p.on)`, which the runtime leaves at 0 unless a
+  `COBUL_` variable is set.
+- **`libcob/cobul.c`**: the runtime: events, trace file, controller, values.
+- **`libcob/common.h`**: the structures and prototypes shared by the two.
+- **`libcob/common.c`**: one call, so that programs still running when the
+  runtime shuts down are reported as abended.
+
+Limits:
+
+- A program compiled with `-fodoslide` is not supported: field addresses are
+  taken as fixed.
+- A recursive program's parameters and LOCAL-STORAGE are those of its
+  innermost call.
+- The man page and `cobc --help` text for the new flags are not regenerated.

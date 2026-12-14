@@ -1,0 +1,239 @@
+"""A controller for programs compiled with ``cobc -fcobul``.
+
+The compiled program connects to a Unix socket named by ``COBUL_CTL`` and
+stops where the controller asks (SPEC.md section 8).  This module is the
+controller side: it listens, starts the program, and gives each connection a
+``Session`` with one method per command.
+
+    from cobulctl import Controller
+
+    with Controller() as ctl:
+        s = ctl.start(["./CBACT01C"])
+        print(s.stop["event"])            # prog_enter of the main program
+        s.set("WS-MAX-RECORDS", "3")      # an entry value
+        while s.cont():                   # next stop, or None at the end
+            print(s.stop["event"]["ev"], s.changes())
+        print(s.wait())                   # exit status
+
+Only the standard library is used.  Values are strings with one character
+per byte (SPEC.md 6.2); ``Session.bytes_of`` turns one back into bytes.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import tempfile
+
+
+class CobulError(Exception):
+    """A command the program refused; the message is the program's."""
+
+
+class Session:
+    """One connection: the original run, or (stage 2) a copy of it."""
+
+    def __init__(self, controller: "Controller", conn: socket.socket,
+                 proc: subprocess.Popen | None = None):
+        self.controller = controller
+        self.conn = conn
+        self.file = conn.makefile("rwb")
+        self.proc = proc
+        self.hello: dict = {}
+        self.stop: dict | None = None     # the stop the program is at
+        self.ended = False
+        self._id = 0
+        self.hello = self._read()
+        if self.hello is None or "hello" not in self.hello:
+            raise CobulError("the program did not say hello")
+        self._next_stop()
+
+    # ---- wire
+
+    def _read(self):
+        line = self.file.readline()
+        if not line:
+            return None
+        return json.loads(line.decode("latin-1"))
+
+    def _next_stop(self):
+        msg = self._read()
+        if msg is None:
+            self.stop = None
+            self.ended = True
+        else:
+            self.stop = msg
+        return self.stop
+
+    def cmd(self, name: str, /, **args) -> dict:
+        """Send one command and return its reply.  Raises CobulError when
+        the program answers ok: false."""
+        if self.ended:
+            raise CobulError("the program has ended")
+        self._id += 1
+        msg = {"id": self._id, "cmd": name}
+        msg.update({k: v for k, v in args.items() if v is not None})
+        self.file.write(json.dumps(msg).encode("ascii") + b"\n")
+        self.file.flush()
+        reply = self._read()
+        if reply is None:
+            self.ended = True
+            self.stop = None
+            raise CobulError("connection closed")
+        if not reply.get("ok"):
+            raise CobulError(reply.get("error", "refused"))
+        return reply
+
+    # ---- reading and writing variables
+
+    def get(self, *fields, all: bool = False, raw: bool = False,
+            groups: bool = False, prog: str | None = None) -> list[dict]:
+        """Read fields by name or id; with all=True, every field."""
+        return self.cmd("get", fields=list(fields) or None,
+                        all=True if all else None,
+                        raw=True if raw else None,
+                        groups=True if groups else None,
+                        prog=prog)["fields"]
+
+    def value(self, field, prog: str | None = None):
+        """The value of one field (one occurrence)."""
+        got = self.get(field, prog=prog)
+        if len(got) != 1:
+            raise CobulError(f"{field} names {len(got)} values")
+        return got[0]["value"]
+
+    def changes(self, raw: bool = False, groups: bool = False) -> list[dict]:
+        """Fields changed since the previous call (or the program start)."""
+        return self.cmd("changes", raw=True if raw else None,
+                        groups=True if groups else None)["fields"]
+
+    def set(self, field, value=None, *, hex: str | None = None,
+            prog: str | None = None) -> None:
+        """Write a field: by value (as a COBOL MOVE would), by hex bytes,
+        or - for an 88-level name - value=True."""
+        self.cmd("set", name=field, value=value, hex=hex, prog=prog)
+
+    # ---- running
+
+    def stops(self, events: list[str] | None = None,
+              paras: list[str] | None = None,
+              open_performs: bool | None = None) -> None:
+        """Choose where to stop: event types and paragraph patterns."""
+        self.cmd("stops", events=events, paras=paras,
+                 open_performs=open_performs)
+
+    def cont(self) -> dict | None:
+        """Resume until the next stop.  Returns it, or None when the
+        program has ended."""
+        self.cmd("continue")
+        return self._next_stop()
+
+    def run_to(self, para: str) -> dict | None:
+        """Resume until the next boundary into the named paragraph."""
+        self.cmd("run_to", para=para)
+        return self._next_stop()
+
+    def run(self) -> list[dict]:
+        """Answer continue at every stop until the end; the events seen."""
+        events = []
+        while self.stop is not None:
+            events.append(self.stop["event"])
+            self.cont()
+        return events
+
+    def kill(self) -> None:
+        """End the run now (exit status 97)."""
+        try:
+            self.cmd("kill")
+        except CobulError:
+            pass
+        self.ended = True
+        self.stop = None
+
+    def performs(self) -> list[dict]:
+        """The open PERFORMs, innermost first."""
+        return self.cmd("performs")["open_performs"]
+
+    # ---- end
+
+    def wait(self, timeout: float | None = 60) -> int | None:
+        """Exit status of the program, once it has ended."""
+        if self.proc is None:
+            return None
+        return self.proc.wait(timeout=timeout)
+
+    def close(self) -> None:
+        try:
+            self.file.close()
+            self.conn.close()
+        except OSError:
+            pass
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait()
+
+    @staticmethod
+    def bytes_of(value: str) -> bytes:
+        """The bytes of a non-numeric value."""
+        return value.encode("latin-1")
+
+
+class Controller:
+    """Listens on a Unix socket and starts programs that connect to it."""
+
+    def __init__(self, path: str | None = None):
+        self._dir = None
+        if path is None:
+            # socket paths are short: about 100 bytes at most
+            self._dir = tempfile.mkdtemp(prefix="cobul")
+            path = os.path.join(self._dir, "ctl")
+        self.path = path
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(path)
+        self.listener.listen(16)
+        self.sessions: list[Session] = []
+
+    def start(self, argv, *, cwd=None, env=None, stdin=subprocess.DEVNULL,
+              stdout=None, stderr=None, timeout: float = 30) -> Session:
+        """Start a program under control.  Returns its session, stopped at
+        the main program's prog_enter."""
+        env = dict(os.environ if env is None else env)
+        env["COBUL_CTL"] = self.path
+        proc = subprocess.Popen([str(a) for a in argv], cwd=cwd, env=env,
+                                stdin=stdin, stdout=stdout, stderr=stderr)
+        return self.accept(proc=proc, timeout=timeout)
+
+    def accept(self, proc=None, timeout: float = 30) -> Session:
+        """Wait for a program (or a copy) to connect."""
+        self.listener.settimeout(timeout)
+        try:
+            conn, _ = self.listener.accept()
+        except socket.timeout:
+            if proc is not None:
+                proc.kill()
+                proc.wait()
+            raise CobulError("the program did not connect; was it "
+                             "compiled with -fcobul?") from None
+        conn.settimeout(None)
+        session = Session(self, conn, proc)
+        self.sessions.append(session)
+        return session
+
+    def close(self) -> None:
+        for s in self.sessions:
+            s.close()
+        self.listener.close()
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
+        if self._dir:
+            shutil.rmtree(self._dir, ignore_errors=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
