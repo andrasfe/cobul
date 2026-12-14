@@ -391,6 +391,12 @@ python3 bench.py                   # speed
 | `test_stage3_supply.py` | stage 3: feeding a real file's records; `CBACT01C` with everything supplied |
 | `test_carddemo_runs.py` | T2 on four CardDemo batch programs run for real, with their indexed input loaded from the sample data |
 
+GnuCOBOL's own regression suite (`make -C build/tests check`, 1273 tests)
+gives the same result for the fork as for the untouched 3.2.0 source built
+the same way on this machine: the same 89 tests fail in both, all of them
+because the macOS linker prints a deprecation warning for every module it
+builds.
+
 What is run of spec section 10:
 
 - **Small programs (58) and control flow (13)**: every test.
