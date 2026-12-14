@@ -370,7 +370,7 @@ COB_LIBRARY_PATH=build  ./CICSRUN COSGN00C        # under a controller
 ## Tests
 
 ```
-cd cobul/tests && pytest -q        # about five minutes, 1075 tests
+cd cobul/tests && pytest -q        # about five minutes, 1074 tests
 python3 memcheck.py                # macOS: the runtime under Guard Malloc
 python3 bench.py                   # speed
 ```
