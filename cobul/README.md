@@ -370,7 +370,9 @@ COB_LIBRARY_PATH=build  ./CICSRUN COSGN00C        # under a controller
 ## Tests
 
 ```
-cd cobul/tests && pytest -q        # about three minutes
+cd cobul/tests && pytest -q        # about five minutes, 1068 tests
+python3 memcheck.py                # macOS: the runtime under Guard Malloc
+python3 bench.py                   # speed
 ```
 
 | File | Checks |
@@ -391,6 +393,40 @@ cd cobul/tests && pytest -q        # about three minutes
 The programs of spec section 10 are read from where the spec says they are;
 `tests/common.py` names the environment variables that override the places.
 The stock compiler is `/opt/homebrew/bin/cobc` (`COBUL_STOCK_COBC`).
+
+## Speed
+
+Measured, not judged (spec section 9). `python3 cobul/tests/bench.py`, a
+paragraph with a `DIVIDE` and an `IF` performed a million times, on the
+machine this was built on (Apple silicon, December 14, 2026):
+
+| Run | Seconds | Against stock |
+|---|---|---|
+| stock GnuCOBOL 3.2.0 | 0.21 | 1.0 |
+| `-fcobul`, no variable set | 0.22 | 1.1 |
+| `-fcobul -fcobul-decisions`, no variable set | 0.23 | 1.1 |
+| `-fcobul`, `COBUL_TRACE` (2,000,002 events) | 1.48 | 7.0 |
+| the same with `COBUL_TRACE_STATE=changes` | 1.90 | 9.0 |
+| `-fcobul -fcobul-decisions`, `COBUL_TRACE` (4,000,003 events) | 2.51 | 11.9 |
+
+Under a controller that continues at every stop: 17 microseconds a stop
+(40,002 stops in 0.68 s). Nothing reads all storage unless asked: `changes`,
+`get` with `all`, and `COBUL_TRACE_STATE` are the only things that do.
+
+## Open questions of the spec
+
+What the code does today, until they are decided:
+
+1. **Declaratives**: a `perform` boundary with `"declarative": true`.
+2. **Leaving a `PERFORM` by `GO TO`**: a `goto` with `depth` unchanged; the
+   `PERFORM` stays open and `open_performs` shows it.
+3. **`LINKAGE` items with no address**: `get` says `"available": false`,
+   `set` is refused.
+4. **Character set**: one character per byte, whatever the bytes are; no
+   EBCDIC anywhere. The CICS stand-in copybooks use ASCII values.
+5. **Java side**: not decided here. Paragraphs are identified by name and,
+   in the field table file, by id and line; decisions by id and line.
+6. **Running a paragraph the program has not reached**: not built.
 
 ## How it is built
 

@@ -197,7 +197,11 @@ def test_supply_call_results(tmp_path):
         assert stop["event"]["name"] == "C$TOUPPER"
         with pytest.raises(CobulError, match="no ON EXCEPTION"):
             s.supply(exception=True)
-        s.supply(args=["WORLD"])
+        # the second argument is BY VALUE 5: a literal is left alone
+        done = s.supply(args=["WORLD", "9"])
+        assert done["event"]["args"] == [
+            {"before": "hello", "after": "WORLD"},
+            {"before": "5", "after": "5"}]
         stop = s.cont()
         assert stop["event"]["name"] == "NOSUCHPG"
         stop = s.supply(exception=True)

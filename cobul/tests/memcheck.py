@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Run the runtime's code paths under macOS Guard Malloc.
+
+Guard Malloc (/usr/lib/libgmalloc.dylib) puts every heap block at the end
+of its own page, so a write or read past the end of a block faults at
+once.  This script compiles the test programs with -fcobul (the compiler
+itself runs guarded too) and drives them through tracing, the controller
+commands, marks and copies, supplied results and decisions.  It passes if
+no process dies of a signal.
+
+    python3 memcheck.py
+"""
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from cobulctl import CobulError, Controller          # noqa: E402
+from common import BASE_FLAGS, FORK_COBC, clean_env, own_program   # noqa: E402
+
+# a value for each kind of field of programs/TYPES.cbl
+SETS = [(f, v) for f in ("T-NUM-U", "T-NUM-S", "T-NUM-SL", "T-COMP",
+                         "T-COMP-18", "T-COMP3", "T-COMP5", "T-FLOAT",
+                         "T-DOUBLE", "T-CELL(2,3)")
+        for v in ("0", "-3", "123.45", "99999999999999999", "0.005")]
+SETS += [(f, v) for f in ("T-ALPHA", "T-ALNUM", "T-ALNUM-J", "T-EDIT-X",
+                          "T-EDIT-Z", "T-GROUP", "T-TAG(3)", "T-TABLE")
+         for v in ("ABC", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "-12.5", "")]
+SETS += [(c, True) for c in ("T-FLAG-YES", "T-CODE-LOW", "T-CODE-ZERO",
+                             "T-HIGH-HV", "T-HIGH-ALL")]
+
+GUARD = "/usr/lib/libgmalloc.dylib"
+failures = []
+
+
+def env(extra=None):
+    e = clean_env(extra)
+    e["DYLD_INSERT_LIBRARIES"] = GUARD
+    return e
+
+
+def check(what, rc):
+    if rc is None or rc < 0:
+        failures.append(f"{what}: died of signal {rc}")
+    print(f"  {'ok ' if rc is not None and rc >= 0 else 'BAD'} {what} (status {rc})")
+
+
+def build(name, d, flags=("-fcobul", "-fcobul-decisions")):
+    out = d / name
+    p = subprocess.run([FORK_COBC, "-x", *flags, *BASE_FLAGS, "-o", out,
+                        own_program(name)], cwd=d, env=env(),
+                       capture_output=True)
+    check(f"compile {name}", p.returncode)
+    return out
+
+
+def traced(exe, d, **extra):
+    p = subprocess.run([exe], cwd=d, capture_output=True,
+                       env=env({"COBUL_TRACE": str(d / "t.jsonl"),
+                                "COBUL_TRACE_STATE": "changes", **extra}))
+    check(f"trace {exe.name}", p.returncode)
+
+
+def start(ctl, exe, d):
+    return ctl.start([exe], cwd=d, env=env(), stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, timeout=120)
+
+
+def main():
+    if not os.path.exists(GUARD):
+        print("Guard Malloc is not available here")
+        return 0
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        exes = {n: build(n, d) for n in
+                ("TYPES", "FLOW", "FILES", "CALLS", "ENDS")}
+        for exe in exes.values():
+            traced(exe, d)
+
+        with Controller() as ctl:
+            # every way of reading and writing a field
+            s = start(ctl, exes["TYPES"], d)
+            s.get(all=True, raw=True, groups=True)
+            for ref, value in SETS:
+                s.set(ref, value)
+            s.get(all=True, raw=True)
+            s.changes(raw=True, groups=True)
+            for bad in ("NO-SUCH", "T-DUP", "T-CELL(9,9)", "T-CELL(1",
+                        "#9999", "A OF B OF C OF D", "X" * 500):
+                try:
+                    s.get(bad)
+                except CobulError:
+                    pass
+            for hexval in ("", "4", "ZZ", "41" * 5000):
+                try:
+                    s.set("T-ALNUM", hex=hexval)
+                except CobulError:
+                    pass
+            s.set("T-ALNUM", "y" * 5000)
+            s.run()
+            check("controller TYPES", s.wait())
+
+            # stops, marks, copies
+            s = start(ctl, exes["FLOW"], d)
+            s.stops(events=["boundary", "decision", "external"],
+                    paras=["WORK-*", "*"], open_performs=True)
+            s.run_to("WORK-FIRST")
+            m = s.mark()
+            for _ in range(3):
+                c = s.rerun(m, stdout=str(d / "c.out"), max_events=50)
+                c.set("WS-STEPS", "9")
+                c.finish()
+                c.changes()
+                m2 = c.mark()
+                g = c.rerun(m2)
+                g.performs()
+                g.drop()
+                c.drop(m2)
+                c.drop()
+            s.drop(m)
+            s.run()
+            check("controller FLOW with copies", s.wait())
+
+            # supplied results
+            s = start(ctl, exes["FILES"], d)
+            s.stops(events=["external_pending", "external", "decision"])
+            stop = s.cont()
+            n = 0
+            while stop is not None:
+                e = stop["event"]
+                if e["ev"] != "external_pending":
+                    stop = s.cont()
+                elif e["op"] == "accept":
+                    stop = s.supply(value="x" * 300,
+                                    fields={"WS-COUNT": "7"})
+                elif e["stmt"] == "READ":
+                    n += 1
+                    stop = s.supply(status="00", record="R" * 500) \
+                        if n < 4 else s.supply(status="10")
+                else:
+                    stop = s.supply(status="00")
+            check("controller FILES with supply", s.wait())
+
+            s = start(ctl, exes["CALLS"], d)
+            s.stops(events=["external_pending"])
+            stop = s.cont()
+            while stop is not None:
+                stop = s.supply(args=["1", "2", "3"], return_code=2) \
+                    if stop["event"]["ev"] == "external_pending" \
+                    and stop["event"]["name"] != "CALLEE" else s.cont()
+            check("controller CALLS with supply", s.wait())
+
+            s = start(ctl, exes["ENDS"], d)
+            s.set("WS-MODE", "3")
+            s.run()
+            check("controller ENDS abend", s.wait())
+    print("FAILED:\n " + "\n ".join(failures) if failures else "no memory errors")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

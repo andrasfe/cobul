@@ -3471,7 +3471,10 @@ cob_cobul_call_pre (cob_cobul_prog *p, const char *name, cob_field *name_field,
 				const struct jv	*v = args->items[i];
 				cob_field	*f = a->call_fields[i];
 
-				if (!f || !f->data) {
+				/* a literal or BY VALUE argument is not the
+				   program's to have changed */
+				if (!f || !f->data
+				 || (f->attr->flags & COB_FLAG_CONSTANT)) {
 					continue;
 				}
 				if (v->t == J_STR || v->t == J_NUM) {
