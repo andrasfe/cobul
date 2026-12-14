@@ -16,7 +16,7 @@ the choices made where the spec left room.
 | M4 stage 2: `mark`, `rerun`, `finish`, `drop` | done |
 | M5 stage 3: the controller supplies external results | done |
 | M6 stage 4: decisions | done |
-| M7 stage 5: CICS | see the end of this file |
+| M7 stage 5: CICS | done |
 
 ## Build
 
@@ -304,6 +304,69 @@ cobc -x -fcobul -fcobul-decisions ... PROG.cbl
 - The condition's own code is unchanged: each comparison is passed through a
   runtime function that notes its result and returns it.
 
+## Stage 5: CICS
+
+```
+cobul/cics/cicspp.py COSGN00C.cbl -o build/COSGN00C.cbl --list
+cobc -m -fcobul ... -I cobul/cics/copy -I <copybooks> build/COSGN00C.cbl
+cobc -x -fcobul ... -I cobul/cics/copy cobul/cics/CICSRUN.cbl
+COB_LIBRARY_PATH=build  ./CICSRUN COSGN00C        # under a controller
+```
+
+- **`cics/cicspp.py`** rewrites each `EXEC CICS ... END-EXEC` as a `CALL
+  'CICS'`. The first argument is the command with its options, an option
+  that has an argument written `NAME()`; a long one is split over several
+  arguments, the last ending in ` .`. The options' arguments follow in that
+  order: data items by reference, literals and `LENGTH OF` by content.
+
+  ```
+  EXEC CICS READ DATASET(WS-FILE) INTO(WS-REC) RIDFLD(WS-KEY) RESP(WS-RESP) END-EXEC
+  CALL 'CICS' USING BY CONTENT 'READ DATASET() INTO() RIDFLD() RESP() .'
+       BY REFERENCE WS-FILE WS-REC WS-KEY WS-RESP END-CALL
+  ```
+
+  It also puts `GOBACK` after `RETURN`, `XCTL` and `ABEND`; replaces
+  `DFHRESP(name)` by its number; copies `DFHEIBLK` into the LINKAGE SECTION
+  and makes the PROCEDURE DIVISION `USING DFHEIBLK DFHCOMMAREA`.
+- **Line numbers are kept**: the generated code takes the place of the
+  command's own lines. This holds for all 17 CardDemo programs that use CICS
+  (the spec counts 19; 17 files in `app/cbl` contain `EXEC CICS`). A command
+  too dense for its lines is reported and the following lines move.
+- **`cics/copy/`**: stand-ins for `DFHAID`, `DFHBMSCA` and `DFHEIBLK`, with
+  IBM's names. Values are the ASCII characters IBM's EBCDIC values translate
+  to (ENTER is `'`, PF3 is `3`, ...).
+- **`cics/CICSRUN.cbl`** starts one program as CICS would: it owns the EIB and
+  the communication area and CALLs the program named on its command line.
+  At the first stop the controller sets `EIBCALEN`, `EIBAID`, `EIBTRNID` and
+  `CICS-COMMAREA`: entry values.
+- **Playing CICS**: there is no program called `CICS`. The controller stops
+  at `external_pending`, reads the command (`cics/cicsctl.py` takes it
+  apart) and supplies the result:
+
+  ```python
+  cmd = Command.of(stop["event"])
+  if cmd.verb == "READ":
+      s.supply(args=cmd.result(INTO=record, RESP="0"))
+  elif cmd.verb == "RECEIVE":
+      s.supply(fields={"USERIDI OF COSGN0AI": "admin001"},
+               args=cmd.result(RESP="0"))
+  ```
+
+  `"fields"` in a `supply` (any kind of operation) sets named fields as part
+  of the supplied result, so they do not make the run edited: this is how
+  CICS's changes to the EIB and to map areas are given. All of them are
+  checked before anything is changed.
+- **`HANDLE CONDITION`, `HANDLE AID`, `HANDLE ABEND`** with paragraph names:
+  the command itself is a `CALL` like any other, the names passed as text.
+  After every later command the program tests `COBUL-HANDLE`, a field added
+  to the stand-in `DFHEIBLK`: the controller sets it (through `fields`) to
+  the number of the label to jump to, counted from 1 in the order the labels
+  first appear in the program; `cicspp.py --list` prints them.
+- One program runs per process. `XCTL` and `RETURN TRANSID` end it; the
+  controller starts the next one, passing the communication area on.
+- Two CardDemo programs nest `IF`s deeper than clang's default limit, with
+  stock GnuCOBOL as well: compile with `-A -fbracket-depth=1024`.
+
 ## Tests
 
 ```
@@ -321,6 +384,7 @@ cd cobul/tests && pytest -q        # about three minutes
 | `test_t6_edited.py` | T6 |
 | `test_events.py` | the events, on `tests/programs/*.cbl` |
 | `test_stage2_rerun.py` | stage 2: its three tests on 71 programs, and the rules for copies |
+| `test_stage5_cics.py` | stage 5: the 17 CardDemo CICS programs compile; `COSGN00C` under a controller playing CICS |
 | `test_stage4_decisions.py` | stage 4: outcomes and parts against clang's branch counts, on 76 programs |
 | `test_stage3_supply.py` | stage 3: feeding a real file's records; `CBACT01C` run for real (T2) and with everything supplied |
 

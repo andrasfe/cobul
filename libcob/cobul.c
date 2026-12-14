@@ -1895,26 +1895,19 @@ hex_digit (const int c)
 	return -1;
 }
 
+/* Writes one field: by value, by hex, or (an 88-level name) true.
+   With check_only nothing is written: the request is only examined.
+   Returns NULL or an error message. */
 static const char *
-cmd_set (const struct jv *cmd)
+set_field (const struct jv *name, const struct jv *value, const char *hex,
+	   const struct jv *subs, const char *prog, const int check_only)
 {
-	const char	*prog = j_str (cmd, "prog");
-	const struct jv	*name = j_get (cmd, "name");
-	const struct jv	*value = j_get (cmd, "value");
-	const char	*hex = j_str (cmd, "hex");
-	const struct jv	*subs = j_get (cmd, "subs");
 	struct fref	r;
 	const char	*err;
 	cob_field	f;
 	char		idref[32];
 	int		i;
 
-	if (!name) {
-		name = j_get (cmd, "id");
-	}
-	if (!name) {
-		name = j_get (cmd, "field");
-	}
 	if (name && name->t == J_NUM) {
 		snprintf (idref, sizeof (idref), "#%d", atoi (name->s));
 		err = resolve_ref (idref, prog, &r);
@@ -1960,8 +1953,13 @@ cmd_set (const struct jv *cmd)
 			return "a condition name can only be set to true: "
 			       "no single value makes it false";
 		}
-		err = set_condition (&r.p->conds[r.cond], &f);
-	} else if (hex) {
+		if (r.p->conds[r.cond].kind == COB_COBUL_VAL_OTHER) {
+			return "this condition name's value cannot be moved";
+		}
+		return check_only ? NULL
+				  : set_condition (&r.p->conds[r.cond], &f);
+	}
+	if (hex) {
 		const size_t	n = strlen (hex);
 		unsigned char	*buf;
 		size_t		k;
@@ -1986,20 +1984,91 @@ cmd_set (const struct jv *cmd)
 			}
 			buf[k] = (unsigned char)((hi << 4) | lo);
 		}
-		memcpy (f.data, buf, f.size);
+		if (!check_only) {
+			memcpy (f.data, buf, f.size);
+		}
 		free (buf);
-		err = NULL;
-	} else if (value && (value->t == J_STR || value->t == J_NUM)) {
-		err = set_by_value (&f, value->s, value->len);
-	} else {
-		err = "set needs a value (a string) or hex";
+		return NULL;
 	}
+	if (value && (value->t == J_STR || value->t == J_NUM)) {
+		if (check_only) {
+			char	digits[COB_MAX_DIGITS + 2];
+			int	nd, sc, neg;
+			if (attr_is_numeric (f.attr)
+			 && !parse_number (value->s, value->len, digits, &nd,
+					   &sc, &neg)) {
+				return "not a number (a numeric field takes a "
+				       "decimal number of at most 38 digits; "
+				       "use hex for other bytes)";
+			}
+			return NULL;
+		}
+		return set_by_value (&f, value->s, value->len);
+	}
+	return "set needs a value (a string) or hex";
+}
+
+static const char *
+cmd_set (const struct jv *cmd)
+{
+	const struct jv	*name = j_get (cmd, "name");
+	const char	*err;
+
+	if (!name) {
+		name = j_get (cmd, "id");
+	}
+	if (!name) {
+		name = j_get (cmd, "field");
+	}
+	err = set_field (name, j_get (cmd, "value"), j_str (cmd, "hex"),
+			 j_get (cmd, "subs"), j_str (cmd, "prog"), 0);
 	if (err) {
 		return err;
 	}
 	/* a change after the first stop makes the run an edited run */
 	if (g.nstops > 1) {
 		g.edited = 1;
+	}
+	return NULL;
+}
+
+/* "fields" of a supply: what the external operation changed besides
+   its own arguments, as {"NAME": value} with value a string, a number,
+   true (an 88-level name) or {"hex": "..."}.  These are part of the
+   supplied result: they do not make the run edited. */
+static const char *
+supply_fields (const struct jv *sup, const int check_only)
+{
+	const struct jv	*fields = j_get (sup, "fields");
+	int		i;
+
+	if (!fields) {
+		return NULL;
+	}
+	if (fields->t != J_OBJ) {
+		return "fields must be an object: {\"NAME\": value}";
+	}
+	for (i = 0; i < fields->n; i++) {
+		const struct jv	*v = fields->items[i];
+		struct jv	name;
+		const char	*err;
+
+		memset (&name, 0, sizeof (name));
+		name.t = J_STR;
+		name.s = fields->keys[i];
+		name.len = strlen (name.s);
+		if (v->t == J_OBJ) {
+			err = set_field (&name, NULL, j_str (v, "hex"), NULL,
+					 j_str (sup, "prog"), check_only);
+		} else {
+			err = set_field (&name, v, NULL, NULL,
+					 j_str (sup, "prog"), check_only);
+		}
+		if (err) {
+			static char msg[320];
+			snprintf (msg, sizeof (msg), "%s: %s", name.s, err);
+			return msg;
+		}
 	}
 	return NULL;
 }
@@ -2430,7 +2499,14 @@ check_supply (const struct jv *cmd, const int pending)
 {
 	const char	*status = j_str (cmd, "status");
 	const struct jv	*v;
+	const char	*err;
 
+	if (pending != PEND_NONE) {
+		err = supply_fields (cmd, 1);
+		if (err) {
+			return err;
+		}
+	}
 	switch (pending) {
 	case PEND_FILE:
 		if (!status || strlen (status) != 2
@@ -3177,6 +3253,7 @@ cob_cobul_file_pre (cob_cobul_prog *p, cob_file *f, const int op,
 				f->flag_read_done = 1;
 			}
 			free (rec);
+			(void)supply_fields (sup, 0);
 			cob_cobul_save_status (f, fnstatus, st);
 			a->supplied = 1;
 			jv_free (sup);
@@ -3262,6 +3339,7 @@ cob_cobul_accept_pre (cob_cobul_prog *p, cob_field *f, const char *source)
 			move_alnum (f, (const unsigned char *)v->s, v->len, 0);
 		}
 	}
+	(void)supply_fields (sup, 0);
 	a->supplied = 1;
 	jv_free (sup);
 	g.supply = NULL;
@@ -3403,6 +3481,7 @@ cob_cobul_call_pre (cob_cobul_prog *p, const char *name, cob_field *name_field,
 					}
 				}
 			}
+			(void)supply_fields (sup, 0);
 			a->supplied_rc = rc && rc->t == J_NUM ? atoi (rc->s) : 0;
 			if (!failed && p->return_code >= 0) {
 				unsigned char *addr = field_addr (p, p->return_code, NULL);
