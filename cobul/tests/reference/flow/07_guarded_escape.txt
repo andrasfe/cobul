@@ -1,0 +1,8 @@
+# Expected events of 07_guarded_escape.cbl, derived by hand from the source
+# (not from a run).  Format: see cobul/tests/reference/README.md.
+enter A-MAIN:7
+perform A-MAIN:8 -> B-GATE:11 depth=1
+fall_through B-GATE:12 -> B-MID:16 depth=1
+fall_through B-MID:17 -> B-END:19 depth=1
+return B-END:20 -> A-MAIN:8 depth=0
+exit A-MAIN:9 goback

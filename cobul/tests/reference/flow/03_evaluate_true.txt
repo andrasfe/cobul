@@ -1,0 +1,6 @@
+# Expected events of 03_evaluate_true.cbl, derived by hand from the source
+# (not from a run).  Format: see cobul/tests/reference/README.md.
+enter A-MAIN:7
+perform A-MAIN:12 -> B-MID:21 depth=1
+return B-MID:22 -> A-MAIN:12 depth=0
+exit A-MAIN:16 goback

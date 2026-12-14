@@ -1,0 +1,6 @@
+# Expected events of 12_nested_logic.cbl, derived by hand from the source
+# (not from a run).  Format: see cobul/tests/reference/README.md.
+enter A-MAIN:8
+perform A-MAIN:13 -> C-EITHER:23 depth=1
+return C-EITHER:24 -> A-MAIN:13 depth=0
+exit A-MAIN:18 goback

@@ -1,0 +1,2747 @@
+/*
+   cobul: tracing, pausing and editing a running COBOL program.
+
+   This file is the runtime half of the -fcobul compiler flag; SPEC.md in
+   the top directory says what it must do.  Code generated with -fcobul
+   calls the cob_cobul_xxx functions at program start and end, at paragraph
+   starts, around PERFORM and GO TO, and after external operations.  Here
+   those calls are turned into events, written to a trace file
+   (COBUL_TRACE) and/or reported to a controller over a Unix socket
+   (COBUL_CTL), which may read and change the program's variables while
+   the program waits.
+
+   Nothing in this file runs unless one of the COBUL_ environment variables
+   is set: cob_cobul_register then leaves the program's "on" switch at 0
+   and the generated code skips every call.
+
+   This file is part of the cobul fork of GnuCOBOL 3.2.0 and is distributed
+   under the same terms as the GnuCOBOL runtime library (GNU Lesser General
+   Public License, version 3 or later).
+*/
+
+#include "config.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdarg.h>
+#include <string.h>
+#include <ctype.h>
+#ifdef	HAVE_STRINGS_H
+#include <strings.h>
+#endif
+#include <errno.h>
+#include <math.h>
+#ifdef	HAVE_UNISTD_H
+#include <unistd.h>
+#endif
+
+#ifndef	_WIN32
+#include <signal.h>
+#include <fcntl.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#define COBUL_HAVE_SOCKET	1
+#endif
+
+/* include decimal definitions, allowing their use in common.h later */
+#ifdef	HAVE_GMP_H
+#include <gmp.h>
+#elif defined HAVE_MPIR_H
+#include <mpir.h>
+#else
+#error either HAVE_GMP_H or HAVE_MPIR_H needs to be defined
+#endif
+
+/* include internal and external libcob definitions, forcing exports */
+#define	COB_LIB_EXPIMP
+#include "coblocal.h"
+
+#define COBUL_MAX_DIMS		8
+#define COBUL_EXIT_CTL		97	/* controller lost, or "kill" */
+#define COBUL_EXIT_LIMIT	98	/* COBUL_MAX_EVENTS reached */
+
+/* event types, also the bits of the stop mask */
+#define EV_PROG_ENTER		0x01
+#define EV_BOUNDARY		0x02
+#define EV_PROG_EXIT		0x04
+#define EV_EXTERNAL		0x08
+
+/* boundary kinds */
+#define K_NONE			0
+#define K_PERFORM		1
+#define K_GOTO			2
+#define K_GOTO_ALTERED		3
+#define K_FALL			4
+#define K_RETURN		5
+
+static const char * const kind_names[] = {
+	"", "perform", "goto", "goto", "fall_through", "return"
+};
+static const char * const how_names[] = {
+	"end_of_program", "goback", "exit_program", "stop_run", "abend"
+};
+static const char * const file_ops[] = {
+	"OPEN", "CLOSE", "READ", "WRITE", "REWRITE", "DELETE", "START"
+};
+
+/* string builder */
+struct sb {
+	char	*s;
+	size_t	n;
+	size_t	cap;
+};
+
+/* an open PERFORM */
+struct pframe {
+	int		from_para;	/* paragraph holding the PERFORM */
+	unsigned int	stmt;		/* the PERFORM statement */
+	const char	*ends_at;	/* last paragraph or section of the range */
+};
+
+/* one running program (a program is entered once per CALL) */
+struct act {
+	cob_cobul_prog	*p;
+	int		cur_para;
+	int		pend;		/* K_xxx recorded just before a jump */
+	unsigned int	pend_stmt;
+	int		pend_flags;
+	int		how;
+	int		depth;		/* open PERFORMs */
+	int		at_entry;	/* no paragraph started yet */
+	struct pframe	*frames;
+	int		frames_alloc;
+	/* CALL in progress */
+	int		call_pending;
+	int		call_entered;
+	int		call_nargs;
+	unsigned int	call_stmt;
+	char		*call_name;
+	cob_field	**call_fields;
+	char		**call_before;
+};
+
+/* a copy of one level 01 item, to find what changed */
+struct snap {
+	unsigned char	*addr;
+	unsigned char	*copy;
+	int		size;
+};
+
+#define SNAP_TRACE	0
+#define SNAP_CTL	1
+
+/* runtime data of a registered program */
+struct prog_rt {
+	cob_cobul_prog	*p;
+	struct prog_rt	*next;
+	struct snap	*snap[2];
+	int		active;		/* times on the act stack */
+	unsigned char	*ndims;				/* per field */
+	int		(*dims)[COBUL_MAX_DIMS];	/* fields with OCCURS */
+};
+
+/* JSON value, as parsed from a controller command */
+enum jtype { J_NULL, J_BOOL, J_NUM, J_STR, J_ARR, J_OBJ };
+struct jv {
+	enum jtype	t;
+	int		b;
+	char		*s;	/* J_STR: bytes; J_NUM: its text */
+	size_t		len;
+	struct jv	**items;
+	char		**keys;
+	int		n;
+};
+
+static struct {
+	int		inited;
+	int		enabled;
+	int		dead;		/* run is ending: no more events */
+	int		in_signal;
+	FILE		*trace;
+	int		trace_state;	/* COBUL_TRACE_STATE=changes */
+	int		fd;		/* controller socket, -1: none */
+	unsigned long	seq;
+	unsigned long	max_events;
+	unsigned long	nstops;
+	int		edited;
+	/* stops */
+	unsigned int	stop_mask;
+	char		**stop_paras;
+	int		nstop_paras;
+	int		open_performs;	/* add open_performs to boundaries */
+	char		*run_to;
+	/* controller input */
+	char		*rbuf;
+	size_t		rlen;
+	size_t		rcap;
+} g = { 0, 0, 0, 0, NULL, 0, -1, 0, 0, 0, 0,
+	EV_PROG_ENTER | EV_BOUNDARY | EV_PROG_EXIT, NULL, 0, 0, NULL,
+	NULL, 0, 0 };
+
+static struct act	*acts = NULL;
+static int		nacts = 0;
+static int		acts_alloc = 0;
+static struct prog_rt	*progs = NULL;
+
+static void	cobul_end_run (const int status, const char *how) COB_A_NORETURN;
+
+/* ---------------------------------------------------------------- */
+/* memory and strings                                                */
+/* ---------------------------------------------------------------- */
+
+static void *
+xmalloc (const size_t n)
+{
+	void *p = calloc (1, n ? n : 1);
+	if (!p) {
+		fprintf (stderr, "cobul: out of memory\n");
+		_exit (COBUL_EXIT_CTL);
+	}
+	return p;
+}
+
+static void *
+xrealloc (void *old, const size_t n)
+{
+	void *p = realloc (old, n ? n : 1);
+	if (!p) {
+		fprintf (stderr, "cobul: out of memory\n");
+		_exit (COBUL_EXIT_CTL);
+	}
+	return p;
+}
+
+static char *
+xstrdup (const char *s)
+{
+	size_t	n = strlen (s) + 1;
+	char	*p = xmalloc (n);
+	memcpy (p, s, n);
+	return p;
+}
+
+static void
+sb_need (struct sb *b, const size_t more)
+{
+	if (b->n + more + 1 > b->cap) {
+		b->cap = (b->n + more + 1) * 2 + 64;
+		b->s = xrealloc (b->s, b->cap);
+	}
+}
+
+static void
+sb_putc (struct sb *b, const int c)
+{
+	sb_need (b, 1);
+	b->s[b->n++] = (char)c;
+	b->s[b->n] = 0;
+}
+
+static void
+sb_put (struct sb *b, const char *s)
+{
+	size_t n = strlen (s);
+	sb_need (b, n);
+	memcpy (b->s + b->n, s, n);
+	b->n += n;
+	b->s[b->n] = 0;
+}
+
+static void
+sb_printf (struct sb *b, const char *fmt, ...)
+{
+	char	tmp[256];
+	va_list	ap;
+	int	n;
+
+	va_start (ap, fmt);
+	n = vsnprintf (tmp, sizeof (tmp), fmt, ap);
+	va_end (ap);
+	if (n < 0) {
+		return;
+	}
+	if ((size_t)n < sizeof (tmp)) {
+		sb_put (b, tmp);
+		return;
+	}
+	sb_need (b, (size_t)n);
+	va_start (ap, fmt);
+	vsnprintf (b->s + b->n, (size_t)n + 1, fmt, ap);
+	va_end (ap);
+	b->n += (size_t)n;
+}
+
+static void
+sb_free (struct sb *b)
+{
+	free (b->s);
+	b->s = NULL;
+	b->n = b->cap = 0;
+}
+
+/* A JSON string with one character per byte.  Bytes that are not
+   printable ASCII are written as \u00XX, so the text is plain ASCII and
+   a reader gets the byte value back as the code point. */
+static void
+sb_json_bytes (struct sb *b, const unsigned char *s, const size_t n)
+{
+	static const char hex[] = "0123456789abcdef";
+	size_t	i;
+
+	sb_need (b, n + 2);
+	sb_putc (b, '"');
+	for (i = 0; i < n; i++) {
+		const unsigned char c = s[i];
+		if (c == '"' || c == '\\') {
+			sb_putc (b, '\\');
+			sb_putc (b, c);
+		} else if (c < 0x20 || c > 0x7e) {
+			sb_put (b, "\\u00");
+			sb_putc (b, hex[c >> 4]);
+			sb_putc (b, hex[c & 15]);
+		} else {
+			sb_putc (b, c);
+		}
+	}
+	sb_putc (b, '"');
+}
+
+static void
+sb_json_str (struct sb *b, const char *s)
+{
+	if (!s) {
+		sb_put (b, "null");
+	} else {
+		sb_json_bytes (b, (const unsigned char *)s, strlen (s));
+	}
+}
+
+static void
+sb_hex (struct sb *b, const unsigned char *s, const size_t n)
+{
+	static const char hex[] = "0123456789ABCDEF";
+	size_t	i;
+
+	sb_putc (b, '"');
+	for (i = 0; i < n; i++) {
+		sb_putc (b, hex[s[i] >> 4]);
+		sb_putc (b, hex[s[i] & 15]);
+	}
+	sb_putc (b, '"');
+}
+
+static const char *
+base_name (const char *path)
+{
+	const char *p;
+
+	if (!path) {
+		return "";
+	}
+	p = strrchr (path, '/');
+	return p ? p + 1 : path;
+}
+
+/* name against a pattern in which '*' stands for any characters;
+   letters compare without regard to case */
+static int
+glob_match (const char *pat, const char *s)
+{
+	while (*pat) {
+		if (*pat == '*') {
+			while (*pat == '*') {
+				pat++;
+			}
+			if (!*pat) {
+				return 1;
+			}
+			for (; *s; s++) {
+				if (glob_match (pat, s)) {
+					return 1;
+				}
+			}
+			return 0;
+		}
+		if (toupper ((unsigned char)*pat) != toupper ((unsigned char)*s)) {
+			return 0;
+		}
+		pat++;
+		s++;
+	}
+	return *s == 0;
+}
+
+static int
+name_eq (const char *a, const char *b)
+{
+	if (!a || !b) {
+		return 0;
+	}
+	for (; *a && *b; a++, b++) {
+		if (toupper ((unsigned char)*a) != toupper ((unsigned char)*b)) {
+			return 0;
+		}
+	}
+	return *a == *b;
+}
+
+/* ---------------------------------------------------------------- */
+/* JSON reader (controller commands)                                 */
+/* ---------------------------------------------------------------- */
+
+static void
+jv_free (struct jv *v)
+{
+	int	i;
+
+	if (!v) {
+		return;
+	}
+	for (i = 0; i < v->n; i++) {
+		jv_free (v->items[i]);
+		if (v->keys) {
+			free (v->keys[i]);
+		}
+	}
+	free (v->items);
+	free (v->keys);
+	free (v->s);
+	free (v);
+}
+
+static void
+j_skip (const char **pp)
+{
+	while (**pp == ' ' || **pp == '\t' || **pp == '\r' || **pp == '\n') {
+		(*pp)++;
+	}
+}
+
+static int
+j_hex4 (const char *p, unsigned int *out)
+{
+	unsigned int	v = 0;
+	int		i;
+
+	for (i = 0; i < 4; i++) {
+		const int c = (unsigned char)p[i];
+		v <<= 4;
+		if (c >= '0' && c <= '9') {
+			v |= (unsigned int)(c - '0');
+		} else if (c >= 'a' && c <= 'f') {
+			v |= (unsigned int)(c - 'a' + 10);
+		} else if (c >= 'A' && c <= 'F') {
+			v |= (unsigned int)(c - 'A' + 10);
+		} else {
+			return 0;
+		}
+	}
+	*out = v;
+	return 1;
+}
+
+/* A string becomes bytes: each character must fit one byte. */
+static char *
+j_string (const char **pp, size_t *len)
+{
+	const char	*p = *pp;
+	struct sb	b = { NULL, 0, 0 };
+
+	if (*p != '"') {
+		return NULL;
+	}
+	p++;
+	sb_need (&b, 1);
+	b.s[0] = 0;
+	while (*p && *p != '"') {
+		unsigned int	c = (unsigned char)*p++;
+		if (c == '\\') {
+			c = (unsigned char)*p++;
+			switch (c) {
+			case 'n': c = '\n'; break;
+			case 't': c = '\t'; break;
+			case 'r': c = '\r'; break;
+			case 'b': c = '\b'; break;
+			case 'f': c = '\f'; break;
+			case 'u':
+				if (!j_hex4 (p, &c)) {
+					goto bad;
+				}
+				p += 4;
+				break;
+			case 0:
+				goto bad;
+			default:
+				break;
+			}
+		} else if (c >= 0xC0) {
+			/* UTF-8 sequence */
+			int	more = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : 1;
+			c &= (0xFFU >> (more + 2));
+			while (more-- > 0) {
+				if (((unsigned char)*p & 0xC0) != 0x80) {
+					goto bad;
+				}
+				c = (c << 6) | ((unsigned char)*p++ & 0x3F);
+			}
+		}
+		if (c > 0xFF) {
+			goto bad;
+		}
+		sb_putc (&b, (int)c);
+	}
+	if (*p != '"') {
+		goto bad;
+	}
+	*pp = p + 1;
+	*len = b.n;
+	return b.s;
+bad:
+	sb_free (&b);
+	return NULL;
+}
+
+static struct jv *
+j_value (const char **pp, const int depth)
+{
+	struct jv	*v;
+	const char	*p;
+
+	if (depth > 32) {
+		return NULL;
+	}
+	j_skip (pp);
+	p = *pp;
+	v = xmalloc (sizeof (struct jv));
+	if (*p == '"') {
+		v->t = J_STR;
+		v->s = j_string (pp, &v->len);
+		if (!v->s) {
+			goto bad;
+		}
+		return v;
+	}
+	if (*p == '{' || *p == '[') {
+		const int	obj = *p == '{';
+		const char	close = obj ? '}' : ']';
+
+		v->t = obj ? J_OBJ : J_ARR;
+		(*pp)++;
+		j_skip (pp);
+		if (**pp == close) {
+			(*pp)++;
+			return v;
+		}
+		for (;;) {
+			char		*key = NULL;
+			struct jv	*item;
+			size_t		klen;
+
+			j_skip (pp);
+			if (obj) {
+				key = j_string (pp, &klen);
+				if (!key) {
+					goto bad;
+				}
+				j_skip (pp);
+				if (**pp != ':') {
+					free (key);
+					goto bad;
+				}
+				(*pp)++;
+			}
+			item = j_value (pp, depth + 1);
+			if (!item) {
+				free (key);
+				goto bad;
+			}
+			v->items = xrealloc (v->items,
+				sizeof (struct jv *) * (size_t)(v->n + 1));
+			if (obj) {
+				v->keys = xrealloc (v->keys,
+					sizeof (char *) * (size_t)(v->n + 1));
+				v->keys[v->n] = key;
+			}
+			v->items[v->n++] = item;
+			j_skip (pp);
+			if (**pp == ',') {
+				(*pp)++;
+				continue;
+			}
+			if (**pp == close) {
+				(*pp)++;
+				return v;
+			}
+			goto bad;
+		}
+	}
+	if (!strncmp (p, "true", 4)) {
+		v->t = J_BOOL;
+		v->b = 1;
+		*pp = p + 4;
+		return v;
+	}
+	if (!strncmp (p, "false", 5)) {
+		v->t = J_BOOL;
+		*pp = p + 5;
+		return v;
+	}
+	if (!strncmp (p, "null", 4)) {
+		v->t = J_NULL;
+		*pp = p + 4;
+		return v;
+	}
+	if (*p == '-' || *p == '+' || isdigit ((unsigned char)*p)) {
+		const char	*q = p + 1;
+		while (isdigit ((unsigned char)*q) || *q == '.' || *q == 'e'
+		    || *q == 'E' || *q == '+' || *q == '-') {
+			q++;
+		}
+		v->t = J_NUM;
+		v->len = (size_t)(q - p);
+		v->s = xmalloc (v->len + 1);
+		memcpy (v->s, p, v->len);
+		*pp = q;
+		return v;
+	}
+bad:
+	jv_free (v);
+	return NULL;
+}
+
+static struct jv *
+j_parse (const char *text)
+{
+	const char	*p = text;
+	struct jv	*v = j_value (&p, 0);
+
+	if (v) {
+		j_skip (&p);
+		if (*p) {
+			jv_free (v);
+			return NULL;
+		}
+	}
+	return v;
+}
+
+static struct jv *
+j_get (const struct jv *obj, const char *key)
+{
+	int	i;
+
+	if (!obj || obj->t != J_OBJ) {
+		return NULL;
+	}
+	for (i = 0; i < obj->n; i++) {
+		if (!strcmp (obj->keys[i], key)) {
+			return obj->items[i];
+		}
+	}
+	return NULL;
+}
+
+static const char *
+j_str (const struct jv *obj, const char *key)
+{
+	const struct jv *v = j_get (obj, key);
+	return v && v->t == J_STR ? v->s : NULL;
+}
+
+static int
+j_bool (const struct jv *obj, const char *key)
+{
+	const struct jv *v = j_get (obj, key);
+	return v && v->t == J_BOOL && v->b;
+}
+
+/* ---------------------------------------------------------------- */
+/* programs, activations, addresses                                  */
+/* ---------------------------------------------------------------- */
+
+static struct prog_rt *
+rt_of (const cob_cobul_prog *p)
+{
+	return (struct prog_rt *)p->rt;
+}
+
+static struct act *
+top_act (void)
+{
+	return nacts ? &acts[nacts - 1] : NULL;
+}
+
+/* the activation a hook belongs to: normally the innermost */
+static struct act *
+find_act (const cob_cobul_prog *p)
+{
+	int	i;
+
+	for (i = nacts - 1; i >= 0; i--) {
+		if (acts[i].p == p) {
+			return &acts[i];
+		}
+	}
+	return NULL;
+}
+
+static unsigned char *
+base_addr (const cob_cobul_prog *p, const int b)
+{
+	const cob_cobul_base	*base = &p->bases[b];
+	unsigned char		*a;
+
+	if (base->ptr) {
+		/* a parameter or local item only exists while the
+		   program is running */
+		if ((base->flags & COB_COBUL_BASE_VOLATILE)
+		 && rt_of (p)->active == 0) {
+			return NULL;
+		}
+		a = *base->ptr;
+	} else {
+		a = base->addr;
+	}
+	return a ? a + base->off : NULL;
+}
+
+/* Address of one occurrence of a field.  subs holds one subscript,
+   counted from 1, per OCCURS level, outermost first. */
+static unsigned char *
+field_addr (const cob_cobul_prog *p, const int idx, const int *subs)
+{
+	const struct prog_rt	*rt = rt_of (p);
+	const cob_cobul_field	*f = &p->fields[idx];
+	unsigned char		*a = base_addr (p, f->base);
+	int			i;
+
+	if (!a) {
+		return NULL;
+	}
+	a += f->offset;
+	for (i = 0; i < rt->ndims[idx]; i++) {
+		a += (size_t)(subs[i] - 1)
+		   * (size_t)p->fields[rt->dims[idx][i]].size;
+	}
+	return a;
+}
+
+static void
+field_cob (const cob_cobul_prog *p, const int idx, unsigned char *addr,
+	   cob_field *out)
+{
+	out->size = (size_t)p->fields[idx].size;
+	out->data = addr;
+	out->attr = p->fields[idx].attr;
+}
+
+static int
+attr_is_numeric (const cob_field_attr *a)
+{
+	return (a->type & 0xF0) == COB_TYPE_NUMERIC
+	    && a->type != COB_TYPE_UNKNOWN;
+}
+
+/* ---------------------------------------------------------------- */
+/* values (SPEC.md 6.2)                                              */
+/* ---------------------------------------------------------------- */
+
+/* Appends the value of a field: a number as a string with the
+   declared decimal places, null when the bytes are not a valid
+   number, otherwise the bytes as a string.  Returns 0 for "not a
+   valid number". */
+static int
+fmt_value (struct sb *b, cob_field *f)
+{
+	const cob_field_attr	*a = f->attr;
+
+	if (!f->data) {
+		sb_put (b, "null");
+		return 1;
+	}
+	if (!attr_is_numeric (a)) {
+		sb_json_bytes (b, f->data, f->size);
+		return 1;
+	}
+	if (a->type == COB_TYPE_NUMERIC_FLOAT) {
+		float	v;
+		memcpy (&v, f->data, sizeof (v));
+		if (v != v || v - v != 0) {
+			sb_put (b, "null");
+			return 0;
+		}
+		sb_printf (b, "\"%.9g\"", (double)v);
+		return 1;
+	}
+	if (a->type == COB_TYPE_NUMERIC_DOUBLE) {
+		double	v;
+		memcpy (&v, f->data, sizeof (v));
+		if (v != v || v - v != 0) {
+			sb_put (b, "null");
+			return 0;
+		}
+		sb_printf (b, "\"%.17g\"", v);
+		return 1;
+	}
+	if ((a->type == COB_TYPE_NUMERIC_DISPLAY
+	  || a->type == COB_TYPE_NUMERIC_PACKED)
+	 && !cob_is_numeric (f)) {
+		sb_put (b, "null");
+		return 0;
+	}
+	{
+		cob_decimal	d;
+		char		*digits;
+		size_t		n;
+		int		neg = 0;
+		int		scale;
+
+		cob_decimal_init (&d);
+		cob_decimal_set_field (&d, f);
+		scale = d.scale;
+		if (mpz_sgn (d.value) < 0) {
+			neg = 1;
+			mpz_neg (d.value, d.value);
+		}
+		digits = mpz_get_str (NULL, 10, d.value);
+		n = strlen (digits);
+		sb_putc (b, '"');
+		if (neg) {
+			sb_putc (b, '-');
+		}
+		if (scale <= 0) {
+			sb_put (b, digits);
+			if (n != 1 || digits[0] != '0') {
+				for (; scale < 0; scale++) {
+					sb_putc (b, '0');
+				}
+			}
+		} else if ((size_t)scale >= n) {
+			size_t	i;
+			sb_put (b, "0.");
+			for (i = n; i < (size_t)scale; i++) {
+				sb_putc (b, '0');
+			}
+			sb_put (b, digits);
+		} else {
+			size_t	i;
+			for (i = 0; i < n - (size_t)scale; i++) {
+				sb_putc (b, digits[i]);
+			}
+			sb_putc (b, '.');
+			sb_put (b, digits + n - (size_t)scale);
+		}
+		sb_putc (b, '"');
+		free (digits);
+		mpz_clear (d.value);
+	}
+	return 1;
+}
+
+/* "value":...[,"valid":false][,"hex":"..."] */
+static void
+fmt_value_member (struct sb *b, cob_field *f, const int raw)
+{
+	sb_put (b, "\"value\":");
+	if (!fmt_value (b, f)) {
+		sb_put (b, ",\"valid\":false");
+	}
+	if (raw && f->data) {
+		sb_put (b, ",\"hex\":");
+		sb_hex (b, f->data, f->size);
+	}
+}
+
+/* Is text a decimal number: optional sign, digits, optional point?
+   Fills the digits (without the point), their count and the scale. */
+static int
+parse_number (const char *s, const size_t len, char *digits, int *ndigits,
+	      int *scale, int *neg)
+{
+	size_t	i = 0;
+	int	n = 0;
+	int	sc = -1;
+
+	*neg = 0;
+	while (i < len && s[i] == ' ') {
+		i++;
+	}
+	if (i < len && (s[i] == '-' || s[i] == '+')) {
+		*neg = s[i] == '-';
+		i++;
+	}
+	for (; i < len; i++) {
+		if (s[i] == '.' && sc < 0) {
+			sc = 0;
+		} else if (isdigit ((unsigned char)s[i])) {
+			if (n == 0 && s[i] == '0' && sc < 0) {
+				continue;	/* leading zero */
+			}
+			if (n >= COB_MAX_DIGITS) {
+				return 0;
+			}
+			digits[n++] = s[i];
+			if (sc >= 0) {
+				sc++;
+			}
+		} else {
+			break;
+		}
+	}
+	while (i < len && s[i] == ' ') {
+		i++;
+	}
+	if (i != len) {
+		return 0;
+	}
+	if (sc < 0) {
+		sc = 0;
+	}
+	if (n == 0) {
+		/* all zeros, or nothing at all */
+		size_t	k;
+		int	seen = 0;
+		for (k = 0; k < len; k++) {
+			if (s[k] == '0') {
+				seen = 1;
+			}
+		}
+		if (!seen) {
+			return 0;
+		}
+		digits[n++] = '0';
+		sc = 0;
+	}
+	while (n < sc) {
+		/* 0.05: digits "5", scale 2 -> "05" */
+		memmove (digits + 1, digits, (size_t)n);
+		digits[0] = '0';
+		n++;
+	}
+	digits[n] = 0;
+	*ndigits = n;
+	*scale = sc;
+	return 1;
+}
+
+/* MOVE of a numeric literal to dst */
+static void
+move_number (cob_field *dst, const char *digits, const int ndigits,
+	     const int scale, const int neg)
+{
+	unsigned char	buf[COB_MAX_DIGITS + 4];
+	cob_field_attr	attr;
+	cob_field	src;
+
+	buf[0] = neg ? '-' : '+';
+	memcpy (buf + 1, digits, (size_t)ndigits);
+	attr.type = COB_TYPE_NUMERIC_DISPLAY;
+	attr.digits = (unsigned short)ndigits;
+	attr.scale = (short)scale;
+	attr.flags = COB_FLAG_HAVE_SIGN | COB_FLAG_SIGN_SEPARATE
+		   | COB_FLAG_SIGN_LEADING;
+	attr.pic = NULL;
+	src.size = (size_t)ndigits + 1;
+	src.data = buf;
+	src.attr = &attr;
+	cob_move (&src, dst);
+}
+
+/* MOVE of an alphanumeric literal (or ALL literal) to dst */
+static void
+move_alnum (cob_field *dst, const unsigned char *s, const size_t len,
+	    const int all)
+{
+	cob_field_attr	attr;
+	cob_field	src;
+	unsigned char	space = ' ';
+
+	attr.type = all ? COB_TYPE_ALPHANUMERIC_ALL : COB_TYPE_ALPHANUMERIC;
+	attr.digits = 0;
+	attr.scale = 0;
+	attr.flags = 0;
+	attr.pic = NULL;
+	src.size = len;
+	src.data = (unsigned char *)s;
+	src.attr = &attr;
+	if (len == 0) {
+		src.size = 1;
+		src.data = &space;
+	}
+	cob_move (&src, dst);
+}
+
+/* SPEC.md 6.4: set by value behaves like a MOVE.  A numeric item takes a
+   number, moved as a numeric literal; everything else takes text, moved
+   as an alphanumeric literal.  Returns NULL or an error message. */
+static const char *
+set_by_value (cob_field *dst, const char *text, const size_t len)
+{
+	if (attr_is_numeric (dst->attr)) {
+		char	digits[COB_MAX_DIGITS + 2];
+		int	ndigits, scale, neg;
+
+		if (!parse_number (text, len, digits, &ndigits, &scale, &neg)) {
+			return "not a number (a numeric field takes a decimal "
+			       "number of at most 38 digits; use hex for other bytes)";
+		}
+		move_number (dst, digits, ndigits, scale, neg);
+		return NULL;
+	}
+	move_alnum (dst, (const unsigned char *)text, len, 0);
+	return NULL;
+}
+
+/* SET condition-name TO TRUE */
+static const char *
+set_condition (const cob_cobul_cond *c, cob_field *dst)
+{
+	static const unsigned char	sp = ' ', zero = '0', hi = 0xFF,
+					lo = 0, quote = '"';
+	switch (c->kind) {
+	case COB_COBUL_VAL_ALNUM:
+		move_alnum (dst, (const unsigned char *)c->value,
+			    (size_t)c->size, 0);
+		return NULL;
+	case COB_COBUL_VAL_ALL:
+		move_alnum (dst, (const unsigned char *)c->value,
+			    (size_t)c->size, 1);
+		return NULL;
+	case COB_COBUL_VAL_NUMERIC:
+		move_number (dst, c->value + 1, c->size, c->scale,
+			     c->value[0] == '-');
+		return NULL;
+	case COB_COBUL_VAL_SPACE:
+		move_alnum (dst, &sp, 1, 1);
+		return NULL;
+	case COB_COBUL_VAL_ZERO:
+		if (attr_is_numeric (dst->attr)) {
+			move_number (dst, "0", 1, 0, 0);
+		} else {
+			move_alnum (dst, &zero, 1, 1);
+		}
+		return NULL;
+	case COB_COBUL_VAL_HIGH:
+		move_alnum (dst, &hi, 1, 1);
+		return NULL;
+	case COB_COBUL_VAL_LOW:
+		move_alnum (dst, &lo, 1, 1);
+		return NULL;
+	case COB_COBUL_VAL_QUOTE:
+		move_alnum (dst, &quote, 1, 1);
+		return NULL;
+	default:
+		return "this condition name's value cannot be moved";
+	}
+}
+
+/* ---------------------------------------------------------------- */
+/* field references: NAME, NAME(2,1), NAME OF GROUP, GROUP.NAME, #12 */
+/* ---------------------------------------------------------------- */
+
+struct fref {
+	cob_cobul_prog	*p;
+	int		idx;		/* field index, -1 with cond set */
+	int		cond;		/* condition index or -1 */
+	int		nsubs;
+	int		subs[COBUL_MAX_DIMS];
+};
+
+/* does field idx carry the names quals[0..n-1] among its parents,
+   innermost first? */
+static int
+has_qualifiers (const cob_cobul_prog *p, int idx, char **quals, const int n)
+{
+	int	q = 0;
+
+	idx = p->fields[idx].parent;
+	while (q < n && idx >= 0) {
+		if (name_eq (p->fields[idx].name, quals[q])) {
+			q++;
+		}
+		idx = p->fields[idx].parent;
+	}
+	return q == n;
+}
+
+/* Finds a name in one program.  Returns the number of matches (the
+   first is stored); a condition name counts when no data item matches. */
+static int
+lookup_name (cob_cobul_prog *p, char **parts, const int nparts,
+	     struct fref *out)
+{
+	int	i;
+	int	found = 0;
+
+	for (i = 0; i < p->nfields; i++) {
+		if (name_eq (p->fields[i].name, parts[0])
+		 && has_qualifiers (p, i, parts + 1, nparts - 1)) {
+			if (!found) {
+				out->p = p;
+				out->idx = i;
+				out->cond = -1;
+			}
+			found++;
+		}
+	}
+	if (found) {
+		return found;
+	}
+	for (i = 0; i < p->nconds; i++) {
+		const int parent = p->conds[i].field;
+		if (name_eq (p->conds[i].name, parts[0])
+		 && (nparts == 1
+		  || (name_eq (p->fields[parent].name, parts[1])
+		   && has_qualifiers (p, parent, parts + 2, nparts - 2))
+		  || has_qualifiers (p, parent, parts + 1, nparts - 1))) {
+			if (!found) {
+				out->p = p;
+				out->idx = parent;
+				out->cond = i;
+			}
+			found++;
+		}
+	}
+	return found;
+}
+
+/* Resolves a reference.  prog limits the search to one program; without
+   it the running programs are searched, innermost first, then the
+   others.  Returns NULL or an error message (in a static buffer). */
+static const char *
+resolve_ref (const char *ref, const char *prog, struct fref *out)
+{
+	static char	err[256];
+	char		*copy = xstrdup (ref);
+	char		*parts[16];
+	int		nparts = 0;
+	char		*s = copy;
+	char		*paren;
+	int		found = 0;
+	int		i;
+	struct prog_rt	*rt;
+
+	memset (out, 0, sizeof (*out));
+	out->cond = -1;
+	err[0] = 0;
+
+	/* subscripts */
+	paren = strchr (s, '(');
+	if (paren) {
+		char	*q = paren + 1;
+		*paren = 0;
+		while (*q && *q != ')') {
+			char	*end;
+			long	v;
+			while (*q == ' ' || *q == ',') {
+				q++;
+			}
+			if (*q == ')') {
+				break;
+			}
+			v = strtol (q, &end, 10);
+			if (end == q || out->nsubs >= COBUL_MAX_DIMS) {
+				snprintf (err, sizeof (err),
+					  "bad subscript in '%s'", ref);
+				goto done;
+			}
+			out->subs[out->nsubs++] = (int)v;
+			q = end;
+		}
+	}
+	/* trim */
+	while (*s == ' ') {
+		s++;
+	}
+	for (i = (int)strlen (s) - 1; i >= 0 && s[i] == ' '; i--) {
+		s[i] = 0;
+	}
+
+	if (*s == '#') {
+		/* by id */
+		const int	id = atoi (s + 1);
+		for (rt = progs; rt; rt = rt->next) {
+			if (prog && !name_eq (rt->p->prog_id, prog)) {
+				continue;
+			}
+			if (!prog && nacts && top_act ()->p != rt->p) {
+				continue;
+			}
+			if (id >= 0 && id < rt->p->nfields) {
+				out->p = rt->p;
+				out->idx = id;
+				found = 1;
+			}
+			break;
+		}
+		if (!found) {
+			snprintf (err, sizeof (err), "no field with id %d", id);
+			goto done;
+		}
+	} else {
+		/* A OF B OF C, or C.B.A */
+		if (strchr (s, '.')) {
+			char	*tok[16];
+			int	n = 0;
+			char	*t = s;
+			while (t && n < 16) {
+				char *dot = strchr (t, '.');
+				if (dot) {
+					*dot = 0;
+				}
+				tok[n++] = t;
+				t = dot ? dot + 1 : NULL;
+			}
+			for (i = 0; i < n; i++) {
+				parts[nparts++] = tok[n - 1 - i];
+			}
+		} else {
+			char	*t = s;
+			while (t && nparts < 16) {
+				char	*sep = NULL;
+				char	*q;
+				for (q = t; *q; q++) {
+					if (*q == ' '
+					 && (!strncasecmp (q, " OF ", 4)
+					  || !strncasecmp (q, " IN ", 4))) {
+						sep = q;
+						break;
+					}
+				}
+				if (sep) {
+					*sep = 0;
+				}
+				while (*t == ' ') {
+					t++;
+				}
+				parts[nparts++] = t;
+				t = sep ? sep + 4 : NULL;
+			}
+		}
+		for (i = 0; i < nparts; i++) {
+			char	*e = parts[i] + strlen (parts[i]);
+			while (e > parts[i] && e[-1] == ' ') {
+				*--e = 0;
+			}
+		}
+		if (nparts == 0 || !parts[0][0]) {
+			snprintf (err, sizeof (err), "no field named");
+			goto done;
+		}
+		if (prog) {
+			for (rt = progs; rt; rt = rt->next) {
+				if (name_eq (rt->p->prog_id, prog)) {
+					found = lookup_name (rt->p, parts, nparts, out);
+					break;
+				}
+			}
+			if (!rt) {
+				snprintf (err, sizeof (err),
+					  "no program '%s' is loaded", prog);
+				goto done;
+			}
+		} else {
+			for (i = nacts - 1; i >= 0 && !found; i--) {
+				found = lookup_name (acts[i].p, parts, nparts, out);
+			}
+			for (rt = progs; rt && !found; rt = rt->next) {
+				if (!rt->active) {
+					found = lookup_name (rt->p, parts, nparts, out);
+				}
+			}
+		}
+		if (!found) {
+			snprintf (err, sizeof (err), "no field '%s'", ref);
+			goto done;
+		}
+		if (found > 1) {
+			snprintf (err, sizeof (err),
+				  "'%s' names %d fields; qualify it "
+				  "(NAME OF GROUP) or use its id", ref, found);
+			goto done;
+		}
+	}
+	/* subscripts must match the OCCURS levels, or be absent */
+	{
+		const struct prog_rt	*r = rt_of (out->p);
+		const int		nd = r->ndims[out->idx];
+
+		if (out->nsubs && out->nsubs != nd) {
+			snprintf (err, sizeof (err),
+				  "'%s' needs %d subscript(s)", ref, nd);
+			goto done;
+		}
+		for (i = 0; i < out->nsubs; i++) {
+			const int max = out->p->fields[r->dims[out->idx][i]].occurs;
+			if (out->subs[i] < 1 || out->subs[i] > max) {
+				snprintf (err, sizeof (err),
+					  "subscript %d of '%s' is outside 1 to %d",
+					  out->subs[i], ref, max);
+				goto done;
+			}
+		}
+	}
+done:
+	free (copy);
+	return err[0] ? err : NULL;
+}
+
+/* NAME or NAME(1,2) */
+static void
+sb_field_name (struct sb *b, const cob_cobul_prog *p, const int idx,
+	       const int *subs, const int nsubs)
+{
+	struct sb	n = { NULL, 0, 0 };
+	int		i;
+
+	sb_put (&n, p->fields[idx].name);
+	if (nsubs) {
+		sb_putc (&n, '(');
+		for (i = 0; i < nsubs; i++) {
+			sb_printf (&n, i ? ",%d" : "%d", subs[i]);
+		}
+		sb_putc (&n, ')');
+	}
+	sb_json_str (b, n.s);
+	sb_free (&n);
+}
+
+/* one entry of a "fields" list */
+static void
+sb_field_entry (struct sb *b, const cob_cobul_prog *p, const int idx,
+		const int *subs, const int nsubs, const int raw, int *count)
+{
+	cob_field	f;
+
+	if ((*count)++) {
+		sb_putc (b, ',');
+	}
+	sb_put (b, "{\"name\":");
+	sb_field_name (b, p, idx, subs, nsubs);
+	sb_printf (b, ",\"id\":%d,", idx);
+	field_cob (p, idx, field_addr (p, idx, subs), &f);
+	if (!f.data) {
+		sb_put (b, "\"value\":null,\"available\":false}");
+		return;
+	}
+	fmt_value_member (b, &f, raw);
+	sb_putc (b, '}');
+}
+
+/* how many occurrences of an OCCURS item exist now */
+static int
+occurs_now (const cob_cobul_prog *p, const int idx, const int *subs)
+{
+	const cob_cobul_field	*f = &p->fields[idx];
+	int			n = f->occurs;
+
+	if (f->depending >= 0 && rt_of (p)->ndims[f->depending] == 0) {
+		cob_field	d;
+		field_cob (p, f->depending,
+			   field_addr (p, f->depending, subs), &d);
+		if (d.data && attr_is_numeric (d.attr)
+		 && ((d.attr->type != COB_TYPE_NUMERIC_DISPLAY
+		   && d.attr->type != COB_TYPE_NUMERIC_PACKED)
+		  || cob_is_numeric (&d))) {
+			const int v = cob_get_int (&d);
+			if (v >= 0 && v < n) {
+				n = v;
+			}
+		}
+	}
+	return n;
+}
+
+/* every occurrence of a field */
+static void
+each_occurrence (struct sb *b, const cob_cobul_prog *p, const int idx,
+		 const int level, int *subs, const int raw, int *count)
+{
+	const struct prog_rt	*rt = rt_of (p);
+	int			i, n;
+
+	if (level == rt->ndims[idx]) {
+		sb_field_entry (b, p, idx, subs, level, raw, count);
+		return;
+	}
+	n = occurs_now (p, rt->dims[idx][level], subs);
+	for (i = 1; i <= n; i++) {
+		subs[level] = i;
+		each_occurrence (b, p, idx, level + 1, subs, raw, count);
+	}
+}
+
+/* ---------------------------------------------------------------- */
+/* changes                                                           */
+/* ---------------------------------------------------------------- */
+
+static void
+snap_take (const cob_cobul_prog *p, const int set, const int b)
+{
+	struct snap	*s = &rt_of (p)->snap[set][b];
+	unsigned char	*a = base_addr (p, b);
+
+	if (!a) {
+		s->addr = NULL;
+		return;
+	}
+	if (!s->copy) {
+		s->size = p->bases[b].size;
+		s->copy = xmalloc ((size_t)s->size);
+	}
+	s->addr = a;
+	memcpy (s->copy, a, (size_t)s->size);
+}
+
+static void
+snap_alloc (const cob_cobul_prog *p, const int set)
+{
+	struct prog_rt	*rt = rt_of (p);
+
+	if (!rt->snap[set]) {
+		rt->snap[set] = xmalloc (sizeof (struct snap)
+					 * (size_t)(p->nbases + 1));
+	}
+}
+
+/* remember the current state of a program as "unchanged" */
+static void
+snap_baseline (const cob_cobul_prog *p, const int set)
+{
+	int	b;
+
+	snap_alloc (p, set);
+	for (b = 0; b < p->nbases; b++) {
+		const struct snap *s = &rt_of (p)->snap[set][b];
+		if (!s->copy || s->addr != base_addr (p, b)) {
+			snap_take (p, set, b);
+		}
+	}
+}
+
+static void
+changed_occurrences (struct sb *out, const cob_cobul_prog *p, const int idx,
+		     const int level, int *subs, const int off,
+		     const struct snap *s, const unsigned char *cur,
+		     const int lo, const int hi, const int raw, int *count)
+{
+	const struct prog_rt	*rt = rt_of (p);
+	const cob_cobul_field	*f = &p->fields[idx];
+
+	if (level == rt->ndims[idx]) {
+		if (off + f->size > s->size) {
+			return;
+		}
+		if (lo < 0
+		 || memcmp (s->copy + off, cur + off, (size_t)f->size)) {
+			sb_field_entry (out, p, idx, subs, level, raw, count);
+		}
+		return;
+	}
+	{
+		const cob_cobul_field	*d = &p->fields[rt->dims[idx][level]];
+		int			i;
+
+		for (i = 0; i < d->occurs; i++) {
+			const int o = off + i * d->size;
+			if (lo >= 0) {
+				if (o + d->size <= lo) {
+					continue;
+				}
+				if (o >= hi) {
+					break;
+				}
+			}
+			subs[level] = i + 1;
+			changed_occurrences (out, p, idx, level + 1, subs, o,
+					     s, cur, lo, hi, raw, count);
+		}
+	}
+}
+
+/* Appends the fields of all programs whose bytes differ from the
+   snapshot, then makes the present state the snapshot. */
+static void
+changes_collect (struct sb *out, const int set, const int raw,
+		 const int groups, int *count)
+{
+	struct prog_rt	*rt;
+
+	for (rt = progs; rt; rt = rt->next) {
+		const cob_cobul_prog	*p = rt->p;
+		int			b, i;
+
+		snap_alloc (p, set);
+		for (b = 0; b < p->nbases; b++) {
+			struct snap	*s = &rt->snap[set][b];
+			unsigned char	*cur = base_addr (p, b);
+			int		lo = -1, hi = -1;
+
+			if (!cur) {
+				s->addr = NULL;
+				continue;
+			}
+			if (s->copy && s->addr == cur) {
+				/* first and last byte that differ */
+				for (lo = 0; lo < s->size; lo++) {
+					if (s->copy[lo] != cur[lo]) {
+						break;
+					}
+				}
+				if (lo == s->size) {
+					continue;
+				}
+				for (hi = s->size; hi > lo; hi--) {
+					if (s->copy[hi - 1] != cur[hi - 1]) {
+						break;
+					}
+				}
+			} else if (!s->copy) {
+				s->size = p->bases[b].size;
+				s->copy = xmalloc ((size_t)s->size);
+			}
+			/* lo < 0: storage not seen before, all of it is new */
+			for (i = 0; i < p->nfields; i++) {
+				const cob_cobul_field	*f = &p->fields[i];
+				int			subs[COBUL_MAX_DIMS];
+
+				if (f->base != b) {
+					continue;
+				}
+				if ((f->flags & COB_COBUL_FLD_GROUP) && !groups) {
+					continue;
+				}
+				changed_occurrences (out, p, i, 0, subs,
+						     f->offset, s, cur, lo, hi,
+						     raw, count);
+			}
+			s->addr = cur;
+			memcpy (s->copy, cur, (size_t)s->size);
+		}
+	}
+}
+
+/* ---------------------------------------------------------------- */
+/* controller connection                                             */
+/* ---------------------------------------------------------------- */
+
+#ifdef	COBUL_HAVE_SOCKET
+
+static void
+ctl_lost (const char *why)
+{
+	if (g.fd >= 0) {
+		close (g.fd);
+		g.fd = -1;
+	}
+	fprintf (stderr, "cobul: %s\n", why);
+	cobul_end_run (COBUL_EXIT_CTL, "killed");
+}
+
+static void
+ctl_send (const char *line, const size_t len)
+{
+	size_t	off = 0;
+
+	while (off < len) {
+		const ssize_t n = send (g.fd, line + off, len - off, 0);
+		if (n < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			ctl_lost ("connection to the controller closed");
+		}
+		off += (size_t)n;
+	}
+}
+
+static void
+ctl_send_sb (struct sb *b)
+{
+	sb_putc (b, '\n');
+	ctl_send (b->s, b->n);
+}
+
+/* one line from the controller, without its newline */
+static char *
+ctl_readline (void)
+{
+	static char	*line = NULL;
+	char		*nl;
+
+	for (;;) {
+		nl = g.rlen ? memchr (g.rbuf, '\n', g.rlen) : NULL;
+		if (nl) {
+			const size_t n = (size_t)(nl - g.rbuf);
+			line = xrealloc (line, n + 1);
+			memcpy (line, g.rbuf, n);
+			line[n] = 0;
+			g.rlen -= n + 1;
+			memmove (g.rbuf, nl + 1, g.rlen);
+			return line;
+		}
+		if (g.rlen + 4096 > g.rcap) {
+			g.rcap = g.rcap * 2 + 8192;
+			g.rbuf = xrealloc (g.rbuf, g.rcap);
+		}
+		{
+			const ssize_t n = recv (g.fd, g.rbuf + g.rlen,
+						g.rcap - g.rlen, 0);
+			if (n < 0 && errno == EINTR) {
+				continue;
+			}
+			if (n <= 0) {
+				ctl_lost ("connection to the controller closed");
+			}
+			g.rlen += (size_t)n;
+		}
+	}
+}
+
+static void
+ctl_connect (const char *path)
+{
+	struct sockaddr_un	addr;
+
+	if (strlen (path) >= sizeof (addr.sun_path)) {
+		fprintf (stderr, "cobul: COBUL_CTL path is too long\n");
+		exit (COBUL_EXIT_CTL);
+	}
+	g.fd = socket (AF_UNIX, SOCK_STREAM, 0);
+	memset (&addr, 0, sizeof (addr));
+	addr.sun_family = AF_UNIX;
+	strcpy (addr.sun_path, path);
+	if (g.fd < 0
+	 || connect (g.fd, (struct sockaddr *)&addr, sizeof (addr)) < 0) {
+		fprintf (stderr, "cobul: cannot connect to controller at %s: %s\n",
+			 path, strerror (errno));
+		exit (COBUL_EXIT_CTL);
+	}
+	(void)fcntl (g.fd, F_SETFD, FD_CLOEXEC);
+#ifdef	SO_NOSIGPIPE
+	{
+		int one = 1;
+		(void)setsockopt (g.fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof (one));
+	}
+#endif
+}
+
+#else	/* !COBUL_HAVE_SOCKET */
+
+static void ctl_send_sb (struct sb *b) { (void)b; }
+static char *ctl_readline (void) { return NULL; }
+static void ctl_connect (const char *path) { (void)path; }
+
+#endif
+
+static void
+reply_ok (struct sb *b, const struct jv *cmd)
+{
+	const struct jv *id = j_get (cmd, "id");
+
+	b->n = 0;
+	sb_put (b, "{\"id\":");
+	if (id && id->t == J_NUM) {
+		sb_put (b, id->s);
+	} else if (id && id->t == J_STR) {
+		sb_json_str (b, id->s);
+	} else {
+		sb_put (b, "null");
+	}
+	sb_put (b, ",\"ok\":true");
+}
+
+static void
+reply_err (struct sb *b, const struct jv *cmd, const char *msg)
+{
+	reply_ok (b, cmd);
+	b->n -= 4;	/* true */
+	b->s[b->n] = 0;
+	sb_put (b, "false,\"error\":");
+	sb_json_str (b, msg);
+}
+
+/* the open PERFORMs, innermost first */
+static void
+sb_open_performs (struct sb *b, const struct act *a)
+{
+	int	i;
+
+	sb_putc (b, '[');
+	for (i = a->depth; i >= 1; i--) {
+		const struct pframe	*f = &a->frames[i];
+		const char		*name;
+
+		if (i != a->depth) {
+			sb_putc (b, ',');
+		}
+		name = f->from_para >= 0 ? a->p->paras[f->from_para].name : NULL;
+		sb_put (b, "{\"ends_at\":");
+		sb_json_str (b, f->ends_at);
+		sb_put (b, ",\"returns_to\":{\"para\":");
+		sb_json_str (b, name);
+		sb_printf (b, ",\"line\":%u}}", COB_GET_LINE_NUM (f->stmt));
+	}
+	sb_putc (b, ']');
+}
+
+static const char *
+cmd_stops (const struct jv *cmd)
+{
+	const struct jv	*ev = j_get (cmd, "events");
+	const struct jv	*pa = j_get (cmd, "paras");
+	const struct jv	*op = j_get (cmd, "open_performs");
+	int		i;
+
+	if (ev) {
+		unsigned int	mask = 0;
+		if (ev->t != J_ARR) {
+			return "events must be a list";
+		}
+		for (i = 0; i < ev->n; i++) {
+			const char *s = ev->items[i]->t == J_STR
+				      ? ev->items[i]->s : "";
+			if (!strcmp (s, "prog_enter")) {
+				mask |= EV_PROG_ENTER;
+			} else if (!strcmp (s, "boundary")) {
+				mask |= EV_BOUNDARY;
+			} else if (!strcmp (s, "prog_exit")) {
+				mask |= EV_PROG_EXIT;
+			} else if (!strcmp (s, "external")) {
+				mask |= EV_EXTERNAL;
+			} else {
+				return "unknown event type";
+			}
+		}
+		g.stop_mask = mask;
+	}
+	if (pa) {
+		if (pa->t != J_ARR && pa->t != J_NULL) {
+			return "paras must be a list";
+		}
+		for (i = 0; i < g.nstop_paras; i++) {
+			free (g.stop_paras[i]);
+		}
+		free (g.stop_paras);
+		g.stop_paras = NULL;
+		g.nstop_paras = 0;
+		if (pa->t == J_ARR && pa->n) {
+			g.stop_paras = xmalloc (sizeof (char *) * (size_t)pa->n);
+			for (i = 0; i < pa->n; i++) {
+				if (pa->items[i]->t == J_STR) {
+					g.stop_paras[g.nstop_paras++] =
+						xstrdup (pa->items[i]->s);
+				}
+			}
+		}
+	}
+	if (op) {
+		g.open_performs = op->t == J_BOOL && op->b;
+	}
+	return NULL;
+}
+
+static const char *
+cmd_get (const struct jv *cmd, struct sb *out)
+{
+	const char	*prog = j_str (cmd, "prog");
+	const int	raw = j_bool (cmd, "raw");
+	const int	groups = j_bool (cmd, "groups");
+	const struct jv	*list = j_get (cmd, "fields");
+	int		count = 0;
+	int		i;
+	struct sb	b = { NULL, 0, 0 };
+
+	if (!list) {
+		list = j_get (cmd, "names");
+	}
+	if (!list) {
+		list = j_get (cmd, "ids");
+	}
+	sb_putc (&b, '[');
+	if (j_bool (cmd, "all") || !list) {
+		struct prog_rt	*rt;
+		for (rt = progs; rt; rt = rt->next) {
+			if (prog ? !name_eq (rt->p->prog_id, prog)
+				 : (nacts && top_act ()->p != rt->p)) {
+				continue;
+			}
+			for (i = 0; i < rt->p->nfields; i++) {
+				int	subs[COBUL_MAX_DIMS];
+				if ((rt->p->fields[i].flags & COB_COBUL_FLD_GROUP)
+				 && !groups) {
+					continue;
+				}
+				each_occurrence (&b, rt->p, i, 0, subs, raw, &count);
+			}
+		}
+	} else {
+		if (list->t != J_ARR) {
+			sb_free (&b);
+			return "fields must be a list";
+		}
+		for (i = 0; i < list->n; i++) {
+			const struct jv	*it = list->items[i];
+			struct fref	r;
+			const char	*err;
+			char		idref[32];
+
+			if (it->t == J_NUM) {
+				snprintf (idref, sizeof (idref), "#%d", atoi (it->s));
+				err = resolve_ref (idref, prog, &r);
+			} else if (it->t == J_STR) {
+				err = resolve_ref (it->s, prog, &r);
+			} else {
+				err = "a field is named by a string or an id";
+			}
+			if (err) {
+				sb_free (&b);
+				return err;
+			}
+			if (r.cond >= 0) {
+				sb_free (&b);
+				return "a condition name has no value of its own; "
+				       "read its parent";
+			}
+			if (r.nsubs || rt_of (r.p)->ndims[r.idx] == 0) {
+				sb_field_entry (&b, r.p, r.idx, r.subs, r.nsubs,
+						raw, &count);
+			} else {
+				each_occurrence (&b, r.p, r.idx, 0, r.subs, raw,
+						 &count);
+			}
+		}
+	}
+	sb_putc (&b, ']');
+	sb_put (out, ",\"fields\":");
+	sb_put (out, b.s);
+	sb_free (&b);
+	return NULL;
+}
+
+static int
+hex_digit (const int c)
+{
+	if (c >= '0' && c <= '9') {
+		return c - '0';
+	}
+	if (c >= 'a' && c <= 'f') {
+		return c - 'a' + 10;
+	}
+	if (c >= 'A' && c <= 'F') {
+		return c - 'A' + 10;
+	}
+	return -1;
+}
+
+static const char *
+cmd_set (const struct jv *cmd)
+{
+	const char	*prog = j_str (cmd, "prog");
+	const struct jv	*name = j_get (cmd, "name");
+	const struct jv	*value = j_get (cmd, "value");
+	const char	*hex = j_str (cmd, "hex");
+	const struct jv	*subs = j_get (cmd, "subs");
+	struct fref	r;
+	const char	*err;
+	cob_field	f;
+	char		idref[32];
+	int		i;
+
+	if (!name) {
+		name = j_get (cmd, "id");
+	}
+	if (!name) {
+		name = j_get (cmd, "field");
+	}
+	if (name && name->t == J_NUM) {
+		snprintf (idref, sizeof (idref), "#%d", atoi (name->s));
+		err = resolve_ref (idref, prog, &r);
+	} else if (name && name->t == J_STR) {
+		err = resolve_ref (name->s, prog, &r);
+	} else {
+		err = "set needs a name or an id";
+	}
+	if (err) {
+		return err;
+	}
+	if (subs && subs->t == J_ARR && subs->n) {
+		if (subs->n != rt_of (r.p)->ndims[r.idx]) {
+			return "wrong number of subscripts";
+		}
+		r.nsubs = subs->n;
+		for (i = 0; i < subs->n; i++) {
+			const int max =
+			    r.p->fields[rt_of (r.p)->dims[r.idx][i]].occurs;
+			r.subs[i] = subs->items[i]->t == J_NUM
+				  ? atoi (subs->items[i]->s) : 0;
+			if (r.subs[i] < 1 || r.subs[i] > max) {
+				return "subscript out of range";
+			}
+		}
+	}
+	if (rt_of (r.p)->ndims[r.idx] != r.nsubs) {
+		return "this item is in a table: give its subscripts, "
+		       "as in NAME(2)";
+	}
+	field_cob (r.p, r.idx, field_addr (r.p, r.idx, r.subs), &f);
+	if (!f.data) {
+		return "the field has no address (LINKAGE or BASED item "
+		       "that is not set)";
+	}
+	if (r.cond >= 0) {
+		if (hex) {
+			return "a condition name cannot be set by hex";
+		}
+		if (!value
+		 || !((value->t == J_BOOL && value->b)
+		   || (value->t == J_STR && name_eq (value->s, "true")))) {
+			return "a condition name can only be set to true: "
+			       "no single value makes it false";
+		}
+		err = set_condition (&r.p->conds[r.cond], &f);
+	} else if (hex) {
+		const size_t	n = strlen (hex);
+		unsigned char	*buf;
+		size_t		k;
+
+		if (value) {
+			return "give either value or hex, not both";
+		}
+		if (n != f.size * 2) {
+			static char msg[96];
+			snprintf (msg, sizeof (msg),
+				  "hex gives %lu byte(s) but the field has %lu",
+				  (unsigned long)(n / 2), (unsigned long)f.size);
+			return msg;
+		}
+		buf = xmalloc (f.size);
+		for (k = 0; k < f.size; k++) {
+			const int hi = hex_digit (hex[k * 2]);
+			const int lo = hex_digit (hex[k * 2 + 1]);
+			if (hi < 0 || lo < 0) {
+				free (buf);
+				return "hex has a character that is not a hex digit";
+			}
+			buf[k] = (unsigned char)((hi << 4) | lo);
+		}
+		memcpy (f.data, buf, f.size);
+		free (buf);
+		err = NULL;
+	} else if (value && (value->t == J_STR || value->t == J_NUM)) {
+		err = set_by_value (&f, value->s, value->len);
+	} else {
+		err = "set needs a value (a string) or hex";
+	}
+	if (err) {
+		return err;
+	}
+	/* a change after the first stop makes the run an edited run */
+	if (g.nstops > 1) {
+		g.edited = 1;
+	}
+	return NULL;
+}
+
+/* ---------------------------------------------------------------- */
+/* events                                                            */
+/* ---------------------------------------------------------------- */
+
+static void
+flush_all (void)
+{
+	if (g.trace) {
+		fflush (g.trace);
+	}
+}
+
+/* The run ends here, by the controller's doing or by the event limit.
+   The trace gets a last prog_exit line that says why. */
+static void
+cobul_end_run (const int status, const char *how)
+{
+	if (!g.dead) {
+		g.dead = 1;
+		if (g.trace) {
+			struct sb	b = { NULL, 0, 0 };
+			struct act	*a = nacts ? &acts[0] : NULL;
+
+			sb_printf (&b, "{\"seq\":%lu,\"ev\":\"prog_exit\"", ++g.seq);
+			if (a) {
+				sb_put (&b, ",\"prog\":");
+				sb_json_str (&b, a->p->prog_id);
+			}
+			sb_printf (&b, ",\"how\":\"%s\",\"edited\":%s}\n", how,
+				   g.edited ? "true" : "false");
+			fputs (b.s, g.trace);
+			sb_free (&b);
+		}
+		flush_all ();
+	}
+	cob_stop_run (status);
+}
+
+/* {"seq":N,"ev":"...","prog":"...","src":"file" */
+static void
+ev_begin (struct sb *b, const char *ev, const cob_cobul_prog *p)
+{
+	b->n = 0;
+	sb_printf (b, "{\"seq\":%lu,\"ev\":\"%s\",\"prog\":", g.seq + 1, ev);
+	sb_json_str (b, p->prog_id);
+	sb_put (b, ",\"src\":");
+	sb_json_str (b, base_name (p->nsources ? p->sources[0] : NULL));
+}
+
+/* "key":{"para":..,"section":..,"line":N[,"src":..]} */
+static void
+ev_loc (struct sb *b, const char *key, const cob_cobul_prog *p,
+	const int para, const unsigned int stmt)
+{
+	const unsigned int fnum = COB_GET_FILE_NUM (stmt);
+
+	sb_printf (b, ",\"%s\":{\"para\":", key);
+	sb_json_str (b, para >= 0 ? p->paras[para].name : NULL);
+	if (para >= 0 && p->paras[para].section) {
+		sb_put (b, ",\"section\":");
+		sb_json_str (b, p->paras[para].section);
+	}
+	sb_printf (b, ",\"line\":%u", COB_GET_LINE_NUM (stmt));
+	if (fnum > 0 && (int)fnum < p->nsources) {
+		sb_put (b, ",\"src\":");
+		sb_json_str (b, base_name (p->sources[fnum]));
+	}
+	sb_putc (b, '}');
+}
+
+static int
+should_stop (const unsigned int type, const int kind, const char *to_para,
+	     const int is_main)
+{
+	int	i;
+
+	if (g.fd < 0) {
+		return 0;
+	}
+	/* the main program's start and end are always stops */
+	if (is_main && (type == EV_PROG_ENTER || type == EV_PROG_EXIT)) {
+		return 1;
+	}
+	if (g.run_to) {
+		return type == EV_BOUNDARY && kind != K_RETURN
+		    && name_eq (to_para ? to_para : "", g.run_to);
+	}
+	if (!(g.stop_mask & type)) {
+		return 0;
+	}
+	if (type == EV_BOUNDARY && g.nstop_paras) {
+		for (i = 0; i < g.nstop_paras; i++) {
+			if (glob_match (g.stop_paras[i], to_para ? to_para : "")) {
+				return 1;
+			}
+		}
+		return 0;
+	}
+	return 1;
+}
+
+/* Waits for the controller at a stop and serves its commands until
+   one resumes the program. */
+static void
+do_stop (const struct sb *ev)
+{
+	struct sb	b = { NULL, 0, 0 };
+
+	free (g.run_to);
+	g.run_to = NULL;
+	flush_all ();
+	sb_printf (&b, "{\"stop\":%lu,\"event\":", ++g.nstops);
+	sb_put (&b, ev->s);
+	sb_putc (&b, '}');
+	ctl_send_sb (&b);
+
+	for (;;) {
+		char		*line = ctl_readline ();
+		struct jv	*cmd = j_parse (line);
+		const char	*name = j_str (cmd, "cmd");
+		const char	*err = NULL;
+		int		resume = 0;
+
+		if (!cmd || cmd->t != J_OBJ || !name) {
+			jv_free (cmd);
+#ifdef	COBUL_HAVE_SOCKET
+			ctl_lost ("message from the controller cannot be parsed");
+#endif
+			break;
+		}
+		reply_ok (&b, cmd);
+		if (!strcmp (name, "continue")) {
+			resume = 1;
+		} else if (!strcmp (name, "run_to")) {
+			const char *para = j_str (cmd, "para");
+			if (!para) {
+				err = "run_to needs para";
+			} else {
+				g.run_to = xstrdup (para);
+				resume = 1;
+			}
+		} else if (!strcmp (name, "stops")) {
+			err = cmd_stops (cmd);
+		} else if (!strcmp (name, "get")) {
+			err = cmd_get (cmd, &b);
+		} else if (!strcmp (name, "set")) {
+			err = cmd_set (cmd);
+		} else if (!strcmp (name, "changes")) {
+			int count = 0;
+			sb_put (&b, ",\"fields\":[");
+			changes_collect (&b, SNAP_CTL, j_bool (cmd, "raw"),
+					 j_bool (cmd, "groups"), &count);
+			sb_putc (&b, ']');
+		} else if (!strcmp (name, "performs")) {
+			const struct act *a = top_act ();
+			sb_put (&b, ",\"open_performs\":");
+			if (a) {
+				sb_open_performs (&b, a);
+			} else {
+				sb_put (&b, "[]");
+			}
+		} else if (!strcmp (name, "flush")) {
+			fflush (stdout);
+			fflush (stderr);
+		} else if (!strcmp (name, "kill")) {
+			sb_putc (&b, '}');
+			ctl_send_sb (&b);
+			jv_free (cmd);
+			sb_free (&b);
+			cobul_end_run (COBUL_EXIT_CTL, "killed");
+		} else {
+			err = "unknown command";
+		}
+		if (err) {
+			reply_err (&b, cmd, err);
+		}
+		sb_putc (&b, '}');
+		ctl_send_sb (&b);
+		jv_free (cmd);
+		if (resume) {
+			break;
+		}
+	}
+	sb_free (&b);
+}
+
+/* Finishes an event: numbers it, writes it to the trace, and stops
+   if the controller asked to stop here. */
+static void
+ev_emit (struct sb *b, const unsigned int type, const int kind,
+	 const char *to_para, const int is_main)
+{
+	if (g.max_events && g.seq >= g.max_events) {
+		cobul_end_run (COBUL_EXIT_LIMIT, "event_limit");
+	}
+	g.seq++;
+	if (g.trace_state && type == EV_BOUNDARY && g.trace) {
+		int count = 0;
+		sb_put (b, ",\"changes\":[");
+		changes_collect (b, SNAP_TRACE, 0, 0, &count);
+		sb_putc (b, ']');
+	}
+	sb_putc (b, '}');
+	if (g.trace) {
+		fputs (b->s, g.trace);
+		fputc ('\n', g.trace);
+	}
+	if (should_stop (type, kind, to_para, is_main)) {
+		do_stop (b);
+	}
+}
+
+/* ---------------------------------------------------------------- */
+/* set-up                                                            */
+/* ---------------------------------------------------------------- */
+
+static void
+cobul_init (void)
+{
+	const char	*s;
+
+	g.inited = 1;
+	s = getenv ("COBUL_TRACE");
+	if (s && *s) {
+		g.trace = fopen (s, "w");
+		if (!g.trace) {
+			fprintf (stderr, "cobul: cannot write trace file %s: %s\n",
+				 s, strerror (errno));
+			exit (COBUL_EXIT_CTL);
+		}
+		(void)setvbuf (g.trace, NULL, _IOFBF, 1 << 16);
+#ifdef	COBUL_HAVE_SOCKET
+		(void)fcntl (fileno (g.trace), F_SETFD, FD_CLOEXEC);
+#endif
+		g.enabled = 1;
+	}
+	s = getenv ("COBUL_TRACE_STATE");
+	if (s && !strcmp (s, "changes")) {
+		g.trace_state = 1;
+	}
+	s = getenv ("COBUL_MAX_EVENTS");
+	if (s && *s) {
+		g.max_events = strtoul (s, NULL, 10);
+		if (g.max_events) {
+			g.enabled = 1;
+		}
+	}
+	s = getenv ("COBUL_CTL");
+	if (s && *s) {
+		ctl_connect (s);
+		g.enabled = 1;
+	}
+}
+
+void
+cob_cobul_register (cob_cobul_prog *p)
+{
+	struct prog_rt	*rt;
+	int		i;
+
+	if (!g.inited) {
+		cobul_init ();
+	}
+	if (!g.enabled) {
+		p->on = 0;
+		return;
+	}
+	for (rt = progs; rt; rt = rt->next) {
+		if (rt->p == p) {
+			p->on = 1;
+			return;
+		}
+	}
+	rt = xmalloc (sizeof (struct prog_rt));
+	rt->p = p;
+	rt->ndims = xmalloc ((size_t)p->nfields + 1);
+	rt->dims = xmalloc (sizeof (int[COBUL_MAX_DIMS]) * (size_t)(p->nfields + 1));
+	for (i = 0; i < p->nfields; i++) {
+		/* OCCURS levels: those of the parent, then its own */
+		const int	parent = p->fields[i].parent;
+		int		n = 0;
+
+		if (parent >= 0) {
+			n = rt->ndims[parent];
+			memcpy (rt->dims[i], rt->dims[parent],
+				sizeof (int) * (size_t)n);
+		}
+		if (p->fields[i].occurs > 0 && n < COBUL_MAX_DIMS) {
+			rt->dims[i][n++] = i;
+		}
+		rt->ndims[i] = (unsigned char)n;
+	}
+	/* keep registration order: the main program first */
+	if (!progs) {
+		progs = rt;
+	} else {
+		struct prog_rt *last = progs;
+		while (last->next) {
+			last = last->next;
+		}
+		last->next = rt;
+	}
+	p->rt = rt;
+	p->on = 1;
+}
+
+/* ---------------------------------------------------------------- */
+/* hooks called by generated code                                    */
+/* ---------------------------------------------------------------- */
+
+static void
+act_push (cob_cobul_prog *p)
+{
+	struct act	*a;
+
+	if (nacts == acts_alloc) {
+		acts_alloc = acts_alloc * 2 + 8;
+		acts = xrealloc (acts, sizeof (struct act) * (size_t)acts_alloc);
+	}
+	a = &acts[nacts++];
+	memset (a, 0, sizeof (*a));
+	a->p = p;
+	a->cur_para = -1;
+	rt_of (p)->active++;
+}
+
+static void
+act_pop (void)
+{
+	struct act	*a = &acts[--nacts];
+	int		i;
+
+	rt_of (a->p)->active--;
+	free (a->frames);
+	free (a->call_name);
+	free (a->call_fields);
+	for (i = 0; i < a->call_nargs; i++) {
+		free (a->call_before[i]);
+	}
+	free (a->call_before);
+}
+
+void
+cob_cobul_enter (cob_cobul_prog *p, const int para)
+{
+	struct sb	b = { NULL, 0, 0 };
+	struct act	*caller = top_act ();
+	struct act	*a;
+	const int	is_main = nacts == 0;
+
+	if (g.dead || !p->rt) {
+		return;
+	}
+	if (caller && caller->call_pending) {
+		caller->call_entered = 1;
+	}
+	act_push (p);
+	a = top_act ();
+	a->cur_para = para;
+	a->at_entry = para >= 0;
+	p->stmt = para >= 0 ? p->paras[para].stmt : 0;
+
+	/* the initial values are what "changes" compares with */
+	if (g.fd >= 0) {
+		snap_baseline (p, SNAP_CTL);
+	}
+	if (g.trace_state && g.trace) {
+		snap_baseline (p, SNAP_TRACE);
+	}
+
+	ev_begin (&b, "prog_enter", p);
+	ev_loc (&b, "to", p, para, p->stmt);
+	if (!is_main) {
+		int	i;
+		sb_put (&b, ",\"caller\":");
+		sb_json_str (&b, acts[nacts - 2].p->prog_id);
+		sb_put (&b, ",\"args\":[");
+		for (i = 0; i < p->nusing; i++) {
+			const int	idx = p->using[i];
+			cob_field	f;
+			if (i) {
+				sb_putc (&b, ',');
+			}
+			sb_put (&b, "{\"name\":");
+			sb_json_str (&b, p->fields[idx].name);
+			sb_putc (&b, ',');
+			field_cob (p, idx, field_addr (p, idx, NULL), &f);
+			if (!f.data) {
+				sb_put (&b, "\"value\":null,\"available\":false");
+			} else {
+				fmt_value_member (&b, &f, 0);
+			}
+			sb_putc (&b, '}');
+		}
+		sb_putc (&b, ']');
+	}
+	ev_emit (&b, EV_PROG_ENTER, K_NONE,
+		 para >= 0 ? p->paras[para].name : NULL, is_main);
+	sb_free (&b);
+}
+
+static void
+emit_prog_exit (struct act *a, const int how, const int rc)
+{
+	struct sb	b = { NULL, 0, 0 };
+	const int	is_main = a == &acts[0];
+
+	ev_begin (&b, "prog_exit", a->p);
+	ev_loc (&b, "from", a->p, a->cur_para, a->p->stmt);
+	sb_printf (&b, ",\"how\":\"%s\",\"return_code\":%d", how_names[how], rc);
+	if (is_main) {
+		sb_printf (&b, ",\"edited\":%s", g.edited ? "true" : "false");
+	}
+	ev_emit (&b, EV_PROG_EXIT, K_NONE, NULL, is_main);
+	sb_free (&b);
+}
+
+void
+cob_cobul_how (cob_cobul_prog *p, const int how)
+{
+	struct act *a = find_act (p);
+	if (a) {
+		a->how = how;
+	}
+}
+
+void
+cob_cobul_exit (cob_cobul_prog *p, const int rc)
+{
+	struct act *a = top_act ();
+
+	if (g.dead || !a || a->p != p) {
+		return;
+	}
+	emit_prog_exit (a, a->how, rc);
+	act_pop ();
+	if (nacts == 0) {
+		flush_all ();
+	}
+}
+
+/* value of a program's RETURN-CODE */
+static int
+return_code_of (const cob_cobul_prog *p)
+{
+	if (p->return_code >= 0) {
+		const unsigned char *a = field_addr (p, p->return_code, NULL);
+		if (a) {
+			int v;
+			memcpy (&v, a, sizeof (v));
+			return v;
+		}
+	}
+	return 0;
+}
+
+/* STOP RUN: every running program ends, the innermost first */
+void
+cob_cobul_stop_run (cob_cobul_prog *p, const int rc)
+{
+	if (g.dead || !find_act (p)) {
+		return;
+	}
+	while (nacts) {
+		struct act *a = top_act ();
+		emit_prog_exit (a, COB_COBUL_HOW_STOP_RUN,
+				a->p == p ? rc : return_code_of (a->p));
+		act_pop ();
+	}
+	flush_all ();
+}
+
+/* The runtime is shutting down.  Programs still running did not end
+   by themselves: report them as abended. */
+void
+cob_cobul_terminate (const int in_signal)
+{
+	if (!g.enabled) {
+		return;
+	}
+	if (in_signal) {
+		/* not safe to do more than give up */
+		g.dead = 1;
+		return;
+	}
+	if (!g.dead) {
+		while (nacts) {
+			struct act *a = top_act ();
+			emit_prog_exit (a, COB_COBUL_HOW_ABEND,
+					return_code_of (a->p));
+			act_pop ();
+		}
+		g.dead = 1;
+	}
+	flush_all ();
+}
+
+void
+cob_cobul_paragraph (cob_cobul_prog *p, const int para)
+{
+	struct act	*a = find_act (p);
+	struct sb	b = { NULL, 0, 0 };
+	int		kind;
+	unsigned int	from_stmt;
+
+	if (g.dead || !a) {
+		return;
+	}
+	if (a->at_entry) {
+		a->at_entry = 0;
+		if (a->pend == K_NONE && a->cur_para == para) {
+			/* the first paragraph, already named by prog_enter */
+			return;
+		}
+	}
+	kind = a->pend ? a->pend : K_FALL;
+	from_stmt = a->pend ? a->pend_stmt : p->stmt;
+	a->pend = K_NONE;
+
+	ev_begin (&b, "boundary", p);
+	sb_printf (&b, ",\"kind\":\"%s\"", kind_names[kind]);
+	if (kind == K_GOTO_ALTERED) {
+		sb_put (&b, ",\"altered\":true");
+	}
+	if (kind == K_PERFORM && a->pend_flags) {
+		sb_put (&b, ",\"declarative\":true");
+	}
+	ev_loc (&b, "from", p, a->cur_para, from_stmt);
+	ev_loc (&b, "to", p, para, p->paras[para].stmt);
+	sb_printf (&b, ",\"depth\":%d", a->depth);
+	if (g.open_performs) {
+		sb_put (&b, ",\"open_performs\":");
+		sb_open_performs (&b, a);
+	}
+	a->cur_para = para;
+	p->stmt = p->paras[para].stmt;
+	ev_emit (&b, EV_BOUNDARY, kind, p->paras[para].name, 0);
+	sb_free (&b);
+}
+
+/* Just before the jump of a PERFORM.  depth is the number of open
+   PERFORMs including this one; ends_at names the paragraph or section
+   the range ends at; flags is 1 for a USE procedure. */
+void
+cob_cobul_perform (cob_cobul_prog *p, const int depth,
+		   const unsigned int stmt, const int flags,
+		   const char *ends_at)
+{
+	struct act	*a = find_act (p);
+
+	if (g.dead || !a || depth < 1) {
+		return;
+	}
+	if (depth >= a->frames_alloc) {
+		a->frames_alloc = depth * 2 + 16;
+		a->frames = xrealloc (a->frames,
+			sizeof (struct pframe) * (size_t)a->frames_alloc);
+	}
+	a->frames[depth].from_para = a->cur_para;
+	a->frames[depth].stmt = stmt;
+	a->frames[depth].ends_at = ends_at;
+	a->depth = depth;
+	a->pend = K_PERFORM;
+	a->pend_stmt = stmt;
+	a->pend_flags = flags;
+}
+
+/* Just before the jump of a GO TO */
+void
+cob_cobul_goto (cob_cobul_prog *p, const unsigned int stmt, const int altered)
+{
+	struct act	*a = find_act (p);
+
+	if (g.dead || !a) {
+		return;
+	}
+	a->pend = altered ? K_GOTO_ALTERED : K_GOTO;
+	a->pend_stmt = stmt;
+	a->pend_flags = 0;
+}
+
+/* A performed range has ended; depth is the PERFORM being closed. */
+void
+cob_cobul_return (cob_cobul_prog *p, const int depth)
+{
+	struct act	*a = find_act (p);
+	struct sb	b = { NULL, 0, 0 };
+	struct pframe	*f;
+	const char	*to;
+
+	if (g.dead || !a || depth < 1 || depth >= a->frames_alloc) {
+		return;
+	}
+	f = &a->frames[depth];
+	a->depth = depth - 1;
+	a->pend = K_NONE;
+
+	ev_begin (&b, "boundary", p);
+	sb_put (&b, ",\"kind\":\"return\"");
+	ev_loc (&b, "from", p, a->cur_para, p->stmt);
+	ev_loc (&b, "to", p, f->from_para, f->stmt);
+	sb_printf (&b, ",\"depth\":%d", a->depth);
+	if (g.open_performs) {
+		sb_put (&b, ",\"open_performs\":");
+		sb_open_performs (&b, a);
+	}
+	a->cur_para = f->from_para;
+	p->stmt = f->stmt;
+	to = f->from_para >= 0 ? p->paras[f->from_para].name : NULL;
+	ev_emit (&b, EV_BOUNDARY, K_RETURN, to, 0);
+	sb_free (&b);
+}
+
+/* ,"at":{...} of an external operation */
+static void
+ev_at (struct sb *b, const struct act *a)
+{
+	ev_loc (b, "at", a->p, a->cur_para, a->p->stmt);
+}
+
+/* After a file statement.  record is the record written, when the
+   statement writes one. */
+void
+cob_cobul_file (cob_cobul_prog *p, cob_file *f, const int op,
+		cob_field *record)
+{
+	struct act	*a = find_act (p);
+	struct sb	b = { NULL, 0, 0 };
+
+	if (g.dead || !a || !f) {
+		return;
+	}
+	ev_begin (&b, "external", p);
+	sb_put (&b, ",\"op\":\"file\"");
+	ev_at (&b, a);
+	sb_put (&b, ",\"file\":");
+	sb_json_str (&b, f->select_name);
+	sb_printf (&b, ",\"stmt\":\"%s\",\"status\":", file_ops[op]);
+	if (f->file_status) {
+		sb_json_bytes (&b, f->file_status, 2);
+	} else {
+		sb_put (&b, "null");
+	}
+	if (op == COB_COBUL_OP_READ) {
+		if (f->file_status && f->file_status[0] == '0'
+		 && f->record && f->record->data) {
+			sb_put (&b, ",\"record\":");
+			sb_json_bytes (&b, f->record->data, f->record->size);
+		}
+	} else if (op == COB_COBUL_OP_WRITE || op == COB_COBUL_OP_REWRITE) {
+		if (!record) {
+			record = f->record;
+		}
+		if (record && record->data) {
+			sb_put (&b, ",\"record\":");
+			sb_json_bytes (&b, record->data, record->size);
+		}
+	}
+	ev_emit (&b, EV_EXTERNAL, K_NONE, NULL, 0);
+	sb_free (&b);
+}
+
+/* After an ACCEPT */
+void
+cob_cobul_accept (cob_cobul_prog *p, cob_field *f, const char *source)
+{
+	struct act	*a = find_act (p);
+	struct sb	b = { NULL, 0, 0 };
+
+	if (g.dead || !a) {
+		return;
+	}
+	ev_begin (&b, "external", p);
+	sb_put (&b, ",\"op\":\"accept\"");
+	ev_at (&b, a);
+	sb_put (&b, ",\"source\":");
+	sb_json_str (&b, source);
+	sb_putc (&b, ',');
+	if (f) {
+		fmt_value_member (&b, f, 0);
+	} else {
+		sb_put (&b, "\"value\":null");
+	}
+	ev_emit (&b, EV_EXTERNAL, K_NONE, NULL, 0);
+	sb_free (&b);
+}
+
+static void
+call_clear (struct act *a)
+{
+	int	i;
+
+	for (i = 0; i < a->call_nargs; i++) {
+		free (a->call_before[i]);
+	}
+	free (a->call_before);
+	free (a->call_fields);
+	free (a->call_name);
+	a->call_before = NULL;
+	a->call_fields = NULL;
+	a->call_name = NULL;
+	a->call_nargs = 0;
+	a->call_pending = 0;
+	a->call_entered = 0;
+}
+
+/* Before a CALL: remember the arguments as they are now.  The name is
+   a literal, or the content of a field. */
+void
+cob_cobul_call_pre (cob_cobul_prog *p, const char *name, cob_field *name_field,
+		    const int nargs)
+{
+	struct act	*a = find_act (p);
+	cob_global	*glob = cob_get_global_ptr ();
+	cob_field	**params;
+	int		i;
+
+	if (g.dead || !a) {
+		return;
+	}
+	call_clear (a);
+	if (name) {
+		a->call_name = xstrdup (name);
+	} else if (name_field && name_field->data) {
+		size_t n = name_field->size;
+		while (n && (name_field->data[n - 1] == ' '
+			  || name_field->data[n - 1] == 0)) {
+			n--;
+		}
+		a->call_name = xmalloc (n + 1);
+		memcpy (a->call_name, name_field->data, n);
+	} else {
+		a->call_name = xstrdup ("");
+	}
+	a->call_stmt = p->stmt;
+	a->call_pending = 1;
+	params = glob && glob->cob_current_module
+	       ? glob->cob_current_module->cob_procedure_params : NULL;
+	if (!params || nargs <= 0) {
+		return;
+	}
+	a->call_nargs = nargs;
+	a->call_fields = xmalloc (sizeof (cob_field *) * (size_t)nargs);
+	a->call_before = xmalloc (sizeof (char *) * (size_t)nargs);
+	for (i = 0; i < nargs; i++) {
+		struct sb	v = { NULL, 0, 0 };
+		a->call_fields[i] = params[i];
+		if (params[i]) {
+			(void)fmt_value (&v, params[i]);
+		} else {
+			sb_put (&v, "null");
+		}
+		a->call_before[i] = v.s;
+	}
+}
+
+/* After a CALL.  No event when the program called was itself compiled
+   with cobul: its prog_enter and prog_exit were reported instead. */
+void
+cob_cobul_call_post (cob_cobul_prog *p, const int failed)
+{
+	struct act	*a = find_act (p);
+	struct sb	b = { NULL, 0, 0 };
+	int		i;
+
+	if (g.dead || !a || !a->call_pending) {
+		return;
+	}
+	if (a->call_entered) {
+		call_clear (a);
+		return;
+	}
+	ev_begin (&b, "external", p);
+	sb_put (&b, ",\"op\":\"call\"");
+	ev_loc (&b, "at", p, a->cur_para, a->call_stmt);
+	sb_put (&b, ",\"name\":");
+	sb_json_str (&b, a->call_name);
+	sb_put (&b, ",\"args\":[");
+	for (i = 0; i < a->call_nargs; i++) {
+		if (i) {
+			sb_putc (&b, ',');
+		}
+		sb_put (&b, "{\"before\":");
+		sb_put (&b, a->call_before[i]);
+		sb_put (&b, ",\"after\":");
+		if (a->call_fields[i]) {
+			(void)fmt_value (&b, a->call_fields[i]);
+		} else {
+			sb_put (&b, "null");
+		}
+		sb_putc (&b, '}');
+	}
+	sb_printf (&b, "],\"return_code\":%d", return_code_of (p));
+	if (failed) {
+		sb_put (&b, ",\"exception\":true");
+	}
+	call_clear (a);
+	ev_emit (&b, EV_EXTERNAL, K_NONE, NULL, 0);
+	sb_free (&b);
+}

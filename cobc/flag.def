@@ -150,6 +150,15 @@ CB_FLAG (cb_flag_debugging_line, 1, "debugging-line",
 	_("  -fdebugging-line      enable debugging lines\n"
 	  "                        * 'D' in indicator column or floating >>D"))
 
+CB_FLAG (cb_flag_cobul, 1, "cobul",
+	_("  -fcobul               generate code that can be traced, paused and\n"
+	  "                        edited while it runs (see SPEC.md); writes\n"
+	  "                        <program>.cobul.json"))
+
+CB_FLAG (cb_flag_cobul_decisions, 1, "cobul-decisions",
+	_("  -fcobul-decisions     with -fcobul: also report each decision with\n"
+	  "                        the values compared"))
+
 CB_FLAG (cb_flag_source_location, 1, "source-location",
 	_("  -fsource-location     generate source location code\n"
 	  "                        * turned on by --debug/-ftraceall/-fec/-fdump"))

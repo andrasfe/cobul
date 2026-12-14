@@ -1,0 +1,8 @@
+# Expected events of 10_level88.cbl, derived by hand from the source
+# (not from a run).  Format: see cobul/tests/reference/README.md.
+enter A-MAIN:9
+perform A-MAIN:11 -> B-MORE:19 depth=1
+return B-MORE:20 -> A-MAIN:11 depth=0
+perform A-MAIN:15 -> C-DONE:22 depth=1
+return C-DONE:23 -> A-MAIN:15 depth=0
+exit A-MAIN:17 goback

@@ -173,7 +173,7 @@ LTLIBRARIES = $(lib_LTLIBRARIES)
 am__DEPENDENCIES_1 =
 libcob_la_DEPENDENCIES = $(am__DEPENDENCIES_1) $(am__DEPENDENCIES_1)
 am_libcob_la_OBJECTS = common.lo move.lo numeric.lo strings.lo \
-	fileio.lo call.lo intrinsic.lo termio.lo screenio.lo \
+	fileio.lo call.lo intrinsic.lo termio.lo cobul.lo screenio.lo \
 	reportio.lo cobgetopt.lo mlio.lo cconv.lo
 @LOCAL_CJSON_TRUE@nodist_libcob_la_OBJECTS = cJSON.lo
 libcob_la_OBJECTS = $(am_libcob_la_OBJECTS) \
@@ -206,7 +206,8 @@ am__depfiles_remade = ./$(DEPDIR)/cJSON.Plo ./$(DEPDIR)/call.Plo \
 	./$(DEPDIR)/intrinsic.Plo ./$(DEPDIR)/mlio.Plo \
 	./$(DEPDIR)/move.Plo ./$(DEPDIR)/numeric.Plo \
 	./$(DEPDIR)/reportio.Plo ./$(DEPDIR)/screenio.Plo \
-	./$(DEPDIR)/strings.Plo ./$(DEPDIR)/termio.Plo
+	./$(DEPDIR)/strings.Plo ./$(DEPDIR)/termio.Plo \
+	./$(DEPDIR)/cobul.Plo
 am__mv = mv -f
 COMPILE = $(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) \
 	$(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS)
@@ -458,7 +459,7 @@ top_srcdir = @top_srcdir@
 lib_LTLIBRARIES = libcob.la
 libcob_la_SOURCES = common.c move.c numeric.c strings.c \
 	fileio.c call.c intrinsic.c termio.c screenio.c reportio.c cobgetopt.c \
-	mlio.c coblocal.h cconv.c system.def
+	mlio.c coblocal.h cconv.c cobul.c system.def
 
 @LOCAL_CJSON_TRUE@nodist_libcob_la_SOURCES = cJSON.c
 @LOCAL_CJSON_TRUE@DISTCLEANFILES = cJSON.c cJSON.h
@@ -589,6 +590,7 @@ distclean-compile:
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/screenio.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/strings.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/termio.Plo@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/cobul.Plo@am__quote@ # am--include-marker
 
 $(am__depfiles_remade):
 	@$(MKDIR_P) $(@D)
@@ -787,6 +789,7 @@ distclean: distclean-am
 	-rm -f ./$(DEPDIR)/screenio.Plo
 	-rm -f ./$(DEPDIR)/strings.Plo
 	-rm -f ./$(DEPDIR)/termio.Plo
+	-rm -f ./$(DEPDIR)/cobul.Plo
 	-rm -f Makefile
 distclean-am: clean-am distclean-compile distclean-generic \
 	distclean-tags
@@ -846,6 +849,7 @@ maintainer-clean: maintainer-clean-am
 	-rm -f ./$(DEPDIR)/screenio.Plo
 	-rm -f ./$(DEPDIR)/strings.Plo
 	-rm -f ./$(DEPDIR)/termio.Plo
+	-rm -f ./$(DEPDIR)/cobul.Plo
 	-rm -f Makefile
 maintainer-clean-am: distclean-am maintainer-clean-generic
 

@@ -707,6 +707,160 @@ output_local (const char *fmt, ...)
 	}
 }
 
+
+/* cobul (-fcobul): code that lets a running program be traced, paused
+   and edited.  SPEC.md says what is wanted; libcob/cobul.c is the
+   runtime the generated calls go to.  Everything here is only reached
+   with cb_flag_cobul set. */
+
+struct cobul_para {
+	const struct cb_label	*label;
+	cb_tree			first_stmt;	/* its first statement, if any */
+	unsigned int		flags;
+};
+
+struct cobul_entry {
+	const struct cb_label	*label;
+	int			para;	/* paragraph that runs first */
+};
+
+struct cobul_fld {
+	struct cb_field		*f;
+	int			parent;
+	int			base;
+	const char		*storage;
+	unsigned int		flags;
+};
+
+struct cobul_cnd {
+	struct cb_field		*f;
+	int			parent;
+};
+
+struct cobul_bas {
+	struct cb_field		*f;
+	unsigned int		flags;
+};
+
+static struct cobul_para	*cobul_paras = NULL;
+static int			cobul_nparas = 0;
+static int			cobul_paras_alloc = 0;
+static struct cobul_entry	*cobul_entries = NULL;
+static int			cobul_nentries = 0;
+static int			cobul_entries_alloc = 0;
+static struct cobul_fld		*cobul_flds = NULL;
+static int			cobul_nflds = 0;
+static int			cobul_flds_alloc = 0;
+static struct cobul_cnd		*cobul_cnds = NULL;
+static int			cobul_ncnds = 0;
+static int			cobul_cnds_alloc = 0;
+static struct cobul_bas		*cobul_bases = NULL;
+static int			cobul_nbases = 0;
+static int			cobul_bases_alloc = 0;
+static const char		**cobul_sources = NULL;
+static int			cobul_nsources = 0;
+static int			cobul_sources_alloc = 0;
+
+/* number of a source file within the program; the program's own file
+   is number 0 */
+static int
+cobul_source (const char *name)
+{
+	int	i;
+
+	if (!name) {
+		return 0;
+	}
+	for (i = 0; i < cobul_nsources; i++) {
+		if (!strcmp (cobul_sources[i], name)) {
+			return i;
+		}
+	}
+	if (cobul_nsources == cobul_sources_alloc) {
+		cobul_sources_alloc = cobul_sources_alloc * 2 + 8;
+		cobul_sources = cobc_realloc (cobul_sources,
+			sizeof (char *) * (size_t)cobul_sources_alloc);
+	}
+	cobul_sources[cobul_nsources] = cobc_parse_strdup (name);
+	return cobul_nsources++;
+}
+
+/* line and source file of a tree, as the runtime wants them */
+static unsigned int
+cobul_ref (const cb_tree x)
+{
+	if (!x || !x->source_line) {
+		return 0;
+	}
+	return COB_SET_LINE_FILE (x->source_line, cobul_source (x->source_file));
+}
+
+/* index of a paragraph in the program's table, -1 for other labels */
+static int
+cobul_para_of (const struct cb_label *lp)
+{
+	int	i;
+
+	for (i = 0; i < cobul_nparas; i++) {
+		if (cobul_paras[i].label == lp) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+static int
+cobul_entry_para (const struct cb_label *lp)
+{
+	int	i;
+
+	for (i = 0; i < cobul_nentries; i++) {
+		if (cobul_entries[i].label == lp) {
+			return cobul_entries[i].para;
+		}
+	}
+	return -1;
+}
+
+/* the statement being generated, for PERFORM and GO TO */
+static unsigned int	cobul_stmt_ref (void);
+
+/* the GO TO that ALTER changes is the first statement of its paragraph */
+static unsigned int
+cobul_alter_ref (const struct cb_label *lp)
+{
+	const int para = cobul_para_of (lp);
+
+	if (para >= 0 && cobul_paras[para].first_stmt) {
+		return cobul_ref (cobul_paras[para].first_stmt);
+	}
+	return COB_SET_LINE_FILE (lp->common.source_line,
+				  cobul_source (lp->common.source_file));
+}
+
+static void	output_cobul_after_funcall (const struct cb_funcall *);
+
+static void
+output_cobul_c_string (const char *s)
+{
+	output_string ((const unsigned char *)s, (int)strlen (s), 0);
+}
+
+/* before the jump of a PERFORM, when its frame is already pushed */
+static void
+output_cobul_perform (const struct cb_label *lb, const struct cb_label *le)
+{
+	const struct cb_label *end = le ? le : lb;
+
+	output_prefix ();
+	output ("if (cobul_p.on) cob_cobul_perform (&cobul_p, "
+		"(int)(frame_ptr - frame_stack), 0x%08X, %d, ",
+		cobul_stmt_ref (), lb->flag_declaratives ? 1 : 0);
+	output_cobul_c_string ((const char *)end->name);
+	output (");");
+	output_newline ();
+}
+
 /* Field */
 
 static struct cb_field *
@@ -6847,6 +7001,26 @@ output_call (struct cb_call *p)
 		output_memory_check_call (p, STMT_BEFORE_CALL);
 	}
 
+	/* cobul: the arguments as they are before the CALL */
+	if (cb_flag_cobul) {
+		output_prefix ();
+		output ("if (cobul_p.on) cob_cobul_call_pre (&cobul_p, ");
+		if (name_is_literal_or_prototype) {
+			output_cobul_c_string (get_program_id_str (p->name));
+			output (", NULL");
+		} else if (CB_REFERENCE_P (p->name)
+			&& CB_FIELD_P (CB_REFERENCE (p->name)->value)
+			&& CB_FIELD (CB_REFERENCE (p->name)->value)->usage
+			   == CB_USAGE_PROGRAM_POINTER) {
+			output ("NULL, NULL");
+		} else {
+			output ("NULL, ");
+			output_param (p->name, -1);
+		}
+		output (", %d);", (int)cb_list_length (p->args));
+		output_newline ();
+	}
+
 	/* Function name */
 	output_prefix ();
 	/* Special for program pointers */
@@ -6969,6 +7143,9 @@ output_call (struct cb_call *p)
 				output_line ("if (unlikely(cob_unifunc.funcvoid == NULL))");
 			}
 			output_block_open ();
+			if (cb_flag_cobul) {
+				output_line ("if (cobul_p.on) cob_cobul_call_post (&cobul_p, 1);");
+			}
 			except_id = cb_id++;
 			output_line ("%s%d:", CB_PREFIX_LABEL, except_id);
 			output_stmt (p->stmt1);
@@ -7094,6 +7271,9 @@ output_call (struct cb_call *p)
 
 	output (");");
 	output_newline ();
+	if (cb_flag_cobul) {
+		output_line ("if (cobul_p.on) cob_cobul_call_post (&cobul_p, 0);");
+	}
 
 	if (except_id > 0) {
 		output_line ("if (unlikely((cob_glob_ptr->cob_exception_code & 0x%04x) == 0x%04x))",
@@ -7332,6 +7512,9 @@ output_perform_call (struct cb_label *lb, struct cb_label *le)
 		output_line ("\tcob_fatal_error (COB_FERROR_STACK);");
 	}
 	output_line ("frame_ptr->perform_through = %d;", le ? le->id : lb->id);
+	if (cb_flag_cobul) {
+		output_cobul_perform (lb, le);
+	}
 	if (!cb_flag_computed_goto) {
 		l = cobc_parse_malloc (sizeof (struct label_list));
 		l->next = label_cache;
@@ -7421,12 +7604,26 @@ output_perform_exit (struct cb_label *l)
 		    ("for (temp_index = frame_ptr; temp_index->perform_through; temp_index--) {");
 		output_line ("  if (temp_index->perform_through == %d) {", l->id);
 		output_line ("    frame_ptr = temp_index;");
+		if (cb_flag_cobul) {
+			output_line ("    if (cobul_p.on) cob_cobul_return (&cobul_p, "
+				     "(int)(frame_ptr - frame_stack));");
+		}
 		if (!cb_flag_computed_goto) {
 			output_line ("    goto P_switch;");
 		} else {
 			output_line ("    goto *frame_ptr->return_address_ptr;");
 		}
 		output_line ("  }");
+		output_line ("}");
+	} else if (cb_flag_cobul) {
+		output_line ("if (frame_ptr->perform_through == %d) {", l->id);
+		output_line ("  if (cobul_p.on) cob_cobul_return (&cobul_p, "
+			     "(int)(frame_ptr - frame_stack));");
+		if (!cb_flag_computed_goto) {
+			output_line ("  goto P_switch;");
+		} else {
+			output_line ("  goto *frame_ptr->return_address_ptr;");
+		}
 		output_line ("}");
 	} else {
 		output_line ("if (frame_ptr->perform_through == %d)", l->id);
@@ -7874,6 +8071,10 @@ output_goto_1 (cb_tree x)
 		output_move (cb_space, cb_debug_contents);
 	}
 
+	if (cb_flag_cobul) {
+		output_line ("if (cobul_p.on) cob_cobul_goto (&cobul_p, 0x%08X, 0);",
+			     cobul_stmt_ref ());
+	}
 	output_line ("goto %s%d;", CB_PREFIX_LABEL, lb->id);
 }
 
@@ -7939,12 +8140,28 @@ output_goto (struct cb_goto *p)
 		needs_exit_prog = 1;
 		/* EXIT FUNCTION */
 		if (current_prog->prog_type == COB_MODULE_TYPE_FUNCTION) {
+			if (cb_flag_cobul) {
+				output_line ("if (cobul_p.on) cob_cobul_how (&cobul_p, %d);",
+					     COB_COBUL_HOW_EXIT);
+			}
 			output_line ("goto exit_function;");
 		/* GOBACK (target = cb_int1), possibly implied */
 		} else if (p->target == cb_int1
 		        || cb_flag_implicit_init || current_prog->nested_level) {
+			if (cb_flag_cobul) {
+				output_line ("if (cobul_p.on) cob_cobul_how (&cobul_p, %d);",
+					     p->target == cb_int1
+					     ? COB_COBUL_HOW_GOBACK : COB_COBUL_HOW_EXIT);
+			}
 			output_line ("goto exit_program;");
 		/* EXIT PROGRAM */
+		} else if (cb_flag_cobul) {
+			/* Ignore if not a callee */
+			output_line ("if (module->next) {");
+			output_line ("  if (cobul_p.on) cob_cobul_how (&cobul_p, %d);",
+				     COB_COBUL_HOW_EXIT);
+			output_line ("  goto exit_program;");
+			output_line ("}");
 		} else {
 			/* Ignore if not a callee */
 			output_line ("if (module->next)");
@@ -8545,6 +8762,11 @@ output_alter_check (const struct cb_label *lp)
 	output_block_open ();
 	for (aid = lp->alter_gotos; aid; aid = aid->next) {
 		output_line ("case %d:", aid->goto_id);
+		if (cb_flag_cobul) {
+			/* the GO TO of this paragraph, with its target changed */
+			output_line ("if (cobul_p.on) cob_cobul_goto (&cobul_p, 0x%08X, 1);",
+				     cobul_alter_ref (lp));
+		}
 		output_line ("goto %s%d;", CB_PREFIX_LABEL, aid->goto_id);
 	}
 	output_block_close ();
@@ -8792,6 +9014,15 @@ output_label (const struct cb_label *lp)
 		}
 	}
 
+	/* cobul: a paragraph starts */
+	if (cb_flag_cobul) {
+		const int para = cobul_para_of (lp);
+		if (para >= 0) {
+			output_line ("if (cobul_p.on) cob_cobul_paragraph (&cobul_p, %d);",
+				     para);
+		}
+	}
+
 	/* Check for runtime debug flag */
 	if (current_prog->flag_debugging && lp->flag_is_debug_sect) {
 #if 0 /* only needed for compilation to GnuCOBOL 2.0-2.2 level (later addition) */
@@ -8971,6 +9202,10 @@ output_stmt (cb_tree x)
 			output_newline ();
 			/* Output source location as code */
 			output_source_reference (x, p->statement);
+			/* cobul: the statement that is running */
+			if (cb_flag_cobul && x->source_line) {
+				output_line ("cobul_p.stmt = 0x%08X;", cobul_ref (x));
+			}
 			/* USE FOR DEBUGGING: pre-fill DEBUG-LINE
 			   FIXME: postpone to actual DEBUGGING procedure,
 			          using module->module_stmt there
@@ -9052,11 +9287,24 @@ output_stmt (cb_tree x)
 		break;
 
 	case CB_TAG_FUNCALL:
+		if (cb_flag_cobul && inside_check == 0
+		 && !strcmp (CB_FUNCALL (x)->name, "cob_stop_run")
+		 && CB_FUNCALL (x)->argc == 1) {
+			/* cobul: STOP RUN ends every running program */
+			output_prefix ();
+			output ("if (cobul_p.on) cob_cobul_stop_run (&cobul_p, ");
+			output_param (CB_FUNCALL (x)->argv[0], 0);
+			output (");");
+			output_newline ();
+		}
 		output_prefix ();
 		output_funcall (x);
 		if (inside_check == 0) {
 			output (";");
 			output_newline ();
+			if (cb_flag_cobul) {
+				output_cobul_after_funcall (CB_FUNCALL (x));
+			}
 		} else {
 			inside_stack[inside_check - 1] = 1;
 		}
@@ -11285,6 +11533,774 @@ output_module_init (struct cb_program *prog)
 	output_newline ();
 }
 
+
+/* cobul: tables and hooks */
+
+static unsigned int
+cobul_stmt_ref (void)
+{
+	return current_statement ? cobul_ref (CB_TREE (current_statement)) : 0;
+}
+
+/* Lists the paragraphs of the program in source order.  Every statement
+   belongs to a paragraph: where the source has none, the parser made an
+   unnamed one.  Sections get no entry of their own; a PERFORM of a
+   section is a move to its first paragraph. */
+static void
+cobul_scan_paras (struct cb_program *prog)
+{
+	cb_tree	l;
+	int	cur = -1;
+	int	i;
+
+	for (l = prog->exec_list; l; l = CB_CHAIN (l)) {
+		const cb_tree		x = CB_VALUE (l);
+		const struct cb_label	*lp;
+
+		if (!x) {
+			continue;
+		}
+		if (CB_TREE_TAG (x) != CB_TAG_LABEL) {
+			if (cur >= 0 && !cobul_paras[cur].first_stmt
+			 && CB_TREE_TAG (x) == CB_TAG_STATEMENT) {
+				cobul_paras[cur].first_stmt = x;
+			}
+			continue;
+		}
+		lp = CB_LABEL (x);
+		if (lp->flag_entry) {
+			const cb_tree next = CB_CHAIN (l) ? CB_VALUE (CB_CHAIN (l)) : NULL;
+			if (cobul_nentries == cobul_entries_alloc) {
+				cobul_entries_alloc = cobul_entries_alloc * 2 + 4;
+				cobul_entries = cobc_realloc (cobul_entries,
+					sizeof (struct cobul_entry) * (size_t)cobul_entries_alloc);
+			}
+			cobul_entries[cobul_nentries].label = lp;
+			/* an ENTRY in the middle of a paragraph starts in
+			   that paragraph, otherwise in the one that follows */
+			cobul_entries[cobul_nentries].para =
+				(next && CB_TREE_TAG (next) == CB_TAG_LABEL) ? -1 : cur;
+			cobul_nentries++;
+			continue;
+		}
+		if (lp->flag_section
+		 || lp->flag_dummy_exit
+		 || lp->flag_next_sentence
+		 || lp->flag_default_handler
+		 || lp->flag_skip_label) {
+			continue;
+		}
+		if (cobul_nparas == cobul_paras_alloc) {
+			cobul_paras_alloc = cobul_paras_alloc * 2 + 32;
+			cobul_paras = cobc_realloc (cobul_paras,
+				sizeof (struct cobul_para) * (size_t)cobul_paras_alloc);
+		}
+		cur = cobul_nparas++;
+		cobul_paras[cur].label = lp;
+		cobul_paras[cur].first_stmt = NULL;
+		cobul_paras[cur].flags = 0;
+		if (lp->flag_dummy_paragraph
+		 && lp->section && !lp->section->flag_dummy_section) {
+			cobul_paras[cur].flags |= COB_COBUL_PARA_SECTION;
+		}
+		if (lp->flag_declaratives) {
+			cobul_paras[cur].flags |= COB_COBUL_PARA_DECLARATIVE;
+		}
+		for (i = 0; i < cobul_nentries; i++) {
+			if (cobul_entries[i].para < 0) {
+				cobul_entries[i].para = cur;
+			}
+		}
+	}
+}
+
+static int
+cobul_add_base (struct cb_field *f01)
+{
+	int	i;
+
+	for (i = 0; i < cobul_nbases; i++) {
+		if (cobul_bases[i].f == f01) {
+			return i;
+		}
+	}
+	if (cobul_nbases == cobul_bases_alloc) {
+		cobul_bases_alloc = cobul_bases_alloc * 2 + 32;
+		cobul_bases = cobc_realloc (cobul_bases,
+			sizeof (struct cobul_bas) * (size_t)cobul_bases_alloc);
+	}
+	cobul_bases[cobul_nbases].f = f01;
+	cobul_bases[cobul_nbases].flags = 0;
+	if (f01->storage == CB_STORAGE_LINKAGE
+	 || f01->storage == CB_STORAGE_LOCAL
+	 || f01->flag_local_storage
+	 || f01->index_type == CB_INT_INDEX) {
+		cobul_bases[cobul_nbases].flags = COB_COBUL_BASE_VOLATILE;
+	}
+	/* make sure the item has storage, even if nothing refers to it */
+	output_base (f01, 1U);
+	return cobul_nbases++;
+}
+
+static void
+cobul_add_fields (struct cb_program *prog, struct cb_field *f,
+		  const int parent, const char *storage, unsigned int inherit)
+{
+	for (; f; f = f->sister) {
+		struct cb_field	*v;
+		int		idx;
+		unsigned int	flags = inherit;
+
+		if (f->level == 88
+		 || f->level == 78
+		 || f->flag_item_78
+		 || f->flag_is_typedef
+		 || f->flag_invalid) {
+			continue;
+		}
+		/* special registers the program does not use have no storage */
+		if (f->flag_no_init && !f->count
+		 && !(prog->cb_return_code
+		   && f == cb_code_field (prog->cb_return_code))) {
+			continue;
+		}
+		if (cobul_nflds == cobul_flds_alloc) {
+			cobul_flds_alloc = cobul_flds_alloc * 2 + 256;
+			cobul_flds = cobc_realloc (cobul_flds,
+				sizeof (struct cobul_fld) * (size_t)cobul_flds_alloc);
+		}
+		if (f->redefines) {
+			flags |= COB_COBUL_FLD_REDEFINES;
+		}
+		idx = cobul_nflds++;
+		cobul_flds[idx].f = f;
+		cobul_flds[idx].parent = parent;
+		cobul_flds[idx].storage = storage;
+		cobul_flds[idx].flags = flags;
+		cobul_flds[idx].base = cobul_add_base (real_field_founder (f));
+		for (v = f->validation; v; v = v->sister) {
+			if (v->level != 88) {
+				continue;
+			}
+			if (cobul_ncnds == cobul_cnds_alloc) {
+				cobul_cnds_alloc = cobul_cnds_alloc * 2 + 64;
+				cobul_cnds = cobc_realloc (cobul_cnds,
+					sizeof (struct cobul_cnd) * (size_t)cobul_cnds_alloc);
+			}
+			cobul_cnds[cobul_ncnds].f = v;
+			cobul_cnds[cobul_ncnds].parent = idx;
+			cobul_ncnds++;
+		}
+		cobul_add_fields (prog, f->children, idx, storage, flags);
+	}
+}
+
+static int
+cobul_field_index (const struct cb_field *f)
+{
+	int	i;
+
+	for (i = 0; i < cobul_nflds; i++) {
+		if (cobul_flds[i].f == f) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+/* Gathers what the runtime has to know about the program: its
+   paragraphs and every data item.  Done before any code is generated,
+   because the calls generated along the way refer to both. */
+static void
+cobul_collect (struct cb_program *prog)
+{
+	cb_tree	l;
+
+	cobul_nparas = 0;
+	cobul_nentries = 0;
+	cobul_nflds = 0;
+	cobul_ncnds = 0;
+	cobul_nbases = 0;
+	cobul_nsources = 0;
+	(void)cobul_source (prog->common.source_file);
+
+	cobul_scan_paras (prog);
+
+	cobul_add_fields (prog, prog->working_storage, -1, "WORKING-STORAGE", 0);
+	cobul_add_fields (prog, prog->local_storage, -1, "LOCAL-STORAGE", 0);
+	cobul_add_fields (prog, prog->linkage_storage, -1, "LINKAGE", 0);
+	for (l = prog->file_list; l; l = CB_CHAIN (l)) {
+		const struct cb_file *fl = CB_FILE (CB_VALUE (l));
+		if (fl->record) {
+			cobul_add_fields (prog, fl->record->sister, -1, "FILE", 0);
+		}
+	}
+}
+
+/* At program entry: where each level 01 item is now.  Parameters and
+   LOCAL-STORAGE move from one call to the next. */
+static void
+output_cobul_bases (void)
+{
+	int	i;
+
+	output_line ("/* cobul: where the data items are */");
+	output_line ("if (cobul_p.on)");
+	output_block_open ();
+	for (i = 0; i < cobul_nbases; i++) {
+		const struct cb_field *f = cobul_bases[i].f;
+
+		if (f->index_type != CB_NORMAL_INDEX) {
+			output_line ("cobul_bases[%d].addr = (cob_u8_t *)&%s%d;",
+				     i, CB_PREFIX_BASE, f->id);
+		} else if (f->flag_local_storage) {
+			output_line ("cobul_bases[%d].ptr = &cob_local_ptr;", i);
+		} else if (f->storage == CB_STORAGE_LINKAGE
+			|| f->flag_item_based
+			|| f->flag_external) {
+			output_line ("cobul_bases[%d].ptr = (cob_u8_t **)&%s%d;",
+				     i, CB_PREFIX_BASE, f->id);
+		} else {
+			output_line ("cobul_bases[%d].addr = %s%d;",
+				     i, CB_PREFIX_BASE, f->id);
+		}
+	}
+	output_block_close ();
+	output_newline ();
+}
+
+static void
+output_cobul_enter (const struct cb_label *entry)
+{
+	output_line ("if (cobul_p.on) cob_cobul_enter (&cobul_p, %d);",
+		     cobul_entry_para (entry));
+}
+
+static void
+cobul_json_string (FILE *fp, const unsigned char *s, const int size)
+{
+	int	i;
+
+	fputc ('"', fp);
+	for (i = 0; i < size; i++) {
+		const int c = s[i];
+		if (c == '"' || c == '\\') {
+			fprintf (fp, "\\%c", c);
+		} else if (c < 0x20 || c > 0x7e) {
+			fprintf (fp, "\\u%04x", c);
+		} else {
+			fputc (c, fp);
+		}
+	}
+	fputc ('"', fp);
+}
+
+static void
+cobul_json_text (FILE *fp, const char *s)
+{
+	if (!s) {
+		fputs ("null", fp);
+	} else {
+		cobul_json_string (fp, (const unsigned char *)s, (int)strlen (s));
+	}
+}
+
+/* first VALUE of a condition-name: its kind for the runtime, and the
+   literal if it has one */
+static int
+cobul_value_kind (cb_tree v, struct cb_literal **lit)
+{
+	*lit = NULL;
+	if (!v) {
+		return COB_COBUL_VAL_OTHER;
+	}
+	if (CB_PAIR_P (v)) {
+		v = CB_PAIR_X (v);
+	}
+	if (v == cb_space) {
+		return COB_COBUL_VAL_SPACE;
+	}
+	if (v == cb_zero) {
+		return COB_COBUL_VAL_ZERO;
+	}
+	if (v == cb_high) {
+		return COB_COBUL_VAL_HIGH;
+	}
+	if (v == cb_low) {
+		return COB_COBUL_VAL_LOW;
+	}
+	if (v == cb_quote) {
+		return COB_COBUL_VAL_QUOTE;
+	}
+	if (CB_LITERAL_P (v)) {
+		*lit = CB_LITERAL (v);
+		if (CB_TREE_CLASS (v) == CB_CLASS_NUMERIC) {
+			return COB_COBUL_VAL_NUMERIC;
+		}
+		return (*lit)->all ? COB_COBUL_VAL_ALL : COB_COBUL_VAL_ALNUM;
+	}
+	return COB_COBUL_VAL_OTHER;
+}
+
+static void
+cobul_json_value (FILE *fp, cb_tree v)
+{
+	struct cb_literal	*lit;
+	const int		kind = cobul_value_kind (v, &lit);
+
+	switch (kind) {
+	case COB_COBUL_VAL_SPACE:
+		fputs ("{\"figurative\":\"SPACE\"}", fp);
+		break;
+	case COB_COBUL_VAL_ZERO:
+		fputs ("{\"figurative\":\"ZERO\"}", fp);
+		break;
+	case COB_COBUL_VAL_HIGH:
+		fputs ("{\"figurative\":\"HIGH-VALUE\"}", fp);
+		break;
+	case COB_COBUL_VAL_LOW:
+		fputs ("{\"figurative\":\"LOW-VALUE\"}", fp);
+		break;
+	case COB_COBUL_VAL_QUOTE:
+		fputs ("{\"figurative\":\"QUOTE\"}", fp);
+		break;
+	case COB_COBUL_VAL_NUMERIC: {
+		int	i;
+		const int	intdigits = (int)lit->size - lit->scale;
+
+		fputs ("{\"value\":\"", fp);
+		if (lit->sign < 0) {
+			fputc ('-', fp);
+		}
+		if (intdigits <= 0) {
+			fputs ("0.", fp);
+			for (i = intdigits; i < 0; i++) {
+				fputc ('0', fp);
+			}
+		}
+		for (i = 0; i < (int)lit->size; i++) {
+			if (i == intdigits && i > 0) {
+				fputc ('.', fp);
+			}
+			fputc (lit->data[i], fp);
+		}
+		fputs ("\"}", fp);
+		break;
+	}
+	case COB_COBUL_VAL_ALL:
+	case COB_COBUL_VAL_ALNUM:
+		fputs (kind == COB_COBUL_VAL_ALL ? "{\"all\":" : "{\"value\":", fp);
+		cobul_json_string (fp, lit->data, (int)lit->size);
+		fputc ('}', fp);
+		break;
+	default:
+		fputs ("{\"other\":true}", fp);
+		break;
+	}
+}
+
+static const char *
+cobul_type_name (struct cb_field *f)
+{
+	if (f->children) {
+		return "group";
+	}
+	switch (CB_TREE_CATEGORY (cb_build_field_reference (f, NULL))) {
+	case CB_CATEGORY_ALPHABETIC:
+		return "alphabetic";
+	case CB_CATEGORY_ALPHANUMERIC:
+		return "alphanumeric";
+	case CB_CATEGORY_ALPHANUMERIC_EDITED:
+		return "alphanumeric-edited";
+	case CB_CATEGORY_NUMERIC:
+		return "numeric";
+	case CB_CATEGORY_NUMERIC_EDITED:
+	case CB_CATEGORY_FLOATING_EDITED:
+		return "numeric-edited";
+	case CB_CATEGORY_NATIONAL:
+		return "national";
+	case CB_CATEGORY_NATIONAL_EDITED:
+		return "national-edited";
+	case CB_CATEGORY_BOOLEAN:
+		return "boolean";
+	case CB_CATEGORY_INDEX:
+		return "index";
+	case CB_CATEGORY_DATA_POINTER:
+	case CB_CATEGORY_PROGRAM_POINTER:
+		return "pointer";
+	default:
+		return "other";
+	}
+}
+
+/* <program>.cobul.json: the field table of SPEC.md 6.1, and the
+   paragraphs */
+static void
+cobul_write_json (struct cb_program *prog, const char *path)
+{
+	FILE	*fp = fopen (path, "w");
+	int	i, j;
+
+	if (!fp) {
+		cobc_err_msg (_("cannot write '%s'"), path);
+		return;
+	}
+	fputs ("{\"cobul\":1,\"program\":", fp);
+	cobul_json_text (fp, prog->orig_program_id);
+	fputs (",\n\"sources\":[", fp);
+	for (i = 0; i < cobul_nsources; i++) {
+		if (i) {
+			fputc (',', fp);
+		}
+		cobul_json_text (fp, cobul_sources[i]);
+	}
+	fputs ("],\n\"paragraphs\":[", fp);
+	for (i = 0; i < cobul_nparas; i++) {
+		const struct cb_label *lp = cobul_paras[i].label;
+		fprintf (fp, "%s\n {\"id\":%d,\"name\":", i ? "," : "", i);
+		cobul_json_text (fp, lp->flag_dummy_paragraph ? NULL : (const char *)lp->name);
+		if (lp->section && !lp->section->flag_dummy_section) {
+			fputs (",\"section\":", fp);
+			cobul_json_text (fp, (const char *)lp->section->name);
+		}
+		fprintf (fp, ",\"line\":%d", CB_TREE (lp)->source_line);
+		if (cobul_source (CB_TREE (lp)->source_file)) {
+			fprintf (fp, ",\"source\":%d",
+				 cobul_source (CB_TREE (lp)->source_file));
+		}
+		if (cobul_paras[i].flags & COB_COBUL_PARA_DECLARATIVE) {
+			fputs (",\"declarative\":true", fp);
+		}
+		fputc ('}', fp);
+	}
+	fputs ("\n],\n\"fields\":[", fp);
+	for (i = 0; i < cobul_nflds; i++) {
+		struct cb_field	*f = cobul_flds[i].f;
+		struct sbuf { char s[COB_NORMAL_BUFF]; } q;
+		int		chain[64];
+		int		n = 0;
+		int		first = 1;
+
+		fprintf (fp, "%s\n {\"id\":%d,\"name\":", i ? "," : "", i);
+		cobul_json_text (fp, f->flag_filler ? "FILLER" : f->name);
+		/* qualified name: outermost group first */
+		for (j = i; j >= 0 && n < 64; j = cobul_flds[j].parent) {
+			chain[n++] = j;
+		}
+		q.s[0] = 0;
+		while (n-- > 0) {
+			const struct cb_field *p = cobul_flds[chain[n]].f;
+			const char *nm = p->flag_filler ? "FILLER" : p->name;
+			if (strlen (q.s) + strlen (nm) + 2 < sizeof (q.s)) {
+				if (q.s[0]) {
+					strcat (q.s, ".");
+				}
+				strcat (q.s, nm);
+			}
+		}
+		fputs (",\"qname\":", fp);
+		cobul_json_text (fp, q.s);
+		fprintf (fp, ",\"storage\":\"%s\",\"level\":%d,\"parent\":",
+			 cobul_flds[i].storage, f->level);
+		if (cobul_flds[i].parent >= 0) {
+			fprintf (fp, "%d", cobul_flds[i].parent);
+		} else {
+			fputs ("null", fp);
+		}
+		fprintf (fp, ",\"offset\":%d,\"size\":%d,\"type\":\"%s\"",
+			 f->offset, f->size, cobul_type_name (f));
+		if (f->pic && !f->children) {
+			if (f->pic->orig) {
+				fputs (",\"picture\":", fp);
+				cobul_json_text (fp, f->pic->orig);
+			}
+			if (f->pic->category == CB_CATEGORY_NUMERIC
+			 || f->pic->category == CB_CATEGORY_NUMERIC_EDITED) {
+				fprintf (fp, ",\"digits\":%u,\"scale\":%d,\"signed\":%s",
+					 f->pic->digits, f->pic->scale,
+					 f->pic->have_sign ? "true" : "false");
+			}
+		}
+		if (!f->children) {
+			fputs (",\"usage\":", fp);
+			cobul_json_text (fp, cb_get_usage_string (f->usage));
+		}
+		if (f->flag_occurs) {
+			fprintf (fp, ",\"occurs\":{\"min\":%d,\"max\":%d",
+				 f->occurs_min, f->occurs_max);
+			if (f->depending) {
+				fprintf (fp, ",\"depending\":%d",
+					 cobul_field_index (cb_code_field (f->depending)));
+			}
+			fputc ('}', fp);
+		}
+		if (f->redefines) {
+			fprintf (fp, ",\"redefines\":%d",
+				 cobul_field_index (f->redefines));
+		}
+		for (j = 0; j < cobul_ncnds; j++) {
+			cb_tree	l;
+			int	nv = 0;
+
+			if (cobul_cnds[j].parent != i) {
+				continue;
+			}
+			fputs (first ? ",\"conditions\":[" : ",", fp);
+			first = 0;
+			fputs ("{\"name\":", fp);
+			cobul_json_text (fp, cobul_cnds[j].f->name);
+			fputs (",\"values\":[", fp);
+			for (l = cobul_cnds[j].f->values; l; l = CB_LIST_P (l) ? CB_CHAIN (l) : NULL) {
+				const cb_tree v = CB_LIST_P (l) ? CB_VALUE (l) : l;
+				if (nv++) {
+					fputc (',', fp);
+				}
+				if (CB_PAIR_P (v)) {
+					fputs ("{\"from\":", fp);
+					cobul_json_value (fp, CB_PAIR_X (v));
+					fputs (",\"to\":", fp);
+					cobul_json_value (fp, CB_PAIR_Y (v));
+					fputc ('}', fp);
+				} else {
+					cobul_json_value (fp, v);
+				}
+			}
+			fputs ("]}", fp);
+		}
+		if (!first) {
+			fputc (']', fp);
+		}
+		fprintf (fp, ",\"line\":%d", CB_TREE (f)->source_line);
+		if (cobul_source (CB_TREE (f)->source_file)) {
+			fprintf (fp, ",\"source\":%d",
+				 cobul_source (CB_TREE (f)->source_file));
+		}
+		fputc ('}', fp);
+	}
+	fputs ("\n]}\n", fp);
+	fclose (fp);
+}
+
+/* The program's description for the runtime, written among the
+   program's local variables, and the field table file. */
+static void
+output_cobul_tables (struct cb_program *prog, cb_tree parameter_list)
+{
+	FILE		*savetarget = output_target;
+	char		path[COB_MEDIUM_BUFF * 2];
+	cb_tree		l;
+	int		i;
+	int		nusing = 0;
+	int		rc = -1;
+
+	snprintf (path, sizeof (path), "%s%c%s.cobul.json",
+		  cobc_cobul_dir (), SLASH_CHAR, prog->orig_program_id);
+	if (prog->cb_return_code) {
+		rc = cobul_field_index (cb_code_field (prog->cb_return_code));
+	}
+
+	output_target = cb_local_file;
+	output ("\n/* cobul: description of the program for the runtime */\n");
+
+	output ("static const char\t*cobul_sources[] = {");
+	for (i = 0; i < cobul_nsources; i++) {
+		output (i ? ",\n\t" : "\n\t");
+		output_cobul_c_string (cobul_sources[i]);
+	}
+	output ("\n};\n");
+
+	output ("static const cob_cobul_para\tcobul_paras[] = {");
+	for (i = 0; i < cobul_nparas; i++) {
+		const struct cb_label *lp = cobul_paras[i].label;
+		output (i ? ",\n\t{" : "\n\t{");
+		if (lp->flag_dummy_paragraph) {
+			output ("NULL");
+		} else {
+			output_cobul_c_string ((const char *)lp->name);
+		}
+		output (", ");
+		if (lp->section && !lp->section->flag_dummy_section) {
+			output_cobul_c_string ((const char *)lp->section->name);
+		} else {
+			output ("NULL");
+		}
+		output (", 0x%08X, %u}", cobul_ref (CB_TREE (lp)),
+			cobul_paras[i].flags);
+	}
+	if (!cobul_nparas) {
+		output ("\n\t{NULL, NULL, 0, 0}");
+	}
+	output ("\n};\n");
+
+	output ("static const cob_cobul_field\tcobul_fields[] = {");
+	for (i = 0; i < cobul_nflds; i++) {
+		struct cb_field	*f = cobul_flds[i].f;
+		unsigned int	flags = cobul_flds[i].flags;
+
+		if (f->children) {
+			flags |= COB_COBUL_FLD_GROUP;
+		}
+		if (f->flag_filler) {
+			flags |= COB_COBUL_FLD_FILLER;
+		}
+		output (i ? ",\n\t{" : "\n\t{");
+		output_cobul_c_string (f->flag_filler ? "FILLER" : f->name);
+		output (", ");
+		output_attr (cb_build_field_reference (f, NULL));
+		output (", %d, %d, %d, %d, %d, %d, %d, 0x%04x}",
+			cobul_flds[i].parent, cobul_flds[i].base, f->offset,
+			f->size, f->flag_occurs ? f->occurs_max : 0,
+			f->depending
+			  ? cobul_field_index (cb_code_field (f->depending)) : -1,
+			f->level, flags);
+	}
+	if (!cobul_nflds) {
+		output ("\n\t{NULL, NULL, -1, 0, 0, 0, 0, -1, 0, 0}");
+	}
+	output ("\n};\n");
+
+	output ("static const cob_cobul_cond\tcobul_conds[] = {");
+	for (i = 0; i < cobul_ncnds; i++) {
+		struct cb_field		*f = cobul_cnds[i].f;
+		struct cb_literal	*lit;
+		const cb_tree		v = f->values && CB_LIST_P (f->values)
+					  ? CB_VALUE (f->values) : f->values;
+		const int		kind = cobul_value_kind (v, &lit);
+
+		output (i ? ",\n\t{" : "\n\t{");
+		output_cobul_c_string (f->name);
+		output (", %d, %d, ", cobul_cnds[i].parent, kind);
+		if (kind == COB_COBUL_VAL_NUMERIC) {
+			output ("\"%c", lit->sign < 0 ? '-' : '+');
+			output ("%.*s\", %d, %d}", (int)lit->size,
+				(const char *)lit->data, (int)lit->size, lit->scale);
+		} else if (lit) {
+			output_string (lit->data, (int)lit->size, 0);
+			output (", %d, 0}", (int)lit->size);
+		} else {
+			output ("NULL, 0, 0}");
+		}
+	}
+	if (!cobul_ncnds) {
+		output ("\n\t{NULL, -1, 0, NULL, 0, 0}");
+	}
+	output ("\n};\n");
+
+	output ("static const int\tcobul_using[] = {");
+	for (l = parameter_list; l; l = CB_CHAIN (l)) {
+		const int idx = cobul_field_index (cb_code_field (CB_VALUE (l)));
+		if (idx >= 0) {
+			output (nusing++ ? ", %d" : "%d", idx);
+		}
+	}
+	if (!nusing) {
+		output ("-1");
+	}
+	output ("};\n");
+
+	output ("static cob_cobul_base\tcobul_bases[] = {");
+	for (i = 0; i < cobul_nbases; i++) {
+		const struct cb_field *f = cobul_bases[i].f;
+		output (i ? ",\n\t" : "\n\t");
+		output ("{NULL, NULL, %d, %d, %u}",
+			(f->index_type == CB_NORMAL_INDEX && f->flag_local_storage)
+			  ? f->mem_offset : 0,
+			f->index_type != CB_NORMAL_INDEX ? (int)sizeof (int)
+			  : f->memory_size,
+			cobul_bases[i].flags);
+	}
+	if (!cobul_nbases) {
+		output ("\n\t{NULL, NULL, 0, 0, 0}");
+	}
+	output ("\n};\n");
+
+	output ("static cob_cobul_prog\tcobul_p = {\n\t0, 0, ");
+	output_cobul_c_string (prog->orig_program_id);
+	output (",\n\t");
+	output_cobul_c_string (path);
+	output (",\n\tcobul_sources, cobul_paras, cobul_fields, cobul_conds,\n");
+	output ("\tcobul_bases, cobul_using, %d, %d, %d, %d, %d, %d, %d, NULL\n};\n",
+		cobul_nsources, cobul_nparas, cobul_nflds, cobul_ncnds,
+		cobul_nbases, nusing, rc);
+	output_target = savetarget;
+
+	cobul_write_json (prog, path);
+}
+
+/* external operations: runtime function -> hook */
+static const struct {
+	const char	*name;
+	int		op;		/* COB_COBUL_OP_xxx, -1: ACCEPT */
+	int		record_arg;	/* argument holding the record, -1 */
+	const char	*source;	/* ACCEPT: where the value comes from */
+} cobul_ext_tab[] = {
+	{"cob_open",			COB_COBUL_OP_OPEN, -1, NULL},
+	{"cob_close",			COB_COBUL_OP_CLOSE, -1, NULL},
+	{"cob_read",			COB_COBUL_OP_READ, -1, NULL},
+	{"cob_read_next",		COB_COBUL_OP_READ, -1, NULL},
+	{"cob_write",			COB_COBUL_OP_WRITE, 1, NULL},
+	{"cob_rewrite",			COB_COBUL_OP_REWRITE, 1, NULL},
+	{"cob_delete",			COB_COBUL_OP_DELETE, -1, NULL},
+	{"cob_start",			COB_COBUL_OP_START, -1, NULL},
+	{"cob_accept",			-1, -1, "CONSOLE"},
+	{"cob_accept_date",		-1, -1, "DATE"},
+	{"cob_accept_date_yyyymmdd",	-1, -1, "DATE YYYYMMDD"},
+	{"cob_accept_day",		-1, -1, "DAY"},
+	{"cob_accept_day_yyyyddd",	-1, -1, "DAY YYYYDDD"},
+	{"cob_accept_day_of_week",	-1, -1, "DAY-OF-WEEK"},
+	{"cob_accept_time",		-1, -1, "TIME"},
+	{"cob_accept_microsecond_time",	-1, -1, "MICROSECOND-TIME"},
+	{"cob_accept_command_line",	-1, -1, "COMMAND-LINE"},
+	{"cob_accept_environment",	-1, -1, "ENVIRONMENT"},
+	{"cob_get_environment",		-1, 1, "ENVIRONMENT"},
+	{"cob_accept_arg_number",	-1, -1, "ARGUMENT-NUMBER"},
+	{"cob_accept_arg_value",	-1, -1, "ARGUMENT-VALUE"},
+	{"cob_accept_user_name",	-1, -1, "USER NAME"},
+	{"cob_accept_escape_key",	-1, -1, "ESCAPE KEY"},
+	{"cob_accept_exception_status",	-1, -1, "EXCEPTION STATUS"},
+	{NULL, 0, 0, NULL}
+};
+
+/* after the call of a runtime function that is an external operation */
+static void
+output_cobul_after_funcall (const struct cb_funcall *p)
+{
+	int	i;
+
+	for (i = 0; cobul_ext_tab[i].name; i++) {
+		if (!strcmp (p->name, cobul_ext_tab[i].name)) {
+			break;
+		}
+	}
+	if (!cobul_ext_tab[i].name || p->argc < 1) {
+		return;
+	}
+	output_prefix ();
+	if (cobul_ext_tab[i].op >= 0) {
+		output ("if (cobul_p.on) cob_cobul_file (&cobul_p, ");
+		output_param (p->argv[0], 0);
+		output (", %d, ", cobul_ext_tab[i].op);
+		if (cobul_ext_tab[i].record_arg >= 0
+		 && p->argc > cobul_ext_tab[i].record_arg) {
+			output_param (p->argv[cobul_ext_tab[i].record_arg], 1);
+		} else {
+			output ("NULL");
+		}
+		output (");");
+	} else {
+		const int arg = cobul_ext_tab[i].record_arg >= 0
+			      ? cobul_ext_tab[i].record_arg : 0;
+		output ("if (cobul_p.on) cob_cobul_accept (&cobul_p, ");
+		if (p->argc > arg) {
+			output_param (p->argv[arg], 0);
+		} else {
+			output ("NULL");
+		}
+		output (", \"%s\");", cobul_ext_tab[i].source);
+	}
+	output_newline ();
+}
+
 static void
 output_dump_code (struct cb_program *prog, cb_tree parameter_list)
 {
@@ -11935,6 +12951,11 @@ output_internal_function (struct cb_program *prog, cb_tree parameter_list)
 		}
 	}
 
+	/* cobul: list the paragraphs and data items before any code */
+	if (cb_flag_cobul) {
+		cobul_collect (prog);
+	}
+
 	/* Initialization */
 
 	/* Allocate and initialize LOCAL storage */
@@ -12181,6 +13202,10 @@ output_internal_function (struct cb_program *prog, cb_tree parameter_list)
 		output_newline ();
 	}
 
+	if (cb_flag_cobul) {
+		output_cobul_bases ();
+	}
+
 	/* Entry dispatch */
 	output_line ("/* Entry dispatch */");
 	if (cb_flag_stack_extended) {
@@ -12201,6 +13226,13 @@ output_internal_function (struct cb_program *prog, cb_tree parameter_list)
 				output_line ("  module->frame_ptr->module_stmt = 0x%08X;",
 					COB_SET_LINE_FILE (lx->source_line, lookup_source (lx->source_file)));
 			}
+			if (cb_flag_cobul) {
+				output_prefix ();
+				output ("  ");
+				output ("if (cobul_p.on) cob_cobul_enter (&cobul_p, %d);",
+					cobul_entry_para (CB_LABEL (lx)));
+				output_newline ();
+			}
 			output_line ("  goto %s%d;", CB_PREFIX_LABEL,
 				     CB_LABEL (lx)->id);
 		}
@@ -12214,6 +13246,9 @@ output_internal_function (struct cb_program *prog, cb_tree parameter_list)
 				CB_LABEL (l)->orig_name);
 			output_line ("module->frame_ptr->module_stmt = 0x%08X;",
 				COB_SET_LINE_FILE (l->source_line, lookup_source (l->source_file)));
+		}
+		if (cb_flag_cobul) {
+			output_cobul_enter (CB_LABEL (l));
 		}
 		output_line ("goto %s%d;", CB_PREFIX_LABEL,
 			     CB_LABEL (l)->id);
@@ -12276,6 +13311,20 @@ output_internal_function (struct cb_program *prog, cb_tree parameter_list)
 			output_line ("exit_program:");
 			output_newline ();
 		}
+	}
+
+	if (cb_flag_cobul) {
+		output_line ("/* cobul: the program ends */");
+		output_prefix ();
+		output ("if (cobul_p.on) cob_cobul_exit (&cobul_p, ");
+		if (prog->cb_return_code) {
+			output_integer (prog->cb_return_code);
+		} else {
+			output ("0");
+		}
+		output (");");
+		output_newline ();
+		output_newline ();
 	}
 
 	if (!prog->flag_recursive) {
@@ -12676,6 +13725,13 @@ output_internal_function (struct cb_program *prog, cb_tree parameter_list)
 	gen_init_working = 0;		/* re-enable use of DEPENDING ON fields */
 
 	/* ensure references needed to prevent compilation warnings/errors*/
+	if (cb_flag_cobul) {
+		output_line ("/* cobul: make the program known to the runtime */");
+		output_cobul_tables (prog, parameter_list);
+		output_line ("cob_cobul_register (&cobul_p);");
+		output_newline ();
+	}
+
 	output_line ("if (0 == 1) goto P_cgerror;");
 
 	output_line ("initialized = 1;");

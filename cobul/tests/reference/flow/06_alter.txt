@@ -1,0 +1,6 @@
+# Expected events of 06_alter.cbl, derived by hand from the source
+# (not from a run).  Format: see cobul/tests/reference/README.md.
+enter A-MAIN:7
+perform A-MAIN:9 -> B-JUMP:12 depth=1
+goto-altered B-JUMP:13 -> D-TWO:18 depth=1
+exit D-TWO:19 goback

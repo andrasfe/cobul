@@ -1793,6 +1793,134 @@ COB_EXPIMP void	cob_trace_statement		(const enum cob_statement);	/* 3.2 + */
 /* compatibility functions up to GnuCOBOL before 3.2 */
 COB_EXPIMP void	cob_trace_stmt		(const char *stmt);
 
+/*******************************************************************/
+/* cobul: tracing, pausing and editing a running program (SPEC.md) */
+/*******************************************************************/
+
+/* A paragraph (or a section that has statements before its first
+   paragraph) */
+typedef struct __cob_cobul_para {
+	const char	*name;		/* NULL: statements outside any paragraph */
+	const char	*section;	/* NULL: program has no sections */
+	unsigned int	stmt;		/* line and source file of its header */
+	unsigned int	flags;		/* COB_COBUL_PARA_xxx */
+} cob_cobul_para;
+
+#define COB_COBUL_PARA_SECTION		1U	/* section body without paragraph */
+#define COB_COBUL_PARA_DECLARATIVE	2U	/* inside DECLARATIVES */
+
+/* A data item */
+typedef struct __cob_cobul_field {
+	const char		*name;
+	const cob_field_attr	*attr;
+	int			parent;		/* field index, -1: none */
+	int			base;		/* index into the bases */
+	int			offset;		/* from base, first occurrence */
+	int			size;		/* one occurrence */
+	int			occurs;		/* OCCURS maximum, 0: no OCCURS */
+	int			depending;	/* field index, -1: none */
+	unsigned short		level;
+	unsigned short		flags;		/* COB_COBUL_FLD_xxx */
+} cob_cobul_field;
+
+#define COB_COBUL_FLD_GROUP	0x0001U		/* has subordinate items */
+#define COB_COBUL_FLD_FILLER	0x0002U
+#define COB_COBUL_FLD_REDEFINES	0x0004U		/* it or a parent REDEFINES */
+
+/* A level 88 condition-name; value is its first VALUE */
+typedef struct __cob_cobul_cond {
+	const char	*name;
+	int		field;		/* field index of its parent */
+	int		kind;		/* COB_COBUL_VAL_xxx */
+	const char	*value;		/* literal text; numeric: sign, digits */
+	int		size;
+	int		scale;
+} cob_cobul_cond;
+
+#define COB_COBUL_VAL_ALNUM	0
+#define COB_COBUL_VAL_NUMERIC	1
+#define COB_COBUL_VAL_ALL	2	/* ALL literal */
+#define COB_COBUL_VAL_SPACE	3
+#define COB_COBUL_VAL_ZERO	4
+#define COB_COBUL_VAL_HIGH	5
+#define COB_COBUL_VAL_LOW	6
+#define COB_COBUL_VAL_QUOTE	7
+#define COB_COBUL_VAL_OTHER	8	/* cannot be set by name */
+
+/* Storage of one level 01/77 item; the address is addr, or *ptr
+   when ptr is set (LINKAGE, BASED, EXTERNAL, LOCAL-STORAGE), plus off */
+typedef struct __cob_cobul_base {
+	unsigned char	*addr;
+	unsigned char	**ptr;
+	int		off;
+	int		size;
+	int		flags;		/* COB_COBUL_BASE_xxx */
+} cob_cobul_base;
+
+/* ptr is only valid while the program is running (a parameter, or
+   LOCAL-STORAGE) */
+#define COB_COBUL_BASE_VOLATILE	1
+
+/* One compiled program; filled by the generated code */
+typedef struct __cob_cobul_prog {
+	int			on;		/* set by the runtime: hooks active */
+	unsigned int		stmt;		/* statement being executed */
+	const char		*prog_id;
+	const char		*fields_file;	/* <program>.cobul.json */
+	const char		**sources;	/* source file names */
+	const cob_cobul_para	*paras;
+	const cob_cobul_field	*fields;
+	const cob_cobul_cond	*conds;
+	cob_cobul_base		*bases;
+	const int		*using;		/* PROCEDURE DIVISION USING items */
+	int			nsources;
+	int			nparas;
+	int			nfields;
+	int			nconds;
+	int			nbases;
+	int			nusing;
+	int			return_code;	/* field index of RETURN-CODE, -1 */
+	void			*rt;		/* runtime private */
+} cob_cobul_prog;
+
+/* How a program ends */
+#define COB_COBUL_HOW_END	0	/* end_of_program */
+#define COB_COBUL_HOW_GOBACK	1
+#define COB_COBUL_HOW_EXIT	2	/* exit_program */
+#define COB_COBUL_HOW_STOP_RUN	3
+#define COB_COBUL_HOW_ABEND	4
+
+/* External operations on files, in the order of cob_cobul_file's op */
+#define COB_COBUL_OP_OPEN	0
+#define COB_COBUL_OP_CLOSE	1
+#define COB_COBUL_OP_READ	2
+#define COB_COBUL_OP_WRITE	3
+#define COB_COBUL_OP_REWRITE	4
+#define COB_COBUL_OP_DELETE	5
+#define COB_COBUL_OP_START	6
+
+COB_EXPIMP void	cob_cobul_register	(cob_cobul_prog *);
+COB_EXPIMP void	cob_cobul_enter		(cob_cobul_prog *, const int);
+COB_EXPIMP void	cob_cobul_exit		(cob_cobul_prog *, const int);
+COB_EXPIMP void	cob_cobul_how		(cob_cobul_prog *, const int);
+COB_EXPIMP void	cob_cobul_stop_run	(cob_cobul_prog *, const int);
+COB_EXPIMP void	cob_cobul_paragraph	(cob_cobul_prog *, const int);
+COB_EXPIMP void	cob_cobul_perform	(cob_cobul_prog *, const int,
+					 const unsigned int, const int,
+					 const char *);
+COB_EXPIMP void	cob_cobul_goto		(cob_cobul_prog *, const unsigned int,
+					 const int);
+COB_EXPIMP void	cob_cobul_return	(cob_cobul_prog *, const int);
+COB_EXPIMP void	cob_cobul_file		(cob_cobul_prog *, cob_file *,
+					 const int, cob_field *);
+COB_EXPIMP void	cob_cobul_accept	(cob_cobul_prog *, cob_field *,
+					 const char *);
+COB_EXPIMP void	cob_cobul_call_pre	(cob_cobul_prog *, const char *,
+					 cob_field *, const int);
+COB_EXPIMP void	cob_cobul_call_post	(cob_cobul_prog *, const int);
+/* called by the runtime itself */
+COB_EXPIMP void	cob_cobul_terminate	(const int);
+
 COB_EXPIMP void			*cob_external_addr	(const char *, const int);
 COB_EXPIMP unsigned char	*cob_get_pointer	(const void *);
 COB_EXPIMP void			cob_ready_trace		(void);

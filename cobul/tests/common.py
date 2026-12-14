@@ -150,3 +150,62 @@ def all_programs() -> list[tuple[Path, list[Path]]]:
 
 def prog_id(param) -> str:
     return param[0].stem if isinstance(param, tuple) else param.stem
+
+
+# ---------------------------------------------------------------- traces
+
+import json
+
+
+def read_trace(path) -> list[dict]:
+    return [json.loads(line) for line in Path(path).read_text().splitlines()]
+
+
+def trace_summary(events: list[dict]) -> list[str]:
+    """One line per event, in the form the hand-written references use."""
+    out = []
+    for e in events:
+        if e["ev"] == "prog_enter":
+            out.append(f"enter {e['to']['para']}:{e['to']['line']}")
+        elif e["ev"] == "boundary":
+            kind = e["kind"]
+            if e.get("altered"):
+                kind = "goto-altered"
+            out.append(f"{kind} {e['from']['para']}:{e['from']['line']} -> "
+                       f"{e['to']['para']}:{e['to']['line']} "
+                       f"depth={e['depth']}")
+        elif e["ev"] == "prog_exit":
+            out.append(f"exit {e['from']['para']}:{e['from']['line']} "
+                       f"{e['how']}")
+    return out
+
+
+def entered_paragraphs(events: list[dict]) -> list[str]:
+    """The paragraphs a run enters, in order: the first one, then the
+    target of every perform, fall_through and goto boundary."""
+    out = []
+    for e in events:
+        if e["ev"] == "prog_enter" or (
+                e["ev"] == "boundary" and e["kind"] != "return"):
+            out.append(e["to"]["para"])
+    return out
+
+
+_STOCK_PARA = re.compile(r"^Program-Id:\s+\S+\s+Paragraph:\s+(\S+)\s+Line:",
+                         re.M)
+
+
+def stock_paragraphs(src: Path, outdir: Path) -> list[str]:
+    """The paragraphs stock GnuCOBOL reports with -ftraceall."""
+    exe = compile_prog(STOCK_COBC, src, outdir, flags=["-ftraceall"])
+    r = run([exe], cwd=outdir, env=clean_env({"COB_SET_TRACE": "Y"}))
+    return _STOCK_PARA.findall(r.err.decode(errors="replace"))
+
+
+def dir_files(d: Path, ignore=()) -> dict:
+    """Contents of every file under d, to compare what two runs wrote."""
+    out = {}
+    for p in sorted(d.rglob("*")):
+        if p.is_file() and p.name not in ignore:
+            out[str(p.relative_to(d))] = p.read_bytes()
+    return out

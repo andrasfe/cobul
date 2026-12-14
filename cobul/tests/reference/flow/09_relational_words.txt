@@ -1,0 +1,10 @@
+# Expected events of 09_relational_words.cbl, derived by hand from the source
+# (not from a run).  Format: see cobul/tests/reference/README.md.
+enter A-MAIN:8
+perform A-MAIN:10 -> B-LE:20 depth=1
+return B-LE:21 -> A-MAIN:10 depth=0
+perform A-MAIN:13 -> C-EQ:23 depth=1
+return C-EQ:24 -> A-MAIN:13 depth=0
+perform A-MAIN:16 -> D-NE:26 depth=1
+return D-NE:27 -> A-MAIN:16 depth=0
+exit A-MAIN:18 goback

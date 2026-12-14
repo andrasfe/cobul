@@ -1,0 +1,6 @@
+# Expected events of 01_else.cbl, derived by hand from the source
+# (not from a run).  Format: see cobul/tests/reference/README.md.
+enter A-MAIN:7
+perform A-MAIN:11 -> C-NO:18 depth=1
+return C-NO:19 -> A-MAIN:11 depth=0
+exit A-MAIN:13 goback

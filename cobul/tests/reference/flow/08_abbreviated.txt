@@ -1,0 +1,6 @@
+# Expected events of 08_abbreviated.cbl, derived by hand from the source
+# (not from a run).  Format: see cobul/tests/reference/README.md.
+enter A-MAIN:7
+perform A-MAIN:9 -> B-OK:15 depth=1
+return B-OK:16 -> A-MAIN:9 depth=0
+exit A-MAIN:13 goback

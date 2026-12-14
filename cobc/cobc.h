@@ -452,6 +452,9 @@ extern cob_u32_t		optimize_defs[];
 
 extern const char		*cb_cobc_build_stamp;
 extern const char		*cb_source_file;
+
+/* cobul: directory the <program>.cobul.json files are written to */
+extern const char		*cobc_cobul_dir (void);
 extern int			cb_source_line;
 extern const char		*cb_call_extfh;
 

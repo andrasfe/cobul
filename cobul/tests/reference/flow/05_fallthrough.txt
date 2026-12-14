@@ -1,0 +1,6 @@
+# Expected events of 05_fallthrough.cbl, derived by hand from the source
+# (not from a run).  Format: see cobul/tests/reference/README.md.
+enter A-MAIN:7
+fall_through A-MAIN:8 -> B-NEXT:10 depth=0
+fall_through B-NEXT:11 -> C-LAST:13 depth=0
+exit C-LAST:14 goback

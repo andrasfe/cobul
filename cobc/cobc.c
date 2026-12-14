@@ -859,6 +859,43 @@ free_list_file (struct list_files *list_files_struct)
 /* Global functions */
 
 /* Output a formatted message to stderr */
+/* cobul: the directory <program>.cobul.json is written to: where the
+   output file goes, as an absolute path */
+const char *
+cobc_cobul_dir (void)
+{
+	static char	result[COB_MEDIUM_BUFF * 2];
+	char		dir[COB_MEDIUM_BUFF];
+	char		*slash;
+
+	strcpy (dir, ".");
+	if (output_name && strlen (output_name) < sizeof (dir)) {
+		slash = strrchr (output_name, SLASH_CHAR);
+		if (slash == output_name) {
+			strcpy (dir, SLASH_STR);
+		} else if (slash) {
+			memcpy (dir, output_name, (size_t)(slash - output_name));
+			dir[slash - output_name] = 0;
+		}
+	}
+#ifdef	_WIN32
+	if (!_fullpath (result, dir, sizeof (result))) {
+		strcpy (result, dir);
+	}
+#else
+	{
+		char	*real = realpath (dir, NULL);
+		if (real && strlen (real) < sizeof (result)) {
+			strcpy (result, real);
+		} else {
+			strcpy (result, dir);
+		}
+		free (real);
+	}
+#endif
+	return result;
+}
+
 void
 cobc_err_msg (const char *fmt, ...)
 {

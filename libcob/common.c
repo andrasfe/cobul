@@ -794,12 +794,18 @@ ss_terminate_routines (void)
 	}
 }
 
+/* cobul: set when the runtime is terminating from a signal handler */
+static int	cobul_in_signal = 0;
+
 static void
 cob_terminate_routines (void)
 {
 	if (!cob_initialized || !cobglobptr) {
 		return;
 	}
+	/* cobul: programs still running here have abended */
+	cob_cobul_terminate (cobul_in_signal);
+
 	fflush (stderr);
 
 	cob_exit_fileio_msg_only ();
@@ -1186,6 +1192,7 @@ cob_sig_handler (int sig)
 	if (cobsetptr && cobsetptr->cob_core_on_error == 3)  {
 		cobsetptr->cob_core_on_error = 4;
 	}
+	cobul_in_signal = 1;
 	switch (sig) {
 	case -1:
 #ifdef	SIGSEGV

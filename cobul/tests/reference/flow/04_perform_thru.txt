@@ -1,0 +1,8 @@
+# Expected events of 04_perform_thru.cbl, derived by hand from the source
+# (not from a run).  Format: see cobul/tests/reference/README.md.
+enter A-MAIN:7
+perform A-MAIN:8 -> B-ONE:11 depth=1
+fall_through B-ONE:12 -> B-TWO:14 depth=1
+fall_through B-TWO:15 -> B-THREE:17 depth=1
+return B-THREE:18 -> A-MAIN:8 depth=0
+exit A-MAIN:9 goback
