@@ -370,7 +370,7 @@ COB_LIBRARY_PATH=build  ./CICSRUN COSGN00C        # under a controller
 ## Tests
 
 ```
-cd cobul/tests && pytest -q        # about five minutes, 1074 tests
+cd cobul/tests && pytest -q        # about eight minutes, 1082 tests
 python3 memcheck.py                # macOS: the runtime under Guard Malloc
 python3 bench.py                   # speed
 ```
@@ -397,6 +397,41 @@ the same way on this machine: the same 89 tests fail in both, all of them
 because the macOS linker prints a deprecation warning for every module it
 builds.
 
+### Specter's witnesses
+
+`specter_witnesses.py` (and `test_specter_witnesses.py`, which runs it)
+replays Specter's stored test cases. Each witness is fed, through Specter's
+own code, to Specter's mock-instrumented program compiled by stock GnuCOBOL,
+by cobul, and by cobul with decisions. Checked for every witness: the cobul
+builds give the stock build's exit status, standard output and standard
+error, with no variable set and with tracing on; and the paragraphs cobul's
+trace says were entered are, in order, the ones Specter's own `SPECTER-TRACE`
+probes report.
+
+| Program | Witnesses | From | Result |
+|---|---|---|---|
+| COSGN00C | 10 | `specter/examples/COSGN00C_tests.jsonl` | same |
+| COTRN00C | 30 | `specter/examples/COTRN00C_tests.jsonl` | same |
+| COPAUA0C | 24 | `specter/examples/tests.jsonl` | same |
+| CBSTM03A | 35 | `specter-algos/stores/*.jsonl` | same; 6 of them make the program loop until the timeout, and are compared on what both builds print until then |
+| COACTUPC | 179 | `specter/examples/COACTUPC_tests.jsonl` | not run: Specter has no mock of it that compiles (the one in its build directory has 130 errors under stock `cobc`, and instrumenting afresh stops at Specter's compile-fix step) |
+
+For CBSTM03A the stores also record each witness's paragraphs and branches;
+the stock build made here reproduces them for all 29 that end. That needs
+the mock compiled as specter-algos compiled it, without `-std=ibm`: with it,
+two branches go the other way.
+
+The same comparison on every input Specter's witness search tries (its six
+algorithms, seed 42): CBACT01C 206 inputs, COSGN00C 206, CBSTM03A 206 (57 of
+them unending), no difference. The first two are part of the test suite; the
+third takes a quarter of an hour (`--search CBSTM03A`).
+
+One thing this turned up in Specter rather than in cobul: COPAUA0C's mock
+comments out the headers of two paragraphs (`2100-EXIT`, `MAIN-PARA`) but
+keeps their trace probes, so Specter reports them as entered although the
+compiled program has no such paragraphs. cobul's trace does not list them,
+and they are left out of the paragraph check.
+
 What is run of spec section 10:
 
 - **Small programs (58) and control flow (13)**: every test.
@@ -407,8 +442,8 @@ What is run of spec section 10:
   seven need several files and the JCL's set-up (`CBACT04C`, `CBTRN01C`,
   `CBTRN02C`, `CBTRN03C`), are subprograms (`CBSTM03B`, `CSUTLDTC`) or wait
   on an assembler routine (`COBSWAIT`); they are not run.
-- **Specter samples (3)**: not used. Comparing with Specter is the tools'
-  side.
+- **Specter samples (3)**: their mock builds are compared with stock on
+  Specter's witnesses and on its witness search, above.
 
 The programs of spec section 10 are read from where the spec says they are;
 `tests/common.py` names the environment variables that override the places.
