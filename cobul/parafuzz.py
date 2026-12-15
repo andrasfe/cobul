@@ -261,6 +261,19 @@ class Explorer:
             return {}
         return None                     # let it happen
 
+    def apply_sets(self, copy: Session, sets: dict, t: Trial):
+        """Give the copy the values of a trial."""
+        for name, (kind, value) in sets.items():
+            try:
+                if kind == "cond":
+                    copy.set(value, True)
+                elif kind == "hex":
+                    copy.set(self.table.ref_of(name), hex=value)
+                else:
+                    copy.set(self.table.ref_of(name), value)
+            except CobulError as exc:
+                t.refused.append(f"{name}: {exc}")
+
     def run(self, sets: dict, plan: dict, why="") -> Trial:
         self.trials += 1
         t = Trial(dict(sets), dict(plan))
@@ -270,16 +283,7 @@ class Explorer:
         try:
             copy.cmd("stops", events=["external_pending"],
                      collect=["decision", "external", "boundary"])
-            for name, (kind, value) in sets.items():
-                try:
-                    if kind == "cond":
-                        copy.set(value, True)
-                    elif kind == "hex":
-                        copy.set(self.table.ref_of(name), hex=value)
-                    else:
-                        copy.set(self.table.ref_of(name), value)
-                except CobulError as exc:
-                    t.refused.append(f"{name}: {exc}")
+            self.apply_sets(copy, sets, t)
             stop = copy.finish()
             collected = []
             slot = 0
@@ -448,6 +452,11 @@ class Explorer:
             if item is None:
                 source.popleft()
                 continue
+            if source is later:
+                # a turn for the values of each kept trial, so that a
+                # paragraph with many symbols does not spend the whole
+                # budget on the first one
+                later.rotate(-1)
             sets, plan, why = item
             key = (tuple(sorted(sets.items())),
                    json.dumps(plan, sort_keys=True))

@@ -5,7 +5,7 @@ Guard Malloc (/usr/lib/libgmalloc.dylib) puts every heap block at the end
 of its own page, so a write or read past the end of a block faults at
 once.  This script compiles the test programs with -fcobul (the compiler
 itself runs guarded too) and drives them through tracing, the controller
-commands, marks and copies, supplied results and decisions.  It passes if
+commands, marks and copies, supplied results, tapes and decisions.  It passes if
 no process dies of a signal.
 
     python3 memcheck.py
@@ -158,6 +158,38 @@ def main():
             s.set("WS-MODE", "3")
             s.run()
             check("controller ENDS abend", s.wait())
+
+        # the tape: written, played back, too short, not fitting
+        for name in ("FILES", "CALLS"):
+            tape = d / (name + ".tape")
+            p = subprocess.run([exes[name]], cwd=d, capture_output=True,
+                               env=env({"COBUL_TAPE_OPS": "all",
+                                        "COBUL_TAPE_OUT": str(tape)}))
+            check(f"tape written by {name}", p.returncode)
+            lines = tape.read_text().splitlines(keepends=True)
+            tapes = {
+                "played back": lines,
+                "too short": lines[:2],
+                "with entry values": [
+                    '{"op":"entry","fields":{"WS-EOF":"' + "y" * 400
+                    + '","WS-TEXT":{"hex":"' + "41" * 400 + '"}}}\n'] + lines,
+                "not fitting": ['{"op":"file","status":"00","record":"'
+                                + "R" * 900 + '","args":[{"hex":"'
+                                + "42" * 900 + '"},"' + "z" * 900
+                                + '",3,null,{"value":"q"}],"value":"'
+                                + "v" * 900 + '"}\n'] * 40,
+                "not JSON": ["{\n", "[1,2]\n"],
+            }
+            for what, content in tapes.items():
+                t = d / "t.tape"
+                t.write_text("".join(content))
+                for ops in ("all", "call", "file,accept"):
+                    p = subprocess.run(
+                        [exes[name]], cwd=d, capture_output=True,
+                        env=env({"COBUL_TAPE": str(t), "COBUL_TAPE_OPS": ops,
+                                 "COBUL_TAPE_OUT": str(d / "o.tape"),
+                                 "COBUL_TRACE": str(d / "t.jsonl")}))
+                    check(f"tape {what}, {name}, {ops}", p.returncode)
     print("FAILED:\n " + "\n ".join(failures) if failures else "no memory errors")
     return 1 if failures else 0
 

@@ -17,6 +17,8 @@ the choices made where the spec left room.
 | M5 stage 3: the controller supplies external results | done |
 | M6 stage 4: decisions | done |
 | M7 stage 5: CICS | done |
+| Paragraph fuzzer (`parafuzz.py`), beyond the spec | done |
+| The tape: results of outbound calls from a file, beyond the spec | done |
 
 ## Build
 
@@ -45,6 +47,8 @@ directory of the output file.
 | `COBUL_TRACE_STATE=changes` | boundaries also list the fields that changed since the previous boundary |
 | `COBUL_CTL=<socket>` | connect to a controller on this Unix socket |
 | `COBUL_MAX_EVENTS=<n>` | end the run with status 98 when event n+1 would be reported |
+| `COBUL_TAPE=<file>` | take the results of outbound `CALL`s from this file, in order ([the tape](#the-tape-results-from-a-file)) |
+| `COBUL_TAPE_OUT=<file>` | write the tape of this run |
 
 `cobul/cobulctl.py` is a controller in Python (standard library only):
 
@@ -267,6 +271,82 @@ stop = s.supply(status="00", record="001RECORD")   # or s.cont(): let it happen
   runs in an empty directory and gives the output of a real run
   (`test_stage3_supply.py`).
 
+## The tape: results from a file
+
+A tape is a file with the result of one outbound operation on each line, in
+the order the program asks for them. With `COBUL_TAPE` the runtime takes
+each result from it instead of doing the operation: no controller, no
+called program, no CICS. A tape and the program's input files are a whole
+run in two files.
+
+```
+$ cat tape.jsonl
+{"name":"CALLEE","args":[null,"7"],"return_code":3}
+{"name":"C$TOUPPER","args":["WORLD"]}
+{"name":"NOSUCHPG","args":["mock!"]}
+{"name":"CALLEE","args":[{"hex":"0009999C"},999]}
+$ COBUL_TAPE=tape.jsonl ./CALLS
+RESULT=007 RC=+000000003
+TEXT=WORLD
+RESULT=999
+```
+
+| Variable | Meaning |
+|---|---|
+| `COBUL_TAPE=<file>` | take results from this tape |
+| `COBUL_TAPE_OUT=<file>` | write the tape of this run: every operation the tape is for, with the result it had, whether real, from a tape or from a controller |
+| `COBUL_TAPE_OPS=call` | which operations are on the tape: `call` (the default), `file`, `accept`, or `all` |
+| `COBUL_TAPE_CALLS=A,B*` | only these `CALL`s are on the tape; `!A` means all but A. The default is every `CALL`, including one of a program that is part of the run |
+
+An entry is what a `supply` command carries (stage 3), so it holds return
+values only:
+
+- **`CALL`**: `"args"`, the arguments as they are afterwards, in the order
+  of `USING`; `"return_code"`; `"exception": true` to take `ON EXCEPTION`.
+  Everything is optional: `{}` is a call that changed nothing and returned 0.
+- **A value** (an argument, an `ACCEPT` value, a field) is a string or a
+  number, stored as a `MOVE` would store it; `null`, which leaves the item
+  as it is; or `{"hex": "..."}`, the exact bytes. A written tape gives both
+  (`{"value": "12.50", "hex": "0001250C"}`) and the bytes are what is used.
+- **File statement** (`COBUL_TAPE_OPS=file`): `"status"` and, for a `READ`,
+  `"record"`. **`ACCEPT`**: `"value"`.
+- **`"fields": {"NAME": value}`** sets other items as part of the result, as
+  in `supply`.
+- **`"op"`, `"name"`, `"file"`, `"stmt"`, `"source"`** are checked against
+  what the program does when they are given. `"at"`, `"passed"` (the
+  arguments as they were passed) and `"written"` (the record of a `WRITE`)
+  are written for the reader and ignored when the tape is played.
+- **Entry values**: a first line `{"op": "entry", "fields": {"NAME":
+  value}}` sets items before the first statement, as a controller's `set`
+  at the first stop does. The run is not edited. A written tape starts with
+  the entry values a controller set.
+
+What happens:
+
+- The `external` event of an operation answered by the tape has
+  `"supplied": true, "tape": N` (N counts result entries from 1; the entry
+  values line is not counted). The main program's `prog_exit` has
+  `"tape_left"`: the entries nobody took.
+- **The tape ends early, or an entry does not fit** (another program is
+  called, a failure for a `CALL` without `ON EXCEPTION`, an unknown field):
+  the run ends with status 96. Standard error says why and what the program
+  was about to do; the trace's last line has `"how": "tape_end"` or
+  `"tape_mismatch"`, `"entry"`, `"reason"` and `"pending"`, the operation as
+  an `external_pending` stop describes it (name, arguments, argument
+  fields). Nothing of an entry that does not fit is applied.
+- **With a controller** that asked for `external_pending` stops, the tape is
+  used first and the controller is asked once it has ended. So a tape can be
+  grown one result at a time, and `COBUL_TAPE_OUT` of that session is the
+  longer tape.
+- **In a copy** (stage 2) results come from the tape, from the entry the
+  marked run had reached. A copy writes no tape.
+- **A written tape plays back to the same tape**: what happens inside a real
+  `CALL` that is on the tape is not recorded, since a run from the tape does
+  not make that `CALL`.
+- **CICS**: the driver calls the program and the program calls `CICS`; use
+  `COBUL_TAPE_CALLS=CICS`. The tape of a sign-on played by a controller
+  gives the same trace with no controller (`test_tape.py`).
+
 ## Stage 4: decisions
 
 ```
@@ -430,7 +510,7 @@ It rests on three things the fork provides beyond the spec:
 ## Tests
 
 ```
-cd cobul/tests && pytest -q        # about ten minutes, 1105 tests
+cd cobul/tests && pytest -q        # about ten minutes, 1128 tests
 python3 memcheck.py                # macOS: the runtime under Guard Malloc
 python3 bench.py                   # speed
 ```
@@ -451,6 +531,7 @@ python3 bench.py                   # speed
 | `test_stage5_cics.py` | stage 5: the 17 CardDemo CICS programs compile; `COSGN00C` under a controller playing CICS |
 | `test_stage4_decisions.py` | stage 4: outcomes and parts against clang's branch counts, on 76 programs |
 | `test_stage3_supply.py` | stage 3: feeding a real file's records; `CBACT01C` with everything supplied |
+| `test_tape.py` | the tape: written and played back on calls, files, `CBACT01C` and a CICS sign-on; tapes that end early or do not fit |
 | `test_carddemo_runs.py` | T2 on four CardDemo batch programs run for real, with their indexed input loaded from the sample data |
 
 GnuCOBOL's own regression suite (`make -C build/tests check`, 1273 tests)

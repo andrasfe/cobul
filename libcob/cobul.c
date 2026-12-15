@@ -61,6 +61,12 @@
 #define COBUL_MAX_DIMS		8
 #define COBUL_EXIT_CTL		97	/* controller lost, or "kill" */
 #define COBUL_EXIT_LIMIT	98	/* COBUL_MAX_EVENTS reached */
+#define COBUL_EXIT_TAPE		96	/* the tape ended or does not fit */
+
+/* kinds of external operation, the bits of COBUL_TAPE_OPS */
+#define TAPE_CALL		1
+#define TAPE_FILE		2
+#define TAPE_ACCEPT		4
 
 /* event types, also the bits of the stop mask */
 #define EV_PROG_ENTER		0x01
@@ -125,6 +131,9 @@ struct act {
 	int		frames_alloc;
 	int		supplied;	/* the operation's result was supplied */
 	int		supplied_rc;
+	int		tape_no;	/* the tape entry it was supplied from */
+	char		*sup_fields;	/* "fields" of the supplied result, as JSON */
+	int		rec_real;	/* a real CALL that the tape records */
 	/* CALL in progress */
 	int		call_pending;
 	int		call_entered;
@@ -219,6 +228,29 @@ static struct {
 	EV_PROG_ENTER | EV_BOUNDARY | EV_PROG_EXIT, NULL, 0, 0, NULL,
 	NULL, 0, 0 };
 
+/* The tape: the results of external operations, one a line, taken in
+   order (COBUL_TAPE) and written as they happen (COBUL_TAPE_OUT). */
+static struct {
+	int		on;		/* COBUL_TAPE was given */
+	struct jv	**items;
+	int		n;
+	int		pos;		/* entries taken */
+	struct jv	*entry;		/* its first line when that is
+					   {"op":"entry"}: the entry values */
+	FILE		*out;		/* COBUL_TAPE_OUT */
+	unsigned int	ops;		/* TAPE_xxx the tape is for */
+	char		**calls;	/* COBUL_TAPE_CALLS: names, '*' allowed */
+	int		ncalls;
+	int		inside;		/* real CALLs under way that it records */
+} tape = { 0, NULL, 0, 0, NULL, NULL, 0, NULL, 0, 0 };
+
+/* the entry values the controller set, for the tape being written */
+static struct sb	tape_sets = { NULL, 0, 0 };
+static char		*tape_sets_prog = NULL;
+
+/* more to say in the trace's last line when cobul ends the run */
+static char		*end_detail = NULL;
+
 static struct sb	collected = { NULL, 0, 0 };	/* JSON, comma separated */
 #define COBUL_MAX_COLLECTED	20000
 
@@ -240,6 +272,14 @@ static void	copy_exit (const int status) COB_A_NORETURN;
 static void	marks_release (const int wait);
 
 static void	cobul_end_run (const int status, const char *how) COB_A_NORETURN;
+static void	tape_load (const char *path);
+static void	tape_set_ops (const char *s);
+static void	tape_set_calls (const char *s);
+static void	tape_note_set (const struct jv *cmd, const struct jv *name);
+static void	tape_entry_flush (void);
+static void	tape_entry_values (void);
+static void	tape_stop (const struct sb *b, const char *how, const char *why);
+static void	sb_jv (struct sb *b, const struct jv *v);
 
 /* ---------------------------------------------------------------- */
 /* memory and strings                                                */
@@ -1923,6 +1963,92 @@ hex_digit (const int c)
 	return -1;
 }
 
+/* The bytes that hex digits stand for, or NULL when they are not
+   pairs of hex digits. */
+static unsigned char *
+hex_bytes (const char *hex, size_t *len)
+{
+	const size_t	n = strlen (hex);
+	unsigned char	*buf;
+	size_t		k;
+
+	if (n % 2) {
+		return NULL;
+	}
+	buf = xmalloc (n / 2 + 1);
+	for (k = 0; k < n / 2; k++) {
+		const int hi = hex_digit (hex[k * 2]);
+		const int lo = hex_digit (hex[k * 2 + 1]);
+		if (hi < 0 || lo < 0) {
+			free (buf);
+			return NULL;
+		}
+		buf[k] = (unsigned char)((hi << 4) | lo);
+	}
+	*len = n / 2;
+	return buf;
+}
+
+/* Is v a value an external operation can be supplied with: a string or
+   a number (stored as a MOVE would), null (leave the item as it is), or
+   {"hex": "..."} for the exact bytes?  An object without hex is read by
+   its "value". */
+static const char *
+check_value (const struct jv *v)
+{
+	if (v->t == J_OBJ) {
+		const char *hex = j_str (v, "hex");
+		if (hex) {
+			size_t		n = 0;
+			unsigned char	*bytes = hex_bytes (hex, &n);
+			if (!bytes) {
+				return "hex must be pairs of hex digits";
+			}
+			free (bytes);
+			return NULL;
+		}
+		v = j_get (v, "value");
+		if (!v) {
+			return "a value given as an object needs \"value\" or \"hex\"";
+		}
+	}
+	if (v->t == J_NULL || v->t == J_STR || v->t == J_NUM) {
+		return NULL;
+	}
+	return "a value is a string, a number, null or {\"hex\": \"...\"}";
+}
+
+/* Gives a field a supplied value (see check_value). */
+static void
+supplied_value (cob_field *f, const struct jv *v)
+{
+	if (!f || !f->data || !v) {
+		return;
+	}
+	if (v->t == J_OBJ) {
+		const char *hex = j_str (v, "hex");
+		if (hex) {
+			size_t		n = 0;
+			unsigned char	*bytes = hex_bytes (hex, &n);
+			if (bytes) {
+				memcpy (f->data, bytes, n < f->size ? n : f->size);
+				free (bytes);
+			}
+			return;
+		}
+		v = j_get (v, "value");
+		if (!v) {
+			return;
+		}
+	}
+	if (v->t == J_STR || v->t == J_NUM) {
+		if (set_by_value (f, v->s, v->len)) {
+			/* not a number for a numeric item: store the text */
+			move_alnum (f, (const unsigned char *)v->s, v->len, 0);
+		}
+	}
+}
+
 /* Writes one field: by value, by hex, or (an 88-level name) true.
    With check_only nothing is written: the request is only examined.
    Returns NULL or an error message. */
@@ -2056,6 +2182,10 @@ cmd_set (const struct jv *cmd)
 	/* a change after the first stop makes the run an edited run */
 	if (g.nstops > 1) {
 		g.edited = 1;
+	} else if (tape.out) {
+		/* an entry value: the tape written from this run starts
+		   with it */
+		tape_note_set (cmd, name);
 	}
 	return NULL;
 }
@@ -2111,6 +2241,7 @@ flush_all (void)
 	if (g.trace) {
 		fflush (g.trace);
 	}
+	tape_entry_flush ();
 }
 
 /* The run ends here, by the controller's doing or by the event limit.
@@ -2133,8 +2264,13 @@ cobul_end_run (const int status, const char *how)
 				sb_put (&b, ",\"prog\":");
 				sb_json_str (&b, a->p->prog_id);
 			}
-			sb_printf (&b, ",\"how\":\"%s\",\"edited\":%s}\n", how,
+			sb_printf (&b, ",\"how\":\"%s\",\"edited\":%s", how,
 				   g.edited ? "true" : "false");
+			if (end_detail) {
+				sb_putc (&b, ',');
+				sb_put (&b, end_detail);
+			}
+			sb_put (&b, "}\n");
 			fputs (b.s, g.trace);
 			sb_free (&b);
 		}
@@ -2338,6 +2474,13 @@ copy_begin (const struct jv *opts, const int mark_id, const long original)
 		close (fileno (g.trace));
 		g.trace = NULL;
 	}
+	if (tape.out) {
+		/* a copy takes results from the tape, from where the marked
+		   run was on it, but records none */
+		close (fileno (tape.out));
+		tape.out = NULL;
+	}
+	tape.inside = 0;
 	g.trace_state = 0;
 	g.nstops = 0;
 	g.rlen = 0;
@@ -2565,9 +2708,25 @@ check_supply (const struct jv *cmd, const int pending)
 		if (v && v->t != J_ARR) {
 			return "args must be a list";
 		}
+		if (v) {
+			int	i;
+			for (i = 0; i < v->n; i++) {
+				err = check_value (v->items[i]);
+				if (err) {
+					return err;
+				}
+			}
+		}
+		v = j_get (cmd, "return_code");
+		if (v && v->t != J_NUM) {
+			return "return_code must be a number";
+		}
 		return NULL;
 	case PEND_ACCEPT:
 		v = j_get (cmd, "value");
+		if (j_str (cmd, "hex")) {
+			return check_value (cmd);
+		}
 		if (!v || (v->t != J_STR && v->t != J_NUM)) {
 			return "an ACCEPT is supplied with value";
 		}
@@ -2812,6 +2971,32 @@ cobul_init (void)
 		ctl_connect (s);
 		g.enabled = 1;
 	}
+	s = getenv ("COBUL_TAPE");
+	if (s && *s) {
+		tape_load (s);
+		g.enabled = 1;
+	}
+	s = getenv ("COBUL_TAPE_OUT");
+	if (s && *s) {
+		tape.out = fopen (s, "w");
+		if (!tape.out) {
+			fprintf (stderr, "cobul: cannot write tape %s: %s\n",
+				 s, strerror (errno));
+			exit (COBUL_EXIT_TAPE);
+		}
+#ifdef	COBUL_HAVE_SOCKET
+		(void)fcntl (fileno (tape.out), F_SETFD, FD_CLOEXEC);
+#endif
+		g.enabled = 1;
+	}
+	if (tape.on || tape.out) {
+		s = getenv ("COBUL_TAPE_OPS");
+		tape_set_ops (s && *s ? s : "call");
+		s = getenv ("COBUL_TAPE_CALLS");
+		if (s && *s) {
+			tape_set_calls (s);
+		}
+	}
 }
 
 void
@@ -2893,6 +3078,10 @@ act_pop (void)
 	int		i;
 
 	rt_of (a->p)->active--;
+	if (a->rec_real) {
+		tape.inside--;
+	}
+	free (a->sup_fields);
 	free (a->frames);
 	free (a->call_name);
 	free (a->call_fields);
@@ -2937,6 +3126,9 @@ cob_cobul_enter (cob_cobul_prog *p, const int para)
 	}
 	if (g.trace_state && g.trace) {
 		snap_baseline (p, SNAP_TRACE);
+	}
+	if (is_main) {
+		tape_entry_values ();
 	}
 
 	ev_begin (&b, "prog_enter", p);
@@ -2996,6 +3188,10 @@ emit_prog_exit (struct act *a, const int how, const int rc)
 	sb_printf (&b, ",\"how\":\"%s\",\"return_code\":%d", how_names[how], rc);
 	if (is_main) {
 		sb_printf (&b, ",\"edited\":%s", g.edited ? "true" : "false");
+		if (tape.on) {
+			/* entries the run did not take */
+			sb_printf (&b, ",\"tape_left\":%d", tape.n - tape.pos);
+		}
 	}
 	ev_emit (&b, EV_PROG_EXIT, K_NONE, NULL, (int)(a - acts) + 1, a->depth);
 	sb_free (&b);
@@ -3285,6 +3481,460 @@ supplied_bytes (const struct jv *v, size_t *len)
 	return out;
 }
 
+/* ---------------------------------------------------------------- */
+/* the tape (COBUL_TAPE, COBUL_TAPE_OUT)                             */
+/* ---------------------------------------------------------------- */
+
+/* Is this kind of operation one the tape is for?  COBUL_TAPE_CALLS
+   narrows the CALLs by name: "A,B*" only those, "!C" all but that. */
+static int
+tape_covers (const unsigned int op, const char *name)
+{
+	int	i;
+	int	any = 0;
+	int	hit = 0;
+
+	if (!(tape.ops & op)) {
+		return 0;
+	}
+	if (op != TAPE_CALL || !tape.ncalls || !name) {
+		return 1;
+	}
+	for (i = 0; i < tape.ncalls; i++) {
+		const char *pat = tape.calls[i];
+		if (pat[0] == '!') {
+			if (glob_match (pat + 1, name)) {
+				return 0;
+			}
+		} else {
+			any = 1;
+			if (glob_match (pat, name)) {
+				hit = 1;
+			}
+		}
+	}
+	return hit || !any;
+}
+
+/* Is anyone to be asked for the result of this operation? */
+static int
+ext_asked (const unsigned int op, const char *name)
+{
+	return pending_wanted () || (tape.on && tape_covers (op, name));
+}
+
+/* A parsed JSON value, written out again */
+static void
+sb_jv (struct sb *b, const struct jv *v)
+{
+	int	i;
+
+	switch (v->t) {
+	case J_BOOL:
+		sb_put (b, v->b ? "true" : "false");
+		break;
+	case J_NUM:
+		sb_put (b, v->s);
+		break;
+	case J_STR:
+		sb_json_bytes (b, (const unsigned char *)v->s, v->len);
+		break;
+	case J_ARR:
+		sb_putc (b, '[');
+		for (i = 0; i < v->n; i++) {
+			if (i) {
+				sb_putc (b, ',');
+			}
+			sb_jv (b, v->items[i]);
+		}
+		sb_putc (b, ']');
+		break;
+	case J_OBJ:
+		sb_putc (b, '{');
+		for (i = 0; i < v->n; i++) {
+			if (i) {
+				sb_putc (b, ',');
+			}
+			sb_json_str (b, v->keys[i]);
+			sb_putc (b, ':');
+			sb_jv (b, v->items[i]);
+		}
+		sb_putc (b, '}');
+		break;
+	default:
+		sb_put (b, "null");
+		break;
+	}
+}
+
+/* Reads the tape: a JSON object on each line, empty lines apart. */
+static void
+tape_load (const char *path)
+{
+	FILE		*fp = fopen (path, "r");
+	struct sb	text = { NULL, 0, 0 };
+	char		*line;
+	int		c;
+	int		lineno = 0;
+	int		alloc = 0;
+
+	if (!fp) {
+		fprintf (stderr, "cobul: cannot read tape %s: %s\n", path,
+			 strerror (errno));
+		exit (COBUL_EXIT_TAPE);
+	}
+	while ((c = fgetc (fp)) != EOF) {
+		sb_putc (&text, c ? c : ' ');
+	}
+	fclose (fp);
+	sb_putc (&text, '\n');
+	for (line = text.s; *line; ) {
+		char		*end = strchr (line, '\n');
+		const char	*q;
+
+		*end = 0;
+		lineno++;
+		for (q = line; *q == ' ' || *q == '\t' || *q == '\r'; q++) {
+			;
+		}
+		if (*q) {
+			struct jv *v = j_parse (line);
+			if (!v || v->t != J_OBJ) {
+				fprintf (stderr, "cobul: tape %s, line %d: not a "
+					 "JSON object\n", path, lineno);
+				exit (COBUL_EXIT_TAPE);
+			}
+			if (tape.n == alloc) {
+				alloc = alloc * 2 + 16;
+				tape.items = xrealloc (tape.items,
+					sizeof (struct jv *) * (size_t)alloc);
+			}
+			if (tape.n == 0 && !tape.entry && j_str (v, "op")
+			 && !strcmp (j_str (v, "op"), "entry")) {
+				tape.entry = v;
+			} else {
+				tape.items[tape.n++] = v;
+			}
+		}
+		line = end + 1;
+	}
+	sb_free (&text);
+	tape.on = 1;
+}
+
+/* The main program is starting: its entry values, from the tape's
+   {"op":"entry","fields":{"NAME": value}} line.  They are set as a
+   controller sets them at the first stop: the run is not edited. */
+static void
+tape_entry_values (void)
+{
+	const char	*err;
+
+	if (!tape.entry) {
+		return;
+	}
+	err = supply_fields (tape.entry, 1);
+	if (err) {
+		tape_stop (NULL, "tape_mismatch", err);
+	}
+	(void)supply_fields (tape.entry, 0);
+	jv_free (tape.entry);
+	tape.entry = NULL;
+}
+
+/* The controller set an entry value: keep it as "NAME": value for the
+   first line of the tape being written. */
+static void
+tape_note_set (const struct jv *cmd, const struct jv *name)
+{
+	const struct jv	*subs = j_get (cmd, "subs");
+	const char	*hex = j_str (cmd, "hex");
+	const char	*prog = j_str (cmd, "prog");
+	struct sb	key = { NULL, 0, 0 };
+	int		i;
+
+	if (name->t == J_NUM) {
+		sb_printf (&key, "#%d", atoi (name->s));
+	} else {
+		sb_put (&key, name->s);
+	}
+	if (subs && subs->t == J_ARR && subs->n) {
+		sb_putc (&key, '(');
+		for (i = 0; i < subs->n; i++) {
+			sb_printf (&key, "%s%d", i ? "," : "",
+				   subs->items[i]->t == J_NUM
+				   ? atoi (subs->items[i]->s) : 0);
+		}
+		sb_putc (&key, ')');
+	}
+	if (tape_sets.n) {
+		sb_putc (&tape_sets, ',');
+	}
+	sb_json_str (&tape_sets, key.s);
+	sb_putc (&tape_sets, ':');
+	if (hex) {
+		sb_put (&tape_sets, "{\"hex\":");
+		sb_json_str (&tape_sets, hex);
+		sb_putc (&tape_sets, '}');
+	} else {
+		sb_jv (&tape_sets, j_get (cmd, "value"));
+	}
+	sb_free (&key);
+	if (prog) {
+		free (tape_sets_prog);
+		tape_sets_prog = xstrdup (prog);
+	}
+}
+
+/* Writes the entry values kept by tape_note_set, before anything else
+   goes on the tape. */
+static void
+tape_entry_flush (void)
+{
+	if (!tape.out || !tape_sets.n) {
+		return;
+	}
+	fputs ("{\"op\":\"entry\",\"fields\":{", tape.out);
+	fputs (tape_sets.s, tape.out);
+	fputc ('}', tape.out);
+	if (tape_sets_prog) {
+		struct sb	b = { NULL, 0, 0 };
+		sb_put (&b, ",\"prog\":");
+		sb_json_str (&b, tape_sets_prog);
+		fputs (b.s, tape.out);
+		sb_free (&b);
+	}
+	fputs ("}\n", tape.out);
+	fflush (tape.out);
+	tape_sets.n = 0;
+	tape_sets.s[0] = 0;
+}
+
+/* COBUL_TAPE_OPS: which kinds of operation are on the tape */
+static void
+tape_set_ops (const char *s)
+{
+	char	*copy = xstrdup (s);
+	char	*tok;
+
+	tape.ops = 0;
+	for (tok = strtok (copy, ", "); tok; tok = strtok (NULL, ", ")) {
+		if (!strcmp (tok, "call")) {
+			tape.ops |= TAPE_CALL;
+		} else if (!strcmp (tok, "file")) {
+			tape.ops |= TAPE_FILE;
+		} else if (!strcmp (tok, "accept")) {
+			tape.ops |= TAPE_ACCEPT;
+		} else if (!strcmp (tok, "all")) {
+			tape.ops |= TAPE_CALL | TAPE_FILE | TAPE_ACCEPT;
+		} else {
+			fprintf (stderr, "cobul: COBUL_TAPE_OPS: %s is not one of "
+				 "call, file, accept, all\n", tok);
+			exit (COBUL_EXIT_TAPE);
+		}
+	}
+	free (copy);
+}
+
+static void
+tape_set_calls (const char *s)
+{
+	char	*copy = xstrdup (s);
+	char	*tok;
+
+	for (tok = strtok (copy, ", "); tok; tok = strtok (NULL, ", ")) {
+		tape.calls = xrealloc (tape.calls,
+				sizeof (char *) * (size_t)(tape.ncalls + 1));
+		tape.calls[tape.ncalls++] = xstrdup (tok);
+	}
+	free (copy);
+}
+
+/* The tape cannot give the result of the operation that is waiting
+   (b describes it, as an external_pending stop does): the run ends. */
+static void
+tape_stop (const struct sb *b, const char *how, const char *why)
+{
+	struct sb	d = { NULL, 0, 0 };
+
+	fflush (stdout);
+	if (!b) {
+		/* the entry values */
+		fprintf (stderr, "cobul: tape, entry values: %s\n", why);
+		sb_put (&d, "\"entry\":0,\"reason\":");
+		sb_json_str (&d, why);
+	} else {
+		fprintf (stderr, "cobul: tape entry %d: %s\n", tape.pos + 1, why);
+		fprintf (stderr, "cobul: waiting: %s}\n", b->s);
+		sb_printf (&d, "\"entry\":%d,\"reason\":", tape.pos + 1);
+		sb_json_str (&d, why);
+		sb_put (&d, ",\"pending\":");
+		sb_put (&d, b->s);
+		sb_putc (&d, '}');
+	}
+	fflush (stderr);
+	end_detail = d.s;
+	cobul_end_run (COBUL_EXIT_TAPE, how);
+}
+
+/* The result of the external operation that b describes: the next
+   entry of the tape when the tape is for it, otherwise what the
+   controller supplies at a pending stop.  NULL: the operation is to
+   happen.  name is the program called, the file, or the ACCEPT source. */
+static struct jv *
+ext_result (struct sb *b, struct act *a, const int pend,
+	    const unsigned int op, const char *name, const char *stmt)
+{
+	static char	msg[400];
+	const char	*opname = op == TAPE_CALL ? "call"
+				: op == TAPE_FILE ? "file" : "accept";
+
+	if (tape.on && tape_covers (op, name)) {
+		if (tape.pos < tape.n) {
+			struct jv	*e = tape.items[tape.pos];
+			const char	*s = j_str (e, "op");
+			const char	*err = NULL;
+
+			if (s && strcmp (s, opname)) {
+				snprintf (msg, sizeof (msg), "is the result of "
+					  "a %s, but the program does a %s", s, opname);
+				err = msg;
+			} else if (op == TAPE_CALL) {
+				s = j_str (e, "name");
+				if (s && strcmp (s, name)) {
+					snprintf (msg, sizeof (msg), "is the result "
+						  "of a CALL of %s, but the program "
+						  "calls %s", s, name);
+					err = msg;
+				}
+			} else if (op == TAPE_FILE) {
+				s = j_str (e, "file");
+				if (s && !name_eq (s, name)) {
+					snprintf (msg, sizeof (msg), "is for file "
+						  "%s, but the program uses %s", s, name);
+					err = msg;
+				}
+				s = j_str (e, "stmt");
+				if (!err && s && !name_eq (s, stmt)) {
+					snprintf (msg, sizeof (msg), "is the result "
+						  "of a %s, but the program does a %s",
+						  s, stmt);
+					err = msg;
+				}
+			} else {
+				s = j_str (e, "source");
+				if (s && !name_eq (s, name)) {
+					snprintf (msg, sizeof (msg), "is an ACCEPT "
+						  "FROM %s, but the program accepts "
+						  "from %s", s, name);
+					err = msg;
+				}
+			}
+			if (!err) {
+				err = check_supply (e, pend);
+			}
+			if (err) {
+				tape_stop (b, "tape_mismatch", err);
+			}
+			tape.items[tape.pos++] = NULL;
+			a->tape_no = tape.pos;
+			return e;
+		}
+		if (!pending_wanted ()) {
+			snprintf (msg, sizeof (msg), "the tape has %d entr%s and "
+				  "the program needs another", tape.n,
+				  tape.n == 1 ? "y" : "ies");
+			tape_stop (b, "tape_end", msg);
+		}
+	}
+	if (pending_wanted ()) {
+		return pending_stop (b, a, pend);
+	}
+	return NULL;
+}
+
+/* A supplied result is being applied: keep what the tape written from
+   this run has to repeat besides the operation's own result. */
+static void
+ext_supplied (struct act *a, const struct jv *sup)
+{
+	const struct jv	*fields = j_get (sup, "fields");
+	const struct jv	*prog = j_get (sup, "prog");
+
+	a->supplied = 1;
+	free (a->sup_fields);
+	a->sup_fields = NULL;
+	if (tape.out && fields) {
+		struct sb	b = { NULL, 0, 0 };
+		sb_put (&b, ",\"fields\":");
+		sb_jv (&b, fields);
+		if (prog) {
+			sb_put (&b, ",\"prog\":");
+			sb_jv (&b, prog);
+		}
+		a->sup_fields = b.s;
+	}
+}
+
+/* ,"supplied":true[,"tape":N] of the event of a supplied operation */
+static void
+ev_supplied (struct sb *b, struct act *a)
+{
+	if (a->supplied) {
+		a->supplied = 0;
+		sb_put (b, ",\"supplied\":true");
+		if (a->tape_no) {
+			sb_printf (b, ",\"tape\":%d", a->tape_no);
+		}
+	}
+	a->tape_no = 0;
+}
+
+/* Is the operation that has just finished to be written to the tape?
+   Not what happens inside a real CALL that is itself on the tape: a run
+   from the tape does not make that CALL, so it never gets there. */
+static int
+tape_records (const unsigned int op, const char *name)
+{
+	return tape.out && !tape.inside && tape_covers (op, name);
+}
+
+/* {"op":"..."  of an entry being recorded */
+static void
+tape_entry_begin (struct sb *b, const char *op)
+{
+	b->n = 0;
+	sb_printf (b, "{\"op\":\"%s\"", op);
+}
+
+static void
+tape_entry_end (struct sb *b, struct act *a)
+{
+	if (a->sup_fields) {
+		sb_put (b, a->sup_fields);
+		free (a->sup_fields);
+		a->sup_fields = NULL;
+	}
+	sb_put (b, "}\n");
+	tape_entry_flush ();
+	fputs (b->s, tape.out);
+	fflush (tape.out);
+}
+
+/* the value of an item as it reads and its exact bytes; null for an
+   item that is not the program's to have changed */
+static void
+tape_value (struct sb *b, cob_field *f)
+{
+	if (!f || !f->data || (f->attr->flags & COB_FLAG_CONSTANT)) {
+		sb_put (b, "null");
+		return;
+	}
+	sb_putc (b, '{');
+	fmt_value_member (b, f, 1);
+	sb_putc (b, '}');
+}
+
 /* In a copy a real file operation would disturb the original run, which
    shares the open files: the copy ends instead. */
 static void
@@ -3310,7 +3960,7 @@ cob_cobul_file_pre (cob_cobul_prog *p, cob_file *f, const int op,
 	if (g.dead || !a || !f) {
 		return 0;
 	}
-	if (pending_wanted ()) {
+	if (ext_asked (TAPE_FILE, f->select_name)) {
 		struct sb	b = { NULL, 0, 0 };
 		struct jv	*sup;
 
@@ -3318,7 +3968,8 @@ cob_cobul_file_pre (cob_cobul_prog *p, cob_file *f, const int op,
 		sb_put (&b, ",\"file\":");
 		sb_json_str (&b, f->select_name);
 		sb_printf (&b, ",\"stmt\":\"%s\"", file_ops[op]);
-		sup = pending_stop (&b, a, PEND_FILE);
+		sup = ext_result (&b, a, PEND_FILE, TAPE_FILE, f->select_name,
+				  file_ops[op]);
 		sb_free (&b);
 		if (sup) {
 			const char	*status = j_str (sup, "status");
@@ -3348,7 +3999,7 @@ cob_cobul_file_pre (cob_cobul_prog *p, cob_file *f, const int op,
 			free (rec);
 			(void)supply_fields (sup, 0);
 			cob_cobul_save_status (f, fnstatus, st);
-			a->supplied = 1;
+			ext_supplied (a, sup);
 			jv_free (sup);
 			g.supply = NULL;
 			return 1;
@@ -3398,10 +4049,35 @@ cob_cobul_file (cob_cobul_prog *p, cob_file *f, const int op,
 			sb_json_bytes (&b, record->data, record->size);
 		}
 	}
-	if (a->supplied) {
-		a->supplied = 0;
-		sb_put (&b, ",\"supplied\":true");
+	if (tape_records (TAPE_FILE, f->select_name)) {
+		struct sb	t = { NULL, 0, 0 };
+
+		tape_entry_begin (&t, "file");
+		sb_put (&t, ",\"file\":");
+		sb_json_str (&t, f->select_name);
+		sb_printf (&t, ",\"stmt\":\"%s\"", file_ops[op]);
+		ev_at (&t, a);
+		sb_put (&t, ",\"status\":");
+		if (f->file_status) {
+			sb_json_bytes (&t, f->file_status, 2);
+		} else {
+			sb_put (&t, "\"00\"");
+		}
+		if (op == COB_COBUL_OP_READ) {
+			if (f->file_status && f->file_status[0] == '0'
+			 && f->record && f->record->data) {
+				sb_put (&t, ",\"record\":");
+				sb_json_bytes (&t, f->record->data, f->record->size);
+			}
+		} else if ((op == COB_COBUL_OP_WRITE || op == COB_COBUL_OP_REWRITE)
+			&& record && record->data) {
+			sb_put (&t, ",\"written\":");
+			sb_json_bytes (&t, record->data, record->size);
+		}
+		tape_entry_end (&t, a);
+		sb_free (&t);
 	}
+	ev_supplied (&b, a);
 	ev_emit (&b, EV_EXTERNAL, K_NONE, NULL, (int)(a - acts) + 1, a->depth);
 	sb_free (&b);
 }
@@ -3414,7 +4090,7 @@ cob_cobul_accept_pre (cob_cobul_prog *p, cob_field *f, const char *source)
 	struct sb	b = { NULL, 0, 0 };
 	struct jv	*sup;
 
-	if (g.dead || !a || !f || !pending_wanted ()) {
+	if (g.dead || !a || !f || !ext_asked (TAPE_ACCEPT, source)) {
 		return 0;
 	}
 	pending_begin (&b, a, "accept");
@@ -3422,20 +4098,14 @@ cob_cobul_accept_pre (cob_cobul_prog *p, cob_field *f, const char *source)
 	sb_json_str (&b, source);
 	sb_put (&b, ",\"field\":");
 	sb_field_at (&b, p, f);
-	sup = pending_stop (&b, a, PEND_ACCEPT);
+	sup = ext_result (&b, a, PEND_ACCEPT, TAPE_ACCEPT, source, NULL);
 	sb_free (&b);
 	if (!sup) {
 		return 0;
 	}
-	if (f->data) {
-		const struct jv *v = j_get (sup, "value");
-		if (set_by_value (f, v->s, v->len)) {
-			/* not a number for a numeric item: store the text */
-			move_alnum (f, (const unsigned char *)v->s, v->len, 0);
-		}
-	}
+	supplied_value (f, sup);
 	(void)supply_fields (sup, 0);
-	a->supplied = 1;
+	ext_supplied (a, sup);
 	jv_free (sup);
 	g.supply = NULL;
 	return 1;
@@ -3462,10 +4132,19 @@ cob_cobul_accept (cob_cobul_prog *p, cob_field *f, const char *source)
 	} else {
 		sb_put (&b, "\"value\":null");
 	}
-	if (a->supplied) {
-		a->supplied = 0;
-		sb_put (&b, ",\"supplied\":true");
+	if (f && tape_records (TAPE_ACCEPT, source)) {
+		struct sb	t = { NULL, 0, 0 };
+
+		tape_entry_begin (&t, "accept");
+		sb_put (&t, ",\"source\":");
+		sb_json_str (&t, source);
+		ev_at (&t, a);
+		sb_putc (&t, ',');
+		fmt_value_member (&t, f, 1);
+		tape_entry_end (&t, a);
+		sb_free (&t);
 	}
+	ev_supplied (&b, a);
 	ev_emit (&b, EV_EXTERNAL, K_NONE, NULL, (int)(a - acts) + 1, a->depth);
 	sb_free (&b);
 }
@@ -3506,6 +4185,11 @@ cob_cobul_call_pre (cob_cobul_prog *p, const char *name, cob_field *name_field,
 		return 0;
 	}
 	call_clear (a);
+	if (a->rec_real) {
+		/* a CALL that never came back */
+		a->rec_real = 0;
+		tape.inside--;
+	}
 	if (name) {
 		a->call_name = xstrdup (name);
 	} else if (name_field && name_field->data) {
@@ -3538,7 +4222,7 @@ cob_cobul_call_pre (cob_cobul_prog *p, const char *name, cob_field *name_field,
 			a->call_before[i] = v.s;
 		}
 	}
-	if (pending_wanted ()) {
+	if (ext_asked (TAPE_CALL, a->call_name)) {
 		struct sb	b = { NULL, 0, 0 };
 		struct jv	*sup;
 
@@ -3560,8 +4244,9 @@ cob_cobul_call_pre (cob_cobul_prog *p, const char *name, cob_field *name_field,
 			sb_field_at (&b, p, a->call_fields[i]);
 		}
 		sb_putc (&b, ']');
-		sup = pending_stop (&b, a,
-				    (flags & 1) ? PEND_CALL_HANDLED : PEND_CALL);
+		sup = ext_result (&b, a,
+				  (flags & 1) ? PEND_CALL_HANDLED : PEND_CALL,
+				  TAPE_CALL, a->call_name, NULL);
 		sb_free (&b);
 		if (sup) {
 			const struct jv	*args = j_get (sup, "args");
@@ -3579,12 +4264,7 @@ cob_cobul_call_pre (cob_cobul_prog *p, const char *name, cob_field *name_field,
 				 || (f->attr->flags & COB_FLAG_CONSTANT)) {
 					continue;
 				}
-				if (v->t == J_STR || v->t == J_NUM) {
-					if (set_by_value (f, v->s, v->len)) {
-						move_alnum (f, (const unsigned char *)v->s,
-							    v->len, 0);
-					}
-				}
+				supplied_value (f, v);
 			}
 			(void)supply_fields (sup, 0);
 			a->supplied_rc = rc && rc->t == J_NUM ? atoi (rc->s) : 0;
@@ -3594,11 +4274,16 @@ cob_cobul_call_pre (cob_cobul_prog *p, const char *name, cob_field *name_field,
 					memcpy (addr, &a->supplied_rc, sizeof (int));
 				}
 			}
-			a->supplied = 1;
+			ext_supplied (a, sup);
 			jv_free (sup);
 			g.supply = NULL;
 			return failed ? 2 : 1;
 		}
+	}
+	if (tape_records (TAPE_CALL, a->call_name)) {
+		/* a real CALL: what it does inside is not recorded */
+		a->rec_real = 1;
+		tape.inside++;
 	}
 	return 0;
 }
@@ -3623,7 +4308,41 @@ cob_cobul_call_post (cob_cobul_prog *p, const int failed)
 	if (g.dead || !a || !a->call_pending) {
 		return;
 	}
+	if (a->rec_real) {
+		a->rec_real = 0;
+		tape.inside--;
+	}
+	if (tape_records (TAPE_CALL, a->call_name)) {
+		struct sb	t = { NULL, 0, 0 };
+
+		tape_entry_begin (&t, "call");
+		sb_put (&t, ",\"name\":");
+		sb_json_str (&t, a->call_name);
+		ev_loc (&t, "at", p, a->cur_para, a->call_stmt);
+		sb_put (&t, ",\"passed\":[");
+		for (i = 0; i < a->call_nargs; i++) {
+			if (i) {
+				sb_putc (&t, ',');
+			}
+			sb_put (&t, a->call_before[i]);
+		}
+		sb_put (&t, "],\"args\":[");
+		for (i = 0; i < a->call_nargs; i++) {
+			if (i) {
+				sb_putc (&t, ',');
+			}
+			tape_value (&t, a->call_fields[i]);
+		}
+		sb_printf (&t, "],\"return_code\":%d", return_code_of (p));
+		if (failed) {
+			sb_put (&t, ",\"exception\":true");
+		}
+		tape_entry_end (&t, a);
+		sb_free (&t);
+	}
 	if (a->call_entered) {
+		a->supplied = 0;
+		a->tape_no = 0;
 		call_clear (a);
 		return;
 	}
@@ -3651,10 +4370,7 @@ cob_cobul_call_post (cob_cobul_prog *p, const int failed)
 	if (failed) {
 		sb_put (&b, ",\"exception\":true");
 	}
-	if (a->supplied) {
-		a->supplied = 0;
-		sb_put (&b, ",\"supplied\":true");
-	}
+	ev_supplied (&b, a);
 	call_clear (a);
 	ev_emit (&b, EV_EXTERNAL, K_NONE, NULL, (int)(a - acts) + 1, a->depth);
 	sb_free (&b);
