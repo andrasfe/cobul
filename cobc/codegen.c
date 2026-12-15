@@ -844,10 +844,13 @@ cobul_alter_ref (const struct cb_label *lp)
 struct cobul_dec {
 	unsigned int	ref;
 	const char	*kind;
+	int		para;	/* the paragraph it is generated in, -1: none */
 };
 static struct cobul_dec		*cobul_decs = NULL;
 static int			cobul_ndecs = 0;
 static int			cobul_decs_alloc = 0;
+/* the paragraph whose code is being generated */
+static int			cobul_cur_para = -1;
 
 static int
 cobul_add_decision (const unsigned int ref, const char *kind)
@@ -859,6 +862,7 @@ cobul_add_decision (const unsigned int ref, const char *kind)
 	}
 	cobul_decs[cobul_ndecs].ref = ref;
 	cobul_decs[cobul_ndecs].kind = kind;
+	cobul_decs[cobul_ndecs].para = cobul_cur_para;
 	return cobul_ndecs++;
 }
 
@@ -9072,6 +9076,7 @@ output_label (const struct cb_label *lp)
 	if (cb_flag_cobul) {
 		const int para = cobul_para_of (lp);
 		if (para >= 0) {
+			cobul_cur_para = para;
 			output_line ("if (cobul_p.on) cob_cobul_paragraph (&cobul_p, %d);",
 				     para);
 		}
@@ -12003,6 +12008,7 @@ cobul_collect (struct cb_program *prog)
 	cobul_nbases = 0;
 	cobul_nsources = 0;
 	cobul_ndecs = 0;
+	cobul_cur_para = -1;
 	(void)cobul_source (prog->common.source_file);
 
 	cobul_scan_paras (prog);
@@ -12327,7 +12333,12 @@ cobul_write_json (struct cb_program *prog, const char *path)
 			if (COB_GET_FILE_NUM (cobul_decs[i].ref)) {
 				fprintf (fp, ",\"source\":%u",
 					 COB_GET_FILE_NUM (cobul_decs[i].ref));
-			} else {
+			}
+			/* the paragraph whose code holds the decision: for a
+			   line of a copybook too */
+			if (cobul_decs[i].para >= 0) {
+				fprintf (fp, ",\"para\":%d", cobul_decs[i].para);
+			} else if (!COB_GET_FILE_NUM (cobul_decs[i].ref)) {
 				fprintf (fp, ",\"para\":%d", cobul_para_of_line (
 					 (int)COB_GET_LINE_NUM (cobul_decs[i].ref)));
 			}

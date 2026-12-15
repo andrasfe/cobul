@@ -269,3 +269,41 @@ def test_carddemo_with_every_file_operation_supplied(cbact01c, tmp_path):
         assert blob[pos + 4:pos + 4 + size] == rec[:size]
         pos += 4 + size
     assert pos == len(blob) and len(written["VBRC-FILE"]) == 100
+
+
+def test_an_argument_is_named_by_the_item_not_its_redefinition(tmp_path):
+    """arg_fields names the item passed.  An item that REDEFINES it has
+    the same bytes and is only named when nothing else has them."""
+    src = tmp_path / "REDEF.cbl"
+    src.write_text("""\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. REDEF.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01  WS-IN.
+           05  WS-IN-A      PIC X(3).
+           05  WS-IN-B      PIC X(3).
+       01  WS-OUT REDEFINES WS-IN.
+           05  WS-OUT-A     PIC X(2).
+           05  WS-OUT-B     PIC X(4).
+       01  WS-ONE.
+           05  WS-ONLY      PIC X(5).
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           CALL 'NOWHERE' USING WS-IN WS-OUT-B WS-ONE
+           DISPLAY WS-IN-A '/' WS-IN-B
+           STOP RUN.
+""")
+    exe = build_cobul(src, tmp_path)
+    with Controller() as ctl:
+        s = start(ctl, exe, tmp_path)
+        s.stops(events=["external_pending"])
+        e = s.cont()["event"]
+        # WS-OUT-B has no item with its bytes but itself; WS-ONE's only
+        # item is the more exact name
+        assert e["arg_fields"] == ["WS-IN", "WS-OUT-B", "WS-ONLY"]
+        stop = s.supply(fields={"WS-IN-A": "abc", "WS-OUT-B": "wxyz"})
+        while stop is not None:
+            stop = s.cont()
+        out, _ = s.proc.communicate()
+    assert out == b"abw/xyz\n"

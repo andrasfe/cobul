@@ -3409,9 +3409,17 @@ sb_field_at (struct sb *b, const cob_cobul_prog *p, const cob_field *f)
 	const struct prog_rt	*rt = rt_of (p);
 	int			i;
 	int			found = -1;
+	int			pass;
 
-	if (rt && f && f->data) {
+	/* an item that REDEFINES another has the same bytes: the item
+	   itself is looked for first, a redefinition only if there is
+	   none */
+	for (pass = 0; pass < 2 && found < 0 && rt && f && f->data; pass++) {
 		for (i = 0; i < p->nfields; i++) {
+			if (pass == 0
+			 && (p->fields[i].flags & COB_COBUL_FLD_REDEFINES)) {
+				continue;
+			}
 			if (rt->ndims[i] == 0
 			 && (size_t)p->fields[i].size == f->size
 			 && field_addr (p, i, NULL) == f->data) {

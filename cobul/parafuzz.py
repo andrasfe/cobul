@@ -369,7 +369,11 @@ class Explorer:
                     if not f:
                         continue
                     if p["op"] in CLASS_TESTS:
-                        values = [("value", "0"), ("value", "A")] \
+                        # the whole item of one class: "0" alone would
+                        # be a digit followed by spaces
+                        values = [("value", "0" * f["size"]),
+                                  ("value", "A" * f["size"]),
+                                  ("value", "a" * f["size"])] \
                             if f["type"] != "numeric" \
                             else [("value", "0"), ("hex", "41" * f["size"])]
                     else:

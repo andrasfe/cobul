@@ -242,3 +242,37 @@ def test_decisions_can_be_stops(tmp_path):
         events = s.run()
         assert [e["ev"] for e in events] == \
             ["prog_enter", "decision", "decision", "decision", "prog_exit"]
+
+
+def test_a_decision_in_a_copybook_has_its_paragraph(tmp_path):
+    """The field table says which paragraph holds each decision, also
+    when the statement is on a line of a copybook."""
+    import json
+    (tmp_path / "CHECKS.cpy").write_text(
+        "           IF WS-A > 5\n"
+        "               DISPLAY 'BIG'\n"
+        "           END-IF.\n")
+    src = tmp_path / "COPYDEC.cbl"
+    src.write_text("""\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. COPYDEC.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01  WS-A             PIC 9 VALUE 7.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           IF WS-A = 0
+               DISPLAY 'ZERO'
+           END-IF
+           PERFORM CHECK-PARA
+           STOP RUN.
+       CHECK-PARA.
+           COPY CHECKS.
+""")
+    compile_prog(FORK_COBC, src, tmp_path, flags=DECISION_FLAGS,
+                 includes=[tmp_path])
+    table = json.loads((tmp_path / "COPYDEC.cobul.json").read_text())
+    names = {p["id"]: p["name"] for p in table["paragraphs"]}
+    got = [(names[d["para"]], d["line"], "source" in d)
+           for d in table["decisions"]]
+    assert got == [("MAIN-PARA", 8, False), ("CHECK-PARA", 1, True)]
