@@ -19,6 +19,7 @@ the choices made where the spec left room.
 | M7 stage 5: CICS | done |
 | Paragraph fuzzer (`parafuzz.py`), beyond the spec | done |
 | The tape: results of outbound calls from a file, beyond the spec | done |
+| Witness generator (`witgen.py`), beyond the spec | done |
 
 ## Build
 
@@ -498,19 +499,121 @@ It rests on three things the fork provides beyond the spec:
   reference that receives a value is a write, any other a read (so `ADD 1 TO
   X` is a write of X only). Line numbers are all the cross-reference keeps:
   a reference in a copybook is attributed by its line number alone. Each
-  decision also has `para`, and each FILE record `file`.
+  decision also has `para` (the paragraph whose code holds it, for a line of
+  a copybook too), and each FILE record `file`.
 - **Named operands**: a decision part has `left_field` and `right_field`
   when the operand is a data item, with its subscripts (`WS-CODE(2)`); a
-  pending `CALL` has `arg_fields`, a pending `ACCEPT` has `field`.
+  pending `CALL` has `arg_fields`, a pending `ACCEPT` has `field`. An
+  argument is named by the item itself; an item that `REDEFINES` it is named
+  only when nothing else has those bytes.
 - **`collect`** in `stops`: event types that are kept and delivered with the
   next stop (`"collected": [...]`) instead of being stops, so one `finish`
   returns every decision of the paragraph. At most 20,000 are kept;
   `collected_dropped` counts the rest.
 
+## End-to-end witnesses (`witgen.py`)
+
+`witgen.py` looks for whole runs of one program that together take every
+branch they can: witnesses. A witness is a tape (entry values and the
+results of the program's calls) and nothing else, so it replays with no
+controller. It starts from nothing: no stored inputs, no seeds.
+
+```
+cobul/witgen.py --program COACTUPC --cics --out found --seconds 1500 -- ./CICSRUN COACTUPC
+found/w0000.tape.jsonl ...     one tape per witness
+found/witnesses.jsonl          entry values, results, outcomes and paragraphs of each
+found/report.txt               coverage per paragraph, and the smallest set of
+                               witnesses that keeps it
+```
+
+How it works:
+
+1. **Fuzz a paragraph where a known run arrives** (`parafuzz.py`, copies
+   from a mark). Each kept trial is a local finding: values at the
+   paragraph's start, results of the calls inside it, the outcomes that
+   follow.
+2. **Lift the finding to the whole run.** Each value it needs at the
+   paragraph is traced back to an input of the run: an entry value, bytes of
+   the entry buffer (a communication area), or a field of an earlier call's
+   result. The trace is found by trying: give one input a value whose every
+   character is different, and see which needed field holds which of those
+   characters at the arrival.
+3. **Run the lifted inputs from the start.** Only what that run shows
+   counts. A local finding the program cannot arrive with is dropped here.
+   A run that shows something new becomes a witness: its tape is written
+   and played for real, and the real run's outcomes are the ones recorded.
+4. **Intersect.** A lift that worked is kept as a change of inputs (this
+   map field gets that value, that call answers so). Every change is tried
+   on every other witness. Branches that need several local findings in one
+   run, such as "all earlier fields valid, this one not", are reached this
+   way.
+
+What counts as new while searching is a decision outcome at a given arrival
+of its paragraph, and, for a decision that has not yet gone both ways, a
+value it had not compared before: a count of errors going from 3 to 2 is
+kept as a step towards the branch for 0.
+
+- **Outbound calls**: every `CALL` the program makes is answered from the
+  witness, whatever is called (`CICS`, a subprogram that is not there).
+- **`--entry NAME`** names a field of the main program that is an input;
+  **`--buffer NAME`** a field it passes to the program as an input buffer,
+  with `--bufsize` and `--buflen`. `--cics` sets these for `cics/CICSRUN`.
+  Which fields of the program are copies of which bytes of the buffer is
+  found by running with a pattern in it.
+- A `HANDLE` label is taken once: the result after the one that sets
+  `COBUL-HANDLE` puts it back to 0.
+
+### What it found for CardDemo's `COACTUPC`
+
+`COACTUPC` is the account update screen: 4,236 lines, 101 paragraphs, 387
+decisions, `EXEC CICS` commands and a `CALL` of the date routine `CSUTLDTC`.
+One search, from nothing, on one core (`--seconds 1500 --budget 400 --jobs
+6`):
+
+| | |
+|---|---|
+| decision outcomes taken | 665 of 774 (86%) |
+| paragraphs reached | 95 of 101 |
+| witnesses | 650 kept while searching, 155 needed for that coverage |
+| real runs that differed from the copy they were found in | 0 of 650 |
+| time | 352 outcomes after 6 s, 501 after 1 min, 654 after 5 min, 665 after 8 min; nothing new in the 10 min after |
+| work | 101,270 fuzz trials, 95,403 runs to trace inputs, 102,311 runs to combine |
+
+449 of the outcomes came from lifting one local finding, 216 from combining
+them. The 155 tapes are in `tests/corpus/witnesses/COACTUPC_witgen/` with the
+report, and `test_witgen_corpus.py` plays them back.
+
+What is not reached:
+
+- **14 outcomes are in two paragraphs nothing performs**
+  (`1230-EDIT-ALPHANUM-REQD`, `1240-EDIT-ALPHANUM-OPT`). The other four
+  paragraphs not reached are exits after the program has returned.
+- **32 are `IF WS-RETURN-MSG-OFF` taken as true**: this edit is the first
+  one to fail. Each needs every earlier field valid and one particular field
+  invalid, about 25 fields in all.
+- **30 are in `3300-SETUP-SCREEN-ATTRS`**, which marks the fields in error:
+  the same combinations.
+- **32 others**, many of them behind "no field in error at all" (`IF
+  INPUT-ERROR` false), which no witness reaches. The search gets closer one
+  valid field at a time and stops short: a valid telephone area code, for
+  one, is a value from a long list, and `VALID-GENERAL-PURP-CODE` is never
+  true.
+
+Limits of the method as built:
+
+- A value is traced to an input only when a field holds the input's
+  characters as they are. A value computed from an input is not traced.
+- The fuzzer's list of the items a paragraph uses is wrong for a paragraph
+  whose statements are in a copybook (see "Fuzzing a paragraph"): there it
+  only varies what decisions compare.
+- `FUNCTION CURRENT-DATE` and other intrinsic functions are not inputs.
+- Entry values are limited to the fields named. Working storage starts as
+  the program declares it.
+
 ## Tests
 
 ```
-cd cobul/tests && pytest -q        # about ten minutes, 1128 tests
+cd cobul/tests && pytest -q        # about ten minutes, 1134 tests
 python3 memcheck.py                # macOS: the runtime under Guard Malloc
 python3 bench.py                   # speed
 ```
@@ -527,6 +630,8 @@ python3 bench.py                   # speed
 | `test_events.py` | the events, on `tests/programs/*.cbl` |
 | `test_stage2_rerun.py` | stage 2: its three tests on 71 programs, and the rules for copies |
 | `test_parafuzz.py` | the paragraph fuzzer and the field-use lists, named operands and collected events it uses |
+| `test_witgen.py` | the witness generator: every outcome of `programs/WITDEMO.cbl` from nothing, its `READ` through three edits that pass in one run |
+| `test_witgen_corpus.py` | the 155 tapes found for `COACTUPC`: each plays back with the outcomes recorded, 665 of 774 together |
 | `test_witness_corpus.py` | Specter's witnesses from the corpus: stock against cobul on 511 inputs |
 | `test_stage5_cics.py` | stage 5: the 17 CardDemo CICS programs compile; `COSGN00C` under a controller playing CICS |
 | `test_stage4_decisions.py` | stage 4: outcomes and parts against clang's branch counts, on 76 programs |

@@ -12,6 +12,7 @@ with).
 | `carddemo/cpy/`, `cpy-bms/` | their copybooks | CardDemo `app/cpy`, `app/cpy-bms` |
 | `carddemo/data/ASCII/` | the sample data four batch programs read | CardDemo `app/data/ASCII/` |
 | `witnesses/` | Specter's mock programs and witnesses | below |
+| `witnesses/COACTUPC_witgen/` | 155 tapes `witgen.py` found for `COACTUPC` | made here, see the end |
 
 CardDemo is Amazon's, under the Apache License 2.0: `carddemo/LICENSE` and
 `carddemo/NOTICE`. Left out of `carddemo/cbl/`: `CBEXPORT`, `CBIMPORT` and
@@ -51,3 +52,19 @@ which never end.
 `test_witness_corpus.py` runs every input on the mock compiled by stock
 GnuCOBOL, by cobul and by cobul with decisions. The inputs were captured with
 `specter_witnesses.py --save-inputs`, which regenerates them from Specter.
+
+## Tapes found by witgen.py
+
+`witnesses/COACTUPC_witgen/` is different in kind: nothing in it comes from
+Specter. It holds what `cobul/witgen.py` found for CardDemo's `COACTUPC`
+starting from nothing (the main README has the numbers):
+
+- **`tapes.tar.gz`**: 155 tapes. Each is a whole run: a first line with the
+  entry values (EIB fields and the communication area), then the result of
+  every `CALL` the program makes, in order. `COBUL_TAPE` plays one.
+- **`expected.json.gz`**: for each tape, the decision outcomes its run takes
+  (decision id and outcome, as in `COACTUPC.cobul.json`), and how it was
+  found.
+- **`report.txt`**: the search's own report, coverage per paragraph.
+
+`test_witgen_corpus.py` plays every tape and compares.

@@ -144,6 +144,10 @@ class Gen:
         self.scratch = None
         if self.buffer:
             self.discover_buffer()
+        if self.scratch is None:
+            # a copy stopped inside the program, to ask what bytes a
+            # value makes in a field
+            self.scratch, _ = self.play(Witness(), until=(FIRST_BOUNDARY, 0))
 
     def close(self):
         try:
@@ -367,6 +371,8 @@ class Gen:
         key = (fid, kind, payload)
         if key not in self.enc_cache:
             ref = f"#{fid}"
+            if self.scratch is None and kind != "hex":
+                return None
             try:
                 if kind == "hex":
                     self.enc_cache[key] = bytes.fromhex(payload)
@@ -665,14 +671,19 @@ class Gen:
                 kind, payload = "value", bytes.fromhex(payload).decode("latin-1")
             part = None
             if src is ways.get("taint") and part_at is not None and sf \
-                    and sf["type"] != "numeric" and src[0] != "entry" \
-                    and (part_at > 0 or f["size"] < sf["size"]):
-                # the field is a part of the input: only that part changes
-                text = payload if kind == "value" else \
-                    bytes.fromhex(payload).decode("latin-1")
-                if f["type"] == "numeric" and text.isdigit():
-                    text = text.zfill(f["size"])
-                part = [part_at, text[:f["size"]].ljust(f["size"])]
+                    and sf["type"] != "numeric" and src[0] != "entry":
+                # the field holds the input's characters from part_at on:
+                # those characters become the bytes the field has to hold
+                data = self.encode(f["id"], kind, payload) \
+                    if not self.table.dims(f) else None
+                if data is not None:
+                    part = [part_at, data.decode("latin-1")]
+                elif part_at > 0 or f["size"] < sf["size"]:
+                    text = payload if kind == "value" else \
+                        bytes.fromhex(payload).decode("latin-1")
+                    if f["type"] == "numeric" and text.isdigit():
+                        text = text.zfill(f["size"])
+                    part = [part_at, text[:f["size"]].ljust(f["size"])]
             w = self.apply_source(w, src, kind, payload, externals,
                                   lifting=True, part=part)
             w.parents = [wit.id]

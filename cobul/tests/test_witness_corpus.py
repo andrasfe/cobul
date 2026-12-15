@@ -26,7 +26,10 @@ from common import CORPUS
 from specter_witnesses import SPECTER_FLAGS, Comparison, compile_three
 
 WITNESSES = CORPUS / "witnesses"
-PROGRAMS = sorted(p.name for p in WITNESSES.iterdir() if p.is_dir())
+# Specter's witnesses: the directories with a mock program (the tapes
+# witgen.py found have their own test, test_witgen_corpus.py)
+PROGRAMS = sorted(p.name for p in WITNESSES.iterdir()
+                  if (p / "mock.cbl").exists())
 
 # program: number of inputs, how many of them do not end
 EXPECTED = {"CBACT01C_search": (206, 0), "CBSTM03A": (35, 6),

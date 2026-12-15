@@ -417,8 +417,18 @@ class Explorer:
         for f in symbols:
             name = self.table.name_of(f)
             values = [("value", v) for v in sorted(self.literals.get(name, ()))]
-            for v in values + typed_values(f):
+            for v in values + typed_values(f) + self.borrowed(f, name):
                 yield ({**t.sets, name: v}, t.plan, f"value of {name}")
+
+    def borrowed(self, f, name, most=6) -> list[tuple]:
+        """Values other items of the same length were compared with: the
+        item may be moved to one of them before the comparison."""
+        if f["type"] == "numeric":
+            return []
+        found = sorted({v for other, values in self.literals.items()
+                        if other != name for v in values
+                        if len(v) == f["size"] and v.strip(" \x00")})
+        return [("value", v) for v in found[:most]]
 
     # ---- the search
 
