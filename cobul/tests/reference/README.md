@@ -1,7 +1,7 @@
 # Hand-written references (T3)
 
 `flow/NN_name.txt` holds the events the control-flow program
-`~/frameladder/conformance/cases/NN_name.cbl` must produce. Each list was
+`corpus/flow/NN_name.cbl` must produce. Each list was
 derived by reading the COBOL source, not by running anything, and is kept as
 the reference that cobul's trace is compared with
 (`test_t3_paragraph_order.py`).

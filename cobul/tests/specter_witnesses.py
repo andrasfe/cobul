@@ -169,7 +169,13 @@ def entered_paragraphs(trace_path: Path) -> list[str]:
 class Comparison:
     """Runs one mock data file on every build and notes differences."""
 
+    save_dir: Path | None = None     # --save-inputs: keep every data file
+
     def __init__(self, program: str, builds: dict, mock: Path, timeout: int):
+        if self.save_dir is not None:
+            self.saved = self.save_dir / program.replace(" ", "_")
+            self.saved.mkdir(parents=True, exist_ok=True)
+            shutil.copy(mock, self.saved / "mock.cbl")
         self.program = program
         self.builds = builds
         self.timeout = timeout
@@ -189,6 +195,9 @@ class Comparison:
 
     def __call__(self, dat: Path, label: str):
         self.witnesses += 1
+        if self.save_dir is not None:
+            name = re.sub(r"[^A-Za-z0-9_.-]+", "_", label.split(" ", 1)[-1])
+            shutil.copy(dat, self.saved / f"{self.witnesses:04d}_{name}.dat")
         stock = run_exe(self.builds["stock"], dat, self.timeout)
         self.stock = stock
         if stock[0] is None:
@@ -412,7 +421,7 @@ def search_with_comparison(name: str, work: Path, timeout: int,
         ast_path=moved(spec.ast_path), copybook_dirs=tuple(includes))
     profile2 = {**profile, "spec": spec2}
 
-    compare = Comparison(name, builds, mock, timeout)
+    compare = Comparison(name + " search", builds, mock, timeout)
     count = {"n": 0}
 
     def run_cobol(executable_path, mock_data_path, timeout=30):
@@ -445,6 +454,9 @@ def main(argv=None) -> int:
                     help="also run Specter's witness search on this "
                          "experiment program (CBACT01C, COSGN00C, "
                          "CBSTM03A), comparing every input it tries")
+    ap.add_argument("--save-inputs", metavar="DIR",
+                    help="keep the mock source and the data file of every "
+                         "witness under DIR/<program>/")
     ap.add_argument("--algorithms",
                     help="for --search: comma-separated (default: all six)")
     args = ap.parse_args(argv)
@@ -453,6 +465,8 @@ def main(argv=None) -> int:
         wanted = list(SPECTER_PROGRAMS) + ["CBSTM03A"]
     wanted += ["search:" + p.upper() for p in args.search]
     algorithms = tuple(args.algorithms.split(",")) if args.algorithms else None
+    if args.save_inputs:
+        Comparison.save_dir = Path(args.save_inputs)
 
     reports = []
     with tempfile.TemporaryDirectory(prefix="cobul_witness_") as tmp:

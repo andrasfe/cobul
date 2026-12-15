@@ -370,7 +370,7 @@ COB_LIBRARY_PATH=build  ./CICSRUN COSGN00C        # under a controller
 ## Tests
 
 ```
-cd cobul/tests && pytest -q        # about eight minutes, 1082 tests
+cd cobul/tests && pytest -q        # about ten minutes, 1095 tests
 python3 memcheck.py                # macOS: the runtime under Guard Malloc
 python3 bench.py                   # speed
 ```
@@ -399,8 +399,14 @@ builds.
 
 ### Specter's witnesses
 
-`specter_witnesses.py` (and `test_specter_witnesses.py`, which runs it)
-replays Specter's stored test cases. Each witness is fed, through Specter's
+The mock programs and the witnesses' input files are in
+`tests/corpus/witnesses/` (511 inputs; `corpus/README.md`), and
+`test_witness_corpus.py` runs them with nothing outside the repository.
+`specter_witnesses.py` regenerates them from Specter (`--save-inputs`), and
+`test_specter_witnesses.py` runs it against Specter's own files when Specter
+is on the machine.
+
+`specter_witnesses.py` replays Specter's stored test cases. Each witness is fed, through Specter's
 own code, to Specter's mock-instrumented program compiled by stock GnuCOBOL,
 by cobul, and by cobul with decisions. Checked for every witness: the cobul
 builds give the stock build's exit status, standard output and standard
@@ -445,8 +451,9 @@ What is run of spec section 10:
 - **Specter samples (3)**: their mock builds are compared with stock on
   Specter's witnesses and on its witness search, above.
 
-The programs of spec section 10 are read from where the spec says they are;
-`tests/common.py` names the environment variables that override the places.
+The programs of spec section 10 are in `tests/corpus/`, copied from where
+the spec says they are; `tests/common.py` names the environment variables
+that point the tests elsewhere.
 The stock compiler is `/opt/homebrew/bin/cobc` (`COBUL_STOCK_COBC`).
 
 ## Speed

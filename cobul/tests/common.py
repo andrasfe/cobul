@@ -6,7 +6,7 @@ Two compilers are compared throughout:
   Homebrew one);
 * fork: this repository's build (``COBUL_COBC``, default ``_inst/bin/cobc``).
 
-The test programs live outside the repository, at the places SPEC.md
+The test programs are in ``corpus/``, copied from the places SPEC.md
 section 10 names.  Each location can be overridden with an environment
 variable.
 """
@@ -24,12 +24,13 @@ HOME = Path.home()
 STOCK_COBC = os.environ.get("COBUL_STOCK_COBC", "/opt/homebrew/bin/cobc")
 FORK_COBC = os.environ.get("COBUL_COBC", str(REPO / "_inst" / "bin" / "cobc"))
 
-SMALL_DIR = Path(os.environ.get(
-    "COBUL_SMALL_DIR", HOME / "specter/tests/cobol_validation"))
-FLOW_DIR = Path(os.environ.get(
-    "COBUL_FLOW_DIR", HOME / "frameladder/conformance/cases"))
-CARDDEMO_DIR = Path(os.environ.get(
-    "COBUL_CARDDEMO_DIR", HOME / "aws-mainframe-modernization-carddemo/app"))
+# The programs of SPEC.md section 10 and the witnesses, kept in the
+# repository (corpus/README.md says where each came from).
+CORPUS = Path(__file__).resolve().parent / "corpus"
+
+SMALL_DIR = Path(os.environ.get("COBUL_SMALL_DIR", CORPUS / "small"))
+FLOW_DIR = Path(os.environ.get("COBUL_FLOW_DIR", CORPUS / "flow"))
+CARDDEMO_DIR = Path(os.environ.get("COBUL_CARDDEMO_DIR", CORPUS / "carddemo"))
 
 # The flags SPEC.md section 7 gives.
 BASE_FLAGS = ["-std=ibm", "-Wno-dialect", "-frelax-syntax-checks"]
