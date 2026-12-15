@@ -730,6 +730,7 @@ struct cobul_fld {
 	int			parent;
 	int			base;
 	const char		*storage;
+	const char		*file;		/* FD the record belongs to */
 	unsigned int		flags;
 };
 
@@ -11619,6 +11620,23 @@ output_cobul_operand (cb_tree x, const int id)
 	}
 }
 
+/* index in the field table of an operand that is a whole data item,
+   -1 for anything else */
+static int	cobul_field_index (const struct cb_field *);
+
+static int
+cobul_operand_field (cb_tree x)
+{
+	if (x && CB_REFERENCE_P (x)
+	 && CB_FIELD_P (CB_REFERENCE (x)->value)
+	 && CB_FIELD (CB_REFERENCE (x)->value)->level != 88
+	 && !CB_REFERENCE (x)->check
+	 && !CB_REFERENCE (x)->offset) {
+		return cobul_field_index (CB_FIELD (CB_REFERENCE (x)->value));
+	}
+	return -1;
+}
+
 static const char *
 cobul_op_name (const int op)
 {
@@ -11709,7 +11727,8 @@ output_cond_cobul (cb_tree x, const int save_flag)
 	output_cobul_operand (left, 4);
 	output (", ");
 	output_cobul_operand (right, 5);
-	output (")");
+	output (", %d, %d)", cobul_operand_field (left),
+		cobul_operand_field (right));
 }
 
 /* The condition of an IF, WHEN or UNTIL.  With -fcobul-decisions its
@@ -11900,6 +11919,8 @@ cobul_add_base (struct cb_field *f01)
 	return cobul_nbases++;
 }
 
+static const char	*cobul_cur_file = NULL;	/* FD being walked */
+
 static void
 cobul_add_fields (struct cb_program *prog, struct cb_field *f,
 		  const int parent, const char *storage, unsigned int inherit)
@@ -11934,6 +11955,7 @@ cobul_add_fields (struct cb_program *prog, struct cb_field *f,
 		cobul_flds[idx].f = f;
 		cobul_flds[idx].parent = parent;
 		cobul_flds[idx].storage = storage;
+		cobul_flds[idx].file = cobul_cur_file;
 		cobul_flds[idx].flags = flags;
 		cobul_flds[idx].base = cobul_add_base (real_field_founder (f));
 		for (v = f->validation; v; v = v->sister) {
@@ -11991,7 +12013,9 @@ cobul_collect (struct cb_program *prog)
 	for (l = prog->file_list; l; l = CB_CHAIN (l)) {
 		const struct cb_file *fl = CB_FILE (CB_VALUE (l));
 		if (fl->record) {
+			cobul_cur_file = fl->name;
 			cobul_add_fields (prog, fl->record->sister, -1, "FILE", 0);
+			cobul_cur_file = NULL;
 		}
 	}
 }
@@ -12192,6 +12216,67 @@ cobul_type_name (struct cb_field *f)
 	}
 }
 
+/* The paragraph a line of the program's own source file is in, -1
+   when it is before the first one.  Paragraphs are in source order. */
+static int
+cobul_para_of_line (const int line)
+{
+	int	i;
+	int	found = -1;
+
+	for (i = 0; i < cobul_nparas; i++) {
+		const cb_tree x = CB_TREE (cobul_paras[i].label);
+		if (cobul_source (x->source_file) != 0) {
+			continue;
+		}
+		if (x->source_line > line) {
+			break;
+		}
+		found = i;
+	}
+	return found;
+}
+
+/* ,"reads":[ids],"writes":[ids] of one paragraph: the data items its
+   statements refer to, from the compiler's cross-reference.  A
+   reference that receives a value is a write, any other a read; a
+   condition-name counts for the item it belongs to.  Line numbers are
+   all the cross-reference keeps, so a reference from a copybook line
+   with the same number is taken for one of the paragraph. */
+static void
+cobul_json_uses (FILE *fp, const int para)
+{
+	int	pass, i, j;
+
+	for (pass = 0; pass < 2; pass++) {
+		int	n = 0;
+
+		fputs (pass ? ",\"writes\":[" : ",\"reads\":[", fp);
+		for (i = 0; i < cobul_nflds; i++) {
+			const struct cb_xref_elem	*e;
+			int				hit = 0;
+
+			for (e = cobul_flds[i].f->xref.head; e && !hit; e = e->next) {
+				hit = (e->receive != 0) == pass
+				   && cobul_para_of_line (e->line) == para;
+			}
+			for (j = 0; j < cobul_ncnds && !hit; j++) {
+				if (cobul_cnds[j].parent != i) {
+					continue;
+				}
+				for (e = cobul_cnds[j].f->xref.head; e && !hit; e = e->next) {
+					hit = (e->receive != 0) == pass
+					   && cobul_para_of_line (e->line) == para;
+				}
+			}
+			if (hit) {
+				fprintf (fp, n++ ? ",%d" : "%d", i);
+			}
+		}
+		fputc (']', fp);
+	}
+}
+
 /* <program>.cobul.json: the field table of SPEC.md 6.1, and the
    paragraphs */
 static void
@@ -12230,6 +12315,7 @@ cobul_write_json (struct cb_program *prog, const char *path)
 		if (cobul_paras[i].flags & COB_COBUL_PARA_DECLARATIVE) {
 			fputs (",\"declarative\":true", fp);
 		}
+		cobul_json_uses (fp, i);
 		fputc ('}', fp);
 	}
 	if (cobul_ndecs) {
@@ -12241,6 +12327,9 @@ cobul_write_json (struct cb_program *prog, const char *path)
 			if (COB_GET_FILE_NUM (cobul_decs[i].ref)) {
 				fprintf (fp, ",\"source\":%u",
 					 COB_GET_FILE_NUM (cobul_decs[i].ref));
+			} else {
+				fprintf (fp, ",\"para\":%d", cobul_para_of_line (
+					 (int)COB_GET_LINE_NUM (cobul_decs[i].ref)));
 			}
 			fputc ('}', fp);
 		}
@@ -12272,8 +12361,12 @@ cobul_write_json (struct cb_program *prog, const char *path)
 		}
 		fputs (",\"qname\":", fp);
 		cobul_json_text (fp, q.s);
-		fprintf (fp, ",\"storage\":\"%s\",\"level\":%d,\"parent\":",
-			 cobul_flds[i].storage, f->level);
+		fprintf (fp, ",\"storage\":\"%s\"", cobul_flds[i].storage);
+		if (cobul_flds[i].file) {
+			fputs (",\"file\":", fp);
+			cobul_json_text (fp, cobul_flds[i].file);
+		}
+		fprintf (fp, ",\"level\":%d,\"parent\":", f->level);
 		if (cobul_flds[i].parent >= 0) {
 			fprintf (fp, "%d", cobul_flds[i].parent);
 		} else {

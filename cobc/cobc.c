@@ -265,6 +265,7 @@ int			cb_listing_page = 0;
 int			cb_listing_wide = 0;
 unsigned int		cb_lines_per_page = CB_MAX_LINES;
 int			cb_listing_xref = 0;
+static int		xref_asked_for = 0;	/* -Xref given (cobul collects it too) */
 #define			CB_LISTING_DATE_BUFF 26
 #define			CB_LISTING_DATE_MAX (CB_LISTING_DATE_BUFF - 1)
 char			cb_listing_date[CB_LISTING_DATE_BUFF]; /* Date/Time buffer for listing */
@@ -3639,6 +3640,7 @@ process_command_line (const int argc, char **argv)
 #else
 			/* -Xref : Generate internal listing */
 			cb_listing_xref = 1;
+			xref_asked_for = 1;
 #endif
 			break;
 
@@ -4098,6 +4100,11 @@ process_command_line (const int argc, char **argv)
 #ifdef COB_INTERNAL_XREF
 	if (cb_listing_xref && !cb_listing_outputfile) {
 		cobc_err_exit (_("%s option requires a listing file"), "-Xref");
+	}
+	/* cobul: the cross-reference is collected (not printed) to tell
+	   which data items each paragraph uses */
+	if (cb_flag_cobul) {
+		cb_listing_xref = 1;
 	}
 #endif
 
@@ -6278,7 +6285,7 @@ print_program_trailer (void)
 
 #ifdef COB_INTERNAL_XREF
 		/* Print internal cross reference if requested */
-		if (cb_listing_xref) {
+		if (xref_asked_for) {
 
 			for (p = current_program; p; p = p->next_program) {
 

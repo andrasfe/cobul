@@ -1924,7 +1924,8 @@ COB_EXPIMP int	cob_cobul_call_pre	(cob_cobul_prog *, const char *,
 COB_EXPIMP int	cob_cobul_call_rc	(cob_cobul_prog *);
 COB_EXPIMP int	cob_cobul_part		(cob_cobul_prog *, const int,
 					 const char *, const int,
-					 cob_field *, cob_field *);
+					 cob_field *, cob_field *,
+					 const int, const int);
 COB_EXPIMP int	cob_cobul_decision	(cob_cobul_prog *, const int,
 					 const unsigned int, const char *,
 					 const int);

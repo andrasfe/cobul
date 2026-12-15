@@ -183,12 +183,16 @@ def test_parts_and_operands(tmp_path):
     assert [(e["stmt"], e["at"], e["outcome"]) for e in d] == [
         ("IF", {"para": "A-MAIN", "line": 9}, False),
         ("IF", {"para": "A-MAIN", "line": 12}, True)]
+    # an operand that is a data item is named (left_field, right_field)
     assert d[0]["parts"] == [
-        {"n": 1, "op": "=", "result": True, "left": "Y", "right": "Y"},
-        {"n": 2, "op": "=", "result": False, "left": "N", "right": "Y"}]
+        {"n": 1, "op": "=", "result": True, "left": "Y",
+         "left_field": "WS-A", "right": "Y"},
+        {"n": 2, "op": "=", "result": False, "left": "N",
+         "left_field": "WS-B", "right": "Y"}]
     # OR: the second part was not evaluated, so it is not reported
     assert d[1]["parts"] == [
-        {"n": 1, "op": "=", "result": True, "left": "Y", "right": "Y"}]
+        {"n": 1, "op": "=", "result": True, "left": "Y",
+         "left_field": "WS-A", "right": "Y"}]
 
 
 def test_when_until_and_at_end(tmp_path):
@@ -212,12 +216,15 @@ def test_condition_names_and_numeric_operands(tmp_path):
     # IF WS-MODE = 2 OR 4: the abbreviated condition is two comparisons
     two = [e for e in d if e["at"]["line"] == 16][0]
     assert two["parts"] == [
-        {"n": 1, "op": "=", "result": False, "left": "0", "right": "2"},
-        {"n": 2, "op": "=", "result": False, "left": "0", "right": "4"}]
+        {"n": 1, "op": "=", "result": False, "left": "0",
+         "left_field": "WS-MODE", "right": "2"},
+        {"n": 2, "op": "=", "result": False, "left": "0",
+         "left_field": "WS-MODE", "right": "4"}]
     d = decisions_of("TYPES", tmp_path / "types")
     # IF T-FLAG-YES: an 88-level name is a comparison with its value
     assert d[0]["parts"] == [
-        {"n": 1, "op": "=", "result": False, "left": "N", "right": "Y"}]
+        {"n": 1, "op": "=", "result": False, "left": "N",
+         "left_field": "T-FLAG", "right": "Y"}]
 
 
 def test_decisions_can_be_stops(tmp_path):

@@ -192,6 +192,10 @@ static struct {
 	int		fin_by_perform;
 	/* stage 3: the result the controller supplied at a pending stop */
 	struct jv	*supply;
+	/* events kept for the next stop instead of being stops themselves */
+	unsigned int	collect_mask;
+	int		ncollected;
+	int		collect_dropped;
 	FILE		*trace;
 	int		trace_state;	/* COBUL_TRACE_STATE=changes */
 	int		fd;		/* controller socket, -1: none */
@@ -211,9 +215,12 @@ static struct {
 	size_t		rcap;
 } g = { 0, 0, 0, 0, 0,
 	0, 0, 0, 0, 0, NULL, 0, 0, 0, 0, 0, 0, 0, 0,
-	NULL, NULL, 0, -1, 0, 0, 0, 0,
+	NULL, 0, 0, 0, NULL, 0, -1, 0, 0, 0, 0,
 	EV_PROG_ENTER | EV_BOUNDARY | EV_PROG_EXIT, NULL, 0, 0, NULL,
 	NULL, 0, 0 };
+
+static struct sb	collected = { NULL, 0, 0 };	/* JSON, comma separated */
+#define COBUL_MAX_COLLECTED	20000
 
 static struct act	*acts = NULL;
 static int		nacts = 0;
@@ -1742,39 +1749,60 @@ sb_open_performs (struct sb *b, const struct act *a)
 	sb_putc (b, ']');
 }
 
+/* a list of event type names as a mask; -1 for a bad list */
+static long
+event_mask (const struct jv *ev)
+{
+	unsigned int	mask = 0;
+	int		i;
+
+	if (ev->t != J_ARR) {
+		return -1;
+	}
+	for (i = 0; i < ev->n; i++) {
+		const char *s = ev->items[i]->t == J_STR ? ev->items[i]->s : "";
+		if (!strcmp (s, "prog_enter")) {
+			mask |= EV_PROG_ENTER;
+		} else if (!strcmp (s, "boundary")) {
+			mask |= EV_BOUNDARY;
+		} else if (!strcmp (s, "prog_exit")) {
+			mask |= EV_PROG_EXIT;
+		} else if (!strcmp (s, "external")) {
+			mask |= EV_EXTERNAL;
+		} else if (!strcmp (s, "external_pending")) {
+			mask |= EV_PENDING;
+		} else if (!strcmp (s, "decision")) {
+			mask |= EV_DECISION;
+		} else {
+			return -1;
+		}
+	}
+	return (long)mask;
+}
+
 static const char *
 cmd_stops (const struct jv *cmd)
 {
 	const struct jv	*ev = j_get (cmd, "events");
+	const struct jv	*co = j_get (cmd, "collect");
 	const struct jv	*pa = j_get (cmd, "paras");
 	const struct jv	*op = j_get (cmd, "open_performs");
 	int		i;
 
 	if (ev) {
-		unsigned int	mask = 0;
-		if (ev->t != J_ARR) {
-			return "events must be a list";
+		const long mask = event_mask (ev);
+		if (mask < 0) {
+			return "events must be a list of event types";
 		}
-		for (i = 0; i < ev->n; i++) {
-			const char *s = ev->items[i]->t == J_STR
-				      ? ev->items[i]->s : "";
-			if (!strcmp (s, "prog_enter")) {
-				mask |= EV_PROG_ENTER;
-			} else if (!strcmp (s, "boundary")) {
-				mask |= EV_BOUNDARY;
-			} else if (!strcmp (s, "prog_exit")) {
-				mask |= EV_PROG_EXIT;
-			} else if (!strcmp (s, "external")) {
-				mask |= EV_EXTERNAL;
-			} else if (!strcmp (s, "external_pending")) {
-				mask |= EV_PENDING;
-			} else if (!strcmp (s, "decision")) {
-				mask |= EV_DECISION;
-			} else {
-				return "unknown event type";
-			}
+		g.stop_mask = (unsigned int)mask;
+	}
+	if (co) {
+		const long mask = event_mask (co);
+		if (mask < 0 || (mask & EV_PENDING)) {
+			return "collect must be a list of event types "
+			       "(not external_pending, which is only a stop)";
 		}
-		g.stop_mask = mask;
+		g.collect_mask = (unsigned int)mask;
 	}
 	if (pa) {
 		if (pa->t != J_ARR && pa->t != J_NULL) {
@@ -2314,6 +2342,12 @@ copy_begin (const struct jv *opts, const int mark_id, const long original)
 	g.nstops = 0;
 	g.rlen = 0;
 	g.fin_on = 0;
+	g.ncollected = 0;
+	g.collect_dropped = 0;
+	collected.n = 0;
+	if (collected.s) {
+		collected.s[0] = 0;
+	}
 	free (g.run_to);
 	g.run_to = NULL;
 	/* "changes" in a copy compares with the marked state */
@@ -2560,6 +2594,25 @@ again:
 	b.n = 0;
 	sb_printf (&b, "{\"stop\":%lu,\"event\":", ++g.nstops);
 	sb_put (&b, ev->s);
+	if (g.ncollected || g.collect_dropped) {
+		/* the events since the previous stop that were asked to be
+		   collected rather than stopped at */
+		sb_put (&b, ",\"collected\":[");
+		if (collected.s) {
+			sb_put (&b, collected.s);
+		}
+		sb_putc (&b, ']');
+		if (g.collect_dropped) {
+			sb_printf (&b, ",\"collected_dropped\":%d",
+				   g.collect_dropped);
+		}
+		collected.n = 0;
+		if (collected.s) {
+			collected.s[0] = 0;
+		}
+		g.ncollected = 0;
+		g.collect_dropped = 0;
+	}
 	sb_putc (&b, '}');
 	ctl_send_sb (&b);
 
@@ -2707,6 +2760,15 @@ ev_emit (struct sb *b, const unsigned int type, const int kind,
 		g.ls_level = level;
 		g.ls_depth = depth;
 		do_stop (b, PEND_NONE);
+	} else if (g.fd >= 0 && (g.collect_mask & type)) {
+		if (g.ncollected >= COBUL_MAX_COLLECTED) {
+			g.collect_dropped++;
+		} else {
+			if (g.ncollected++) {
+				sb_putc (&collected, ',');
+			}
+			sb_put (&collected, b->s);
+		}
 	}
 }
 
@@ -3141,6 +3203,37 @@ ev_at (struct sb *b, const struct act *a)
 	ev_loc (b, "at", a->p, a->cur_para, a->p->stmt);
 }
 
+/* The data item of program p that occupies exactly these bytes, as a
+   JSON string, or null.  Used to tell a controller which variable a
+   CALL argument or an ACCEPT target is.  Items in tables are not
+   looked for. */
+static void
+sb_field_at (struct sb *b, const cob_cobul_prog *p, const cob_field *f)
+{
+	const struct prog_rt	*rt = rt_of (p);
+	int			i;
+	int			found = -1;
+
+	if (rt && f && f->data) {
+		for (i = 0; i < p->nfields; i++) {
+			if (rt->ndims[i] == 0
+			 && (size_t)p->fields[i].size == f->size
+			 && field_addr (p, i, NULL) == f->data) {
+				found = i;
+				/* of a group and its only item, the item */
+				if (!(p->fields[i].flags & COB_COBUL_FLD_GROUP)) {
+					break;
+				}
+			}
+		}
+	}
+	if (found < 0) {
+		sb_put (b, "null");
+	} else {
+		sb_json_str (b, p->fields[found].name);
+	}
+}
+
 /* Is the controller to be asked before external operations? */
 static int
 pending_wanted (void)
@@ -3327,6 +3420,8 @@ cob_cobul_accept_pre (cob_cobul_prog *p, cob_field *f, const char *source)
 	pending_begin (&b, a, "accept");
 	sb_put (&b, ",\"source\":");
 	sb_json_str (&b, source);
+	sb_put (&b, ",\"field\":");
+	sb_field_at (&b, p, f);
 	sup = pending_stop (&b, a, PEND_ACCEPT);
 	sb_free (&b);
 	if (!sup) {
@@ -3456,6 +3551,13 @@ cob_cobul_call_pre (cob_cobul_prog *p, const char *name, cob_field *name_field,
 				sb_putc (&b, ',');
 			}
 			sb_put (&b, a->call_before[i]);
+		}
+		sb_put (&b, "],\"arg_fields\":[");
+		for (i = 0; i < a->call_nargs; i++) {
+			if (i) {
+				sb_putc (&b, ',');
+			}
+			sb_field_at (&b, p, a->call_fields[i]);
 		}
 		sb_putc (&b, ']');
 		sup = pending_stop (&b, a,
@@ -3593,10 +3695,51 @@ part_op_name (const char *op)
 /* One part of a condition has been evaluated: a comparison, or a test
    such as IS NUMERIC.  n numbers the parts of the condition from 1, in
    source order; left and right are the operands when they are data
-   items or literals.  Returns result. */
+   items or literals, left_id and right_id their indexes in the field
+   table when they are data items (-1 otherwise).  Returns result. */
+/* ,"key":"NAME(2,1)": the data item an operand is, with the
+   subscripts worked out from where its bytes are */
+static void
+part_field_name (struct sb *b, const char *key, const cob_cobul_prog *p,
+		 const int idx, const cob_field *f)
+{
+	const struct prog_rt	*rt = rt_of (p);
+	const unsigned char	*first;
+	int			subs[COBUL_MAX_DIMS];
+	int			ones[COBUL_MAX_DIMS];
+	long			off;
+	int			i;
+
+	if (!rt || idx < 0 || idx >= p->nfields || !f || !f->data) {
+		return;
+	}
+	for (i = 0; i < COBUL_MAX_DIMS; i++) {
+		ones[i] = 1;
+	}
+	first = field_addr (p, idx, ones);
+	if (!first) {
+		return;
+	}
+	off = (long)(f->data - first);
+	for (i = 0; i < rt->ndims[idx]; i++) {
+		const cob_cobul_field *d = &p->fields[rt->dims[idx][i]];
+		if (off < 0 || d->size <= 0 || off / d->size >= d->occurs) {
+			return;		/* not inside the table: leave it out */
+		}
+		subs[i] = (int)(off / d->size) + 1;
+		off %= d->size;
+	}
+	if (off != 0) {
+		return;
+	}
+	sb_printf (b, ",\"%s\":", key);
+	sb_field_name (b, p, idx, subs, rt->ndims[idx]);
+}
+
 int
 cob_cobul_part (cob_cobul_prog *p, const int n, const char *op,
-		const int result, cob_field *left, cob_field *right)
+		const int result, cob_field *left, cob_field *right,
+		const int left_id, const int right_id)
 {
 	if (!p->on || g.dead) {
 		return result;
@@ -3610,10 +3753,12 @@ cob_cobul_part (cob_cobul_prog *p, const int n, const char *op,
 	if (left) {
 		sb_put (&dec_parts, ",\"left\":");
 		(void)fmt_value (&dec_parts, left);
+		part_field_name (&dec_parts, "left_field", p, left_id, left);
 	}
 	if (right) {
 		sb_put (&dec_parts, ",\"right\":");
 		(void)fmt_value (&dec_parts, right);
+		part_field_name (&dec_parts, "right_field", p, right_id, right);
 	}
 	sb_putc (&dec_parts, '}');
 	return result;
