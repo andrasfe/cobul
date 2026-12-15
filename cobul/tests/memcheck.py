@@ -125,6 +125,35 @@ def main():
             s.run()
             check("controller FLOW with copies", s.wait())
 
+            # a copy told everything in the message that starts it
+            s = start(ctl, exes["CALLS"], d)
+            m = s.mark()
+            for results in ([{"name": "CALLEE", "args": [None, "042"],
+                              "return_code": 7}],
+                            [{"name": "OTHER", "line": 1}, {}, {}, {}],
+                            []):
+                c = s.rerun(m, then=[
+                    {"cmd": "stops", "events": [], "args": 3,
+                     "collect": ["external", "prog_enter", "decision"],
+                     "quiet": {"CALLS": [0, 1, 500], "NOSUCH": []}},
+                    {"cmd": "set", "name": "WS-TEXT", "value": "x" * 300},
+                    {"cmd": "set", "name": "NO-SUCH", "value": "1"},
+                    {"cmd": "mark"}, {"cmd": "bogus"}, {},
+                    {"cmd": "answers", "calls": "CALLEE,!X*",
+                     "results": results,
+                     "otherwise": {"args": [None, "009"]}},
+                    {"cmd": "continue"}, {"cmd": "set", "name": "A"}])
+                c._next_stop()
+                c.answers(off=True)
+                c.drop()
+            c = s.rerun(m, then=[])
+            c._next_stop()
+            c.drop(wait=False)
+            s.stops(quiet={})
+            s.drop(m)
+            s.run()
+            check("controller CALLS, copies with commands", s.wait())
+
             # supplied results
             s = start(ctl, exes["FILES"], d)
             s.stops(events=["external_pending", "external", "decision"])

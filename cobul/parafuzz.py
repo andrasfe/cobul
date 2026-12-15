@@ -299,6 +299,8 @@ class Trial:
 class Explorer:
     """Trials from one mark, for one arrival at one paragraph."""
 
+    want_changes = True     # ask each trial what it changed (for the record)
+
     def __init__(self, session: Session, mark: int, table: Table, para: str,
                  *, budget, timeout, max_events, supply_calls, rng,
                  threads=1, pool=None):
@@ -334,18 +336,21 @@ class Explorer:
             return {}
         return None                     # let it happen
 
-    def apply_sets(self, copy: Session, sets: dict, t: Trial):
-        """Give the copy the values of a trial."""
+    def set_commands(self, sets: dict) -> list[tuple]:
+        """The values of a trial as commands for the copy: (what it is
+        for, command)."""
+        out = []
         for name, (kind, value) in sets.items():
-            try:
-                if kind == "cond":
-                    copy.set(value, True)
-                elif kind == "hex":
-                    copy.set(self.table.ref_of(name), hex=value)
-                else:
-                    copy.set(self.table.ref_of(name), value)
-            except CobulError as exc:
-                t.refused.append(f"{name}: {exc}")
+            if kind == "cond":
+                cmd = {"cmd": "set", "name": value, "value": True}
+            elif kind == "hex":
+                cmd = {"cmd": "set", "name": self.table.ref_of(name),
+                       "hex": value}
+            else:
+                cmd = {"cmd": "set", "name": self.table.ref_of(name),
+                       "value": value}
+            out.append((name, cmd))
+        return out
 
     def run(self, sets: dict, plan: dict, why="", focus=None) -> Trial:
         return self.run_many([(sets, plan, why, focus)])[0]
@@ -370,13 +375,19 @@ class Explorer:
         t = Trial(dict(sets), dict(plan))
         t.why = why
         t.focus = focus
-        copy = self.s.rerun(self.mark, max_events=self.max_events)
+        # the copy is told all of it in the one message that starts it:
+        # where to stop, the values, and to run the paragraph to its end
+        todo = self.set_commands(sets)
+        copy = self.s.rerun(self.mark, max_events=self.max_events, then=[
+            {"cmd": "stops", "events": ["external_pending"],
+             "collect": ["decision", "external", "boundary"], "quiet": {}},
+            *(cmd for _, cmd in todo), {"cmd": "finish"}])
         copy.conn.settimeout(self.timeout)
         try:
-            copy.cmd("stops", events=["external_pending"],
-                     collect=["decision", "external", "boundary"])
-            self.apply_sets(copy, sets, t)
-            stop = copy.finish()
+            stop = copy._next_stop()
+            for err in (stop or {}).get("script_errors", []):
+                if 1 <= err["cmd"] <= len(todo):
+                    t.refused.append(f"{todo[err['cmd'] - 1][0]}: {err['error']}")
             collected = []
             slot = 0
             while stop is not None:
@@ -418,8 +429,9 @@ class Explorer:
                     t.end = {"kind": e["kind"], "next": e["to"]["para"],
                              "line": e["to"]["line"]}
                     t.ok = True
-                t.changes = {f["name"]: f["value"] for f in copy.changes()}
-                copy.drop()
+                if self.want_changes:
+                    t.changes = {f["name"]: f["value"] for f in copy.changes()}
+                copy.drop(wait=False)
         except (socket.timeout, TimeoutError):
             # a loop with no paragraph boundary makes no events to limit
             t.end = {"kind": "timeout"}

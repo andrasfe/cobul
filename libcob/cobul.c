@@ -162,6 +162,18 @@ struct prog_rt {
 	int		active;		/* times on the act stack */
 	unsigned char	*ndims;				/* per field */
 	int		(*dims)[COBUL_MAX_DIMS];	/* fields with OCCURS */
+	/* "stops" quiet: decisions reported without their parts */
+	int		quiet_gen;
+	const struct quiet	*quiet;
+};
+
+/* The decisions of one program that the controller wants without the
+   values they compared ("quiet" of "stops") */
+struct quiet {
+	struct quiet	*next;
+	char		*prog;
+	unsigned char	*ids;
+	int		n;
 };
 
 /* JSON value, as parsed from a controller command */
@@ -222,6 +234,14 @@ static struct {
 	char		*rbuf;
 	size_t		rlen;
 	size_t		rcap;
+	/* "then" of the rerun that started this copy: commands it does by
+	   itself, without a reply to each */
+	struct jv	*script;
+	int		script_pos;
+	struct quiet	*quiets;
+	int		quiet_gen;
+	/* "stops" args: the longest argument value that is reported */
+	size_t		args_max;
 } g = { 0, 0, 0, 0, 0,
 	0, 0, 0, 0, 0, NULL, 0, 0, 0, 0, 0, 0, 0, 0,
 	NULL, 0, 0, 0, NULL, 0, -1, 0, 0, 0, 0,
@@ -242,7 +262,13 @@ static struct {
 	char		**calls;	/* COBUL_TAPE_CALLS: names, '*' allowed */
 	int		ncalls;
 	int		inside;		/* real CALLs under way that it records */
-} tape = { 0, NULL, 0, 0, NULL, NULL, 0, NULL, 0, 0 };
+	int		lenient;	/* "answers": an entry that does not fit,
+					   or none left, is the result below */
+	char		*otherwise;
+} tape = { 0, NULL, 0, 0, NULL, NULL, 0, NULL, 0, 0, 0, NULL };
+
+/* what went wrong in the commands of "then", for the next stop */
+static struct sb	script_errors = { NULL, 0, 0 };
 
 /* the entry values the controller set, for the tape being written */
 static struct sb	tape_sets = { NULL, 0, 0 };
@@ -932,6 +958,14 @@ fmt_value (struct sb *b, cob_field *f)
 		mpz_clear (d.value);
 	}
 	return 1;
+}
+
+/* Is an argument's value too long to be reported ("args" of "stops")?
+   Never for the trace file, which has everything. */
+static int
+arg_left_out (const cob_field *f)
+{
+	return g.args_max && f && f->size > g.args_max && !g.trace;
 }
 
 /* "value":...[,"valid":false][,"hex":"..."] */
@@ -1827,6 +1861,7 @@ cmd_stops (const struct jv *cmd)
 	const struct jv	*co = j_get (cmd, "collect");
 	const struct jv	*pa = j_get (cmd, "paras");
 	const struct jv	*op = j_get (cmd, "open_performs");
+	const struct jv	*qu = j_get (cmd, "quiet");
 	int		i;
 
 	if (ev) {
@@ -1866,6 +1901,59 @@ cmd_stops (const struct jv *cmd)
 	}
 	if (op) {
 		g.open_performs = op->t == J_BOOL && op->b;
+	}
+	if (j_get (cmd, "args")) {
+		/* argument values longer than this many bytes are left out
+		   of the events (null); 0 or null: all are reported */
+		const struct jv *am = j_get (cmd, "args");
+		if (am->t != J_NUM && am->t != J_NULL) {
+			return "args must be a number of bytes";
+		}
+		g.args_max = am->t == J_NUM && atol (am->s) > 0
+			   ? (size_t)atol (am->s) : 0;
+	}
+	if (qu) {
+		/* {"PROGRAM": [decision ids]}: those decisions are reported
+		   without their parts.  Replaces what was asked before. */
+		if (qu->t != J_OBJ && qu->t != J_NULL) {
+			return "quiet must be an object: program -> decision ids";
+		}
+		while (g.quiets) {
+			struct quiet *q = g.quiets;
+			g.quiets = q->next;
+			free (q->prog);
+			free (q->ids);
+			free (q);
+		}
+		g.quiet_gen++;
+		for (i = 0; qu->t == J_OBJ && i < qu->n; i++) {
+			const struct jv	*ids = qu->items[i];
+			struct quiet	*q;
+			int		j;
+
+			if (ids->t != J_ARR) {
+				return "quiet: each program has a list of ids";
+			}
+			q = xmalloc (sizeof (struct quiet));
+			q->prog = xstrdup (qu->keys[i]);
+			q->n = 0;
+			for (j = 0; j < ids->n; j++) {
+				if (ids->items[j]->t == J_NUM
+				 && atoi (ids->items[j]->s) >= q->n) {
+					q->n = atoi (ids->items[j]->s) + 1;
+				}
+			}
+			q->ids = xmalloc ((size_t)q->n + 1);
+			memset (q->ids, 0, (size_t)q->n + 1);
+			for (j = 0; j < ids->n; j++) {
+				if (ids->items[j]->t == J_NUM
+				 && atoi (ids->items[j]->s) >= 0) {
+					q->ids[atoi (ids->items[j]->s)] = 1;
+				}
+			}
+			q->next = g.quiets;
+			g.quiets = q;
+		}
 	}
 	return NULL;
 }
@@ -2417,6 +2505,48 @@ fd_read_line (const int fd, struct sb *b)
 	}
 }
 
+/* The same for a process that reads lines from one descriptor only
+   (a mark, waiting to be asked for copies): in pieces, not a byte at a
+   time.  A request for a copy can carry all the copy is to do. */
+static int
+fd_read_line_buffered (const int fd, struct sb *b)
+{
+	static char	buf[65536];
+	static size_t	have = 0;
+	static size_t	at = 0;
+
+	b->n = 0;
+	sb_need (b, 1);
+	b->s[0] = 0;
+	for (;;) {
+		if (at < have) {
+			const char	*nl = memchr (buf + at, '\n', have - at);
+			const size_t	n = nl ? (size_t)(nl - (buf + at)) : have - at;
+
+			sb_need (b, n);
+			memcpy (b->s + b->n, buf + at, n);
+			b->n += n;
+			b->s[b->n] = 0;
+			at += n;
+			if (nl) {
+				at++;
+				return 1;
+			}
+		}
+		{
+			const ssize_t	n = read (fd, buf, sizeof (buf));
+			if (n < 0 && errno == EINTR) {
+				continue;
+			}
+			if (n <= 0) {
+				return 0;
+			}
+			have = (size_t)n;
+			at = 0;
+		}
+	}
+}
+
 static void
 fd_write_all (const int fd, const char *s, size_t len)
 {
@@ -2493,6 +2623,18 @@ copy_begin (const struct jv *opts, const int mark_id, const long original)
 	}
 	free (g.run_to);
 	g.run_to = NULL;
+	/* commands the copy is to do by itself: its own, parsed again,
+	   because opts is freed */
+	jv_free (g.script);
+	g.script = NULL;
+	g.script_pos = 0;
+	script_errors.n = 0;
+	if (j_get (opts, "then") && j_get (opts, "then")->t == J_ARR) {
+		struct sb	text = { NULL, 0, 0 };
+		sb_jv (&text, j_get (opts, "then"));
+		g.script = j_parse (text.s);
+		sb_free (&text);
+	}
 	/* "changes" in a copy compares with the marked state */
 	for (rt = progs; rt; rt = rt->next) {
 		int	i;
@@ -2562,7 +2704,7 @@ cmd_mark (struct sb *reply)
 			pid_t	cpid;
 			char	num[32];
 
-			if (!fd_read_line (sv[1], &line)) {
+			if (!fd_read_line_buffered (sv[1], &line)) {
 				_exit (0);	/* dropped, or the run ended */
 			}
 			cpid = fork ();
@@ -2736,6 +2878,88 @@ check_supply (const struct jv *cmd, const int pending)
 	}
 }
 
+/* A command of a copy's own list went wrong: told with the next stop */
+static void
+script_error (const char *msg)
+{
+	if (script_errors.n) {
+		sb_putc (&script_errors, ',');
+	}
+	sb_printf (&script_errors, "{\"cmd\":%d,\"error\":", g.script_pos - 1);
+	sb_json_str (&script_errors, msg);
+	sb_putc (&script_errors, '}');
+}
+
+static void	tape_set_calls (const char *s);
+
+/* "answers": the results of the CALLs to come, in order, kept by the
+   program itself so that it need not stop and ask for each.
+     results    one per CALL, as "supply" takes them; "name" and "line",
+                when given, say which CALL it is for
+     calls      which CALLs are answered, as COBUL_TAPE_CALLS has it
+     otherwise  the result of a CALL whose entry is for another CALL,
+                and of every CALL after the last entry (default: {})
+   {"off":true} ends it. */
+static const char *
+cmd_answers (const struct jv *cmd)
+{
+	const struct jv	*res = j_get (cmd, "results");
+	const struct jv	*oth = j_get (cmd, "otherwise");
+	const char	*calls = j_str (cmd, "calls");
+	int		i;
+
+	if (!j_bool (cmd, "off") && (!res || res->t != J_ARR)) {
+		return "answers needs results: a list, or off: true";
+	}
+	if (oth && oth->t != J_OBJ) {
+		return "otherwise must be an object";
+	}
+	for (i = 0; res && i < res->n; i++) {
+		if (res->items[i]->t != J_OBJ) {
+			return "each result must be an object";
+		}
+	}
+	for (i = tape.pos; i < tape.n; i++) {
+		jv_free (tape.items[i]);
+	}
+	free (tape.items);
+	tape.items = NULL;
+	tape.n = 0;
+	tape.pos = 0;
+	for (i = 0; i < tape.ncalls; i++) {
+		free (tape.calls[i]);
+	}
+	free (tape.calls);
+	tape.calls = NULL;
+	tape.ncalls = 0;
+	free (tape.otherwise);
+	tape.otherwise = NULL;
+	tape.on = 0;
+	tape.lenient = 0;
+	if (j_bool (cmd, "off")) {
+		return NULL;
+	}
+	tape.items = xmalloc (sizeof (struct jv *) * (size_t)(res->n + 1));
+	for (i = 0; i < res->n; i++) {
+		struct sb	text = { NULL, 0, 0 };
+		sb_jv (&text, res->items[i]);
+		tape.items[tape.n++] = j_parse (text.s);
+		sb_free (&text);
+	}
+	if (oth) {
+		struct sb	text = { NULL, 0, 0 };
+		sb_jv (&text, oth);
+		tape.otherwise = text.s;
+	}
+	if (calls) {
+		tape_set_calls (calls);
+	}
+	tape.ops = TAPE_CALL;
+	tape.on = 1;
+	tape.lenient = 1;
+	return NULL;
+}
+
 /* pending: PEND_xxx when this is the stop before an external operation.
    Such a stop does not end a run_to or finish that is under way. */
 static void
@@ -2750,9 +2974,21 @@ do_stop (const struct sb *ev, const int pending)
 	}
 	flush_all ();
 again:
+	if (g.script && g.script_pos < g.script->n) {
+		/* a copy started with commands to do: it says nothing of
+		   this stop, the controller hears of the next one */
+		goto commands;
+	}
 	b.n = 0;
 	sb_printf (&b, "{\"stop\":%lu,\"event\":", ++g.nstops);
 	sb_put (&b, ev->s);
+	if (script_errors.n) {
+		sb_put (&b, ",\"script_errors\":[");
+		sb_put (&b, script_errors.s);
+		sb_putc (&b, ']');
+		script_errors.n = 0;
+		script_errors.s[0] = 0;
+	}
 	if (g.ncollected || g.collect_dropped) {
 		/* the events since the previous stop that were asked to be
 		   collected rather than stopped at */
@@ -2775,22 +3011,41 @@ again:
 	sb_putc (&b, '}');
 	ctl_send_sb (&b);
 
+commands:
 	for (;;) {
-		char		*line = ctl_readline ();
-		struct jv	*cmd = j_parse (line);
-		const char	*name = j_str (cmd, "cmd");
+		/* the next command: of the copy's own list while that
+		   lasts (no reply is sent for those), then the controller's */
+		const int	own = g.script && g.script_pos < g.script->n;
+		char		*line = own ? NULL : ctl_readline ();
+		struct jv	*cmd;
+		const char	*name;
 		const char	*err = NULL;
 		int		resume = 0;
 
+		if (own) {
+			cmd = g.script->items[g.script_pos];
+			g.script->items[g.script_pos++] = NULL;
+		} else {
+			cmd = j_parse (line);
+		}
+		name = j_str (cmd, "cmd");
 		if (!cmd || cmd->t != J_OBJ || !name) {
 			jv_free (cmd);
+			if (own) {
+				script_error ("not a command");
+				continue;
+			}
 #ifdef	COBUL_HAVE_SOCKET
 			ctl_lost ("message from the controller cannot be parsed");
 #endif
 			break;
 		}
 		reply_ok (&b, cmd);
-		if (!strcmp (name, "continue")) {
+		if (own && (!strcmp (name, "supply") || !strcmp (name, "mark")
+			 || !strcmp (name, "rerun") || !strcmp (name, "drop")
+			 || !strcmp (name, "kill"))) {
+			err = "not a command a copy can be started with";
+		} else if (!strcmp (name, "continue")) {
 			resume = 1;
 		} else if (!strcmp (name, "supply")) {
 			err = check_supply (cmd, pending);
@@ -2849,6 +3104,8 @@ again:
 			}
 		} else if (!strcmp (name, "stops")) {
 			err = cmd_stops (cmd);
+		} else if (!strcmp (name, "answers")) {
+			err = cmd_answers (cmd);
 		} else if (!strcmp (name, "get")) {
 			err = cmd_get (cmd, &b);
 		} else if (!strcmp (name, "set")) {
@@ -2878,6 +3135,22 @@ again:
 			cobul_end_run (COBUL_EXIT_CTL, "killed");
 		} else {
 			err = "unknown command";
+		}
+		if (own) {
+			if (err) {
+				script_error (err);
+			}
+			jv_free (cmd);
+			if (resume) {
+				/* the list ends with the command that resumes */
+				g.script_pos = g.script->n;
+				break;
+			}
+			if (g.script_pos >= g.script->n) {
+				/* nothing resumed: this stop after all */
+				goto again;
+			}
+			continue;
 		}
 		if (err) {
 			reply_err (&b, cmd, err);
@@ -3020,6 +3293,8 @@ cob_cobul_register (cob_cobul_prog *p)
 	}
 	rt = xmalloc (sizeof (struct prog_rt));
 	rt->p = p;
+	rt->quiet_gen = 0;
+	rt->quiet = NULL;
 	rt->ndims = xmalloc ((size_t)p->nfields + 1);
 	rt->dims = xmalloc (sizeof (int[COBUL_MAX_DIMS]) * (size_t)(p->nfields + 1));
 	for (i = 0; i < p->nfields; i++) {
@@ -3150,6 +3425,8 @@ cob_cobul_enter (cob_cobul_prog *p, const int para)
 			field_cob (p, idx, field_addr (p, idx, NULL), &f);
 			if (!f.data) {
 				sb_put (&b, "\"value\":null,\"available\":false");
+			} else if (arg_left_out (&f)) {
+				sb_put (&b, "\"value\":null,\"left_out\":true");
 			} else {
 				fmt_value_member (&b, &f, 0);
 			}
@@ -3797,6 +4074,31 @@ ext_result (struct sb *b, struct act *a, const int pend,
 	const char	*opname = op == TAPE_CALL ? "call"
 				: op == TAPE_FILE ? "file" : "accept";
 
+	if (tape.on && tape.lenient && tape_covers (op, name)) {
+		/* "answers": the entry for this CALL when it is for this
+		   CALL, otherwise the stand-in */
+		struct jv	*e = tape.pos < tape.n ? tape.items[tape.pos] : NULL;
+		const struct jv	*line = e ? j_get (e, "line") : NULL;
+
+		if (e) {
+			tape.items[tape.pos] = NULL;
+		}
+		tape.pos++;
+		a->tape_no = tape.pos;
+		if (e && (!j_str (e, "name") || !strcmp (j_str (e, "name"), name))
+		 && (!line || line->t != J_NUM
+		  || (unsigned int)atol (line->s) == COB_GET_LINE_NUM (a->p->stmt))
+		 && !check_supply (e, pend)) {
+			return e;
+		}
+		jv_free (e);
+		e = j_parse (tape.otherwise ? tape.otherwise : "{}");
+		if (e && !check_supply (e, pend)) {
+			return e;
+		}
+		jv_free (e);
+		return j_parse ("{}");
+	}
 	if (tape.on && tape_covers (op, name)) {
 		if (tape.pos < tape.n) {
 			struct jv	*e = tape.items[tape.pos];
@@ -4222,7 +4524,7 @@ cob_cobul_call_pre (cob_cobul_prog *p, const char *name, cob_field *name_field,
 		for (i = 0; i < nargs; i++) {
 			struct sb	v = { NULL, 0, 0 };
 			a->call_fields[i] = params[i];
-			if (params[i]) {
+			if (params[i] && !arg_left_out (params[i])) {
 				(void)fmt_value (&v, params[i]);
 			} else {
 				sb_put (&v, "null");
@@ -4367,12 +4669,20 @@ cob_cobul_call_post (cob_cobul_prog *p, const int failed)
 		sb_put (&b, "{\"before\":");
 		sb_put (&b, a->call_before[i]);
 		sb_put (&b, ",\"after\":");
-		if (a->call_fields[i]) {
+		if (a->call_fields[i] && !arg_left_out (a->call_fields[i])) {
 			(void)fmt_value (&b, a->call_fields[i]);
 		} else {
 			sb_put (&b, "null");
 		}
 		sb_putc (&b, '}');
+	}
+	/* which data items the arguments are, as the pending stop says */
+	sb_put (&b, "],\"arg_fields\":[");
+	for (i = 0; i < a->call_nargs; i++) {
+		if (i) {
+			sb_putc (&b, ',');
+		}
+		sb_field_at (&b, p, a->call_fields[i]);
 	}
 	sb_printf (&b, "],\"return_code\":%d", return_code_of (p));
 	if (failed) {
@@ -4530,6 +4840,25 @@ cob_cobul_decision (cob_cobul_prog *p, const int id, const unsigned int stmt,
 	sb_printf (&b, ",\"id\":%d,\"stmt\":\"%s\"", id, kind);
 	ev_loc (&b, "at", p, a->cur_para, stmt);
 	sb_printf (&b, ",\"outcome\":%s", outcome ? "true" : "false");
+	if (g.quiets || rt_of (p)->quiet_gen != g.quiet_gen) {
+		struct prog_rt	*rt = rt_of (p);
+
+		if (rt->quiet_gen != g.quiet_gen) {
+			const struct quiet *q;
+			rt->quiet = NULL;
+			for (q = g.quiets; q; q = q->next) {
+				if (!strcmp (q->prog, p->prog_id)) {
+					rt->quiet = q;
+				}
+			}
+			rt->quiet_gen = g.quiet_gen;
+		}
+		/* the trace file always has the whole event */
+		if (rt->quiet && id >= 0 && id < rt->quiet->n
+		 && rt->quiet->ids[id] && !g.trace) {
+			dec_nparts = 0;
+		}
+	}
 	if (dec_nparts) {
 		sb_put (&b, ",\"parts\":[");
 		sb_put (&b, dec_parts.s);

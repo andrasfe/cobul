@@ -64,6 +64,7 @@ ARRIVALS = 8                 # arrivals from one place that are told apart
 WAYS = 6                     # trials tried for one outcome a paragraph shows
 VARIANTS = 1                 # other values kept for a finding that was lifted
 VALUES = 24                  # compared values kept per operand of a decision
+ARGS = 256                   # longest argument value a run reports
 
 
 class Witness:
@@ -112,8 +113,9 @@ def _worker_init(args):
 def _worker_play(task):
     """A whole run of a witness, and what it showed."""
     entry, results, closed = task
-    _, run = _WORKER.play(Witness(entry, results))
-    return _WORKER.digest(run, set(closed))
+    closed = set(closed)
+    _, run = _WORKER.play(Witness(entry, results), closed=closed)
+    return _WORKER.digest(run, closed)
 
 
 def _worker_values(task):
@@ -243,6 +245,8 @@ class Gen:
         and its leading literal arguments (the command text)."""
         words = []
         for a, f in zip(e.get("args", []), e.get("arg_fields", [])):
+            if isinstance(a, dict):         # the event after the call
+                a = a.get("before")
             if f is not None or not isinstance(a, str):
                 break
             words.append(a)
@@ -262,64 +266,91 @@ class Gen:
     def shut(self, c):
         try:
             if not c.ended:
-                c.drop()
+                c.drop(wait=False)
         except (CobulError, OSError, socket.timeout):
             pass
         c.close()
 
-    def play(self, wit, until=None):
+    @staticmethod
+    def same_call(cmd, text):
+        """Is a result recorded for the call `cmd` for the call `text`?
+        Told by the line and the name: what the runtime goes by too."""
+        return cmd is None or cmd.split(" ")[0] == text.split(" ")[0]
+
+    def answers(self, wit):
+        """The witness's results as the program takes them by itself
+        ("answers"): each with the line and name of the CALL it is for.
+        A HANDLE label is taken once: the result after one that sets it
+        puts it back."""
+        out, jumped = [], False
+        for r in wit.results:
+            e = {a: v for a, v in r.items() if a[0] != "_"}
+            if jumped and HANDLE not in e.get("fields", {}):
+                e["fields"] = {**e.get("fields", {}), HANDLE: "0"}
+            jumped = str(e.get("fields", {}).get(HANDLE, "0")) != "0"
+            if r.get("_cmd"):
+                line, _, rest = r["_cmd"].partition(":")
+                e["line"], e["name"] = int(line), rest.split(" ")[0]
+            out.append(e)
+        return out
+
+    def externals_of(self, wit, events):
+        """What each outbound CALL of a run was answered with, from the
+        events: the same rule the runtime applied."""
+        out, jumped = [], False
+        given = self.answers(wit)
+        for e in events:
+            if e["ev"] != "external" or not self.is_outbound(e):
+                continue
+            k = len(out)
+            text = self.cmd_text(e)
+            if k < len(given) and self.same_call(wit.results[k].get("_cmd"), text):
+                result = {a: v for a, v in given[k].items()
+                          if a not in ("line", "name")}
+            else:
+                result = {"fields": {HANDLE: "0"}} if jumped else {}
+            jumped = str(result.get("fields", {}).get(HANDLE, "0")) != "0"
+            out.append({"_cmd": text, "_name": e.get("name"),
+                        "arg_fields": e.get("arg_fields", []),
+                        "result": result})
+        return out
+
+    def play(self, wit, until=None, closed=None):
         """Run a witness in a copy.  With until=(paragraph, site) the
         copy is returned stopped at that arrival (site: see arrivals);
         otherwise it runs to the end and None is returned with what
-        happened."""
+        happened.
+
+        The copy is told everything in the message that starts it: what
+        to collect, the entry values, the results of the calls it will
+        make.  It runs without asking, and reports once.  closed: the
+        decisions whose compared values are not wanted."""
         with self.lock:
             self.stats["plays"] += 1
         run = Run()
-        c = self.root.rerun(self.m0, max_events=self.max_events)
+        stops = {"cmd": "stops", "events": [], "collect": COLLECT,
+                 "args": ARGS,
+                 "quiet": {self.program: sorted(
+                     self.closed() if closed is None else closed)}}
+        if until:
+            stops["events"] = ["boundary", "prog_enter"]
+            if until[0] != FIRST_BOUNDARY:
+                stops["paras"] = [until[0]]
+        otherwise = {"fields": {HANDLE: "0"}} if self.table.field(HANDLE) else {}
+        then = [stops,
+                *({"cmd": "set", "name": n, "value": v}
+                  for n, v in wit.entry.items()),
+                {"cmd": "answers", "results": self.answers(wit),
+                 "calls": "!" + self.program, "otherwise": otherwise},
+                {"cmd": "continue"}]
+        c = self.root.rerun(self.m0, max_events=self.max_events, then=then)
         c.conn.settimeout(self.timeout)
         try:
-            events, kw = ["external_pending"], {}
-            if until:
-                events += ["boundary", "prog_enter"]
-                if until[0] != FIRST_BOUNDARY:
-                    kw["paras"] = [until[0]]
-            c.cmd("stops", events=events, collect=COLLECT, **kw)
-            for name, value in wit.entry.items():
-                c.set(name, value)
             seen = {}
-            jumped = False
-            stop = c.cont()
+            stop = c.next_stop()
             while stop is not None:
                 run.events += stop.get("collected", [])
                 e = stop["event"]
-                if e["ev"] == "external_pending":
-                    if not self.is_outbound(e):
-                        stop = c.cont()
-                        continue
-                    k = len(run.externals)
-                    text = self.cmd_text(e)
-                    r = wit.results[k] if k < len(wit.results) else None
-                    if r is None or r.get("_cmd") not in (None, text):
-                        result = {}
-                    else:
-                        result = {a: v for a, v in r.items() if a[0] != "_"}
-                    if jumped and HANDLE not in result.get("fields", {}):
-                        # a HANDLE label is taken once
-                        result = {**result, "fields": {
-                            **result.get("fields", {}), HANDLE: "0"}}
-                    jumped = str(result.get("fields", {}).get(HANDLE, "0")) != "0"
-                    try:
-                        stop = c.supply(**result)
-                    except CobulError:
-                        if c.ended:
-                            raise
-                        result = {}
-                        stop = c.supply()
-                    run.externals.append(
-                        {"_cmd": text, "_name": e.get("name"),
-                         "arg_fields": e.get("arg_fields", []),
-                         "result": result})
-                    continue
                 run.events.append(e)
                 if e["ev"] == "prog_exit" and e["prog"] == self.driver.program:
                     run.end = e
@@ -330,6 +361,10 @@ class Gen:
                     seen[line] = k + 1
                     if until[0] == FIRST_BOUNDARY or (line, k) == tuple(until[1]):
                         run.at = e
+                        run.externals = self.externals_of(wit, run.events)
+                        # from here on the calls are whoever's that
+                        # holds the copy
+                        c.answers(off=True)
                         return c, run
                 stop = c.cont()
         except (socket.timeout, TimeoutError):
@@ -340,6 +375,7 @@ class Gen:
                 pass
         except (CobulError, OSError) as exc:
             run.error = str(exc)
+        run.externals = self.externals_of(wit, run.events)
         self.shut(c)
         return None, run
 
@@ -452,7 +488,9 @@ class Gen:
         """Whole runs of witnesses: the digest of each, in order."""
         wits = list(wits)
         if self.procs is None or len(wits) < 2:
-            return [self.digest(self.play(w)[1]) for w in wits]
+            closed = self.closed()
+            return [self.digest(self.play(w, closed=closed)[1], closed)
+                    for w in wits]
         self.stats["plays"] += len(wits)
         closed = sorted(self.closed())
         return list(self.procs.map(
@@ -1230,8 +1268,10 @@ class WExplorer(Explorer):
     def default_result(self, desc):
         return {} if desc["op"] == "call" else None
 
-    def apply_sets(self, copy, sets, t):
-        super().apply_sets(copy, sets, t)
+    want_changes = False    # witgen judges a trial by its decisions
+
+    def set_commands(self, sets):
+        out = super().set_commands(sets)
         g, buf = self.gen, None
         for name, (kind, value) in sets.items():
             f = self.table.field(name)
@@ -1241,10 +1281,9 @@ class WExplorer(Explorer):
                 buf = g.patch(self.base_buf if buf is None else buf,
                               f["id"], kind, value)
         if buf is not None:
-            try:
-                copy.set(g.buffer, buf, prog=g.driver.program)
-            except CobulError as exc:
-                t.refused.append(f"{g.buffer}: {exc}")
+            out.append((g.buffer, {"cmd": "set", "name": g.buffer,
+                                   "value": buf, "prog": g.driver.program}))
+        return out
 
     def external_results(self, desc):
         if desc["op"] != "call":

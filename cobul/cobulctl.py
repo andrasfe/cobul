@@ -37,7 +37,7 @@ class Session:
     """One connection: the original run, or (stage 2) a copy of it."""
 
     def __init__(self, controller: "Controller", conn: socket.socket,
-                 proc: subprocess.Popen | None = None):
+                 proc: subprocess.Popen | None = None, first: bool = True):
         self.controller = controller
         self.conn = conn
         self.file = conn.makefile("rwb")
@@ -49,7 +49,8 @@ class Session:
         self.hello = self._read()
         if self.hello is None or "hello" not in self.hello:
             raise CobulError("the program did not say hello")
-        self._next_stop()
+        if first:
+            self._next_stop()
 
     # ---- wire
 
@@ -67,6 +68,17 @@ class Session:
         else:
             self.stop = msg
         return self.stop
+
+    def next_stop(self) -> dict | None:
+        """The stop a copy started with commands of its own (rerun with
+        then=) comes to; None when it has ended.  Raises CobulError when
+        one of those commands was refused."""
+        stop = self._next_stop()
+        errors = (stop or {}).get("script_errors")
+        if errors:
+            raise CobulError("; ".join(f"command {e['cmd']}: {e['error']}"
+                                       for e in errors))
+        return stop
 
     def cmd(self, name: str, /, **args) -> dict:
         """Send one command and return its reply.  Raises CobulError when
@@ -120,10 +132,24 @@ class Session:
 
     def stops(self, events: list[str] | None = None,
               paras: list[str] | None = None,
-              open_performs: bool | None = None) -> None:
-        """Choose where to stop: event types and paragraph patterns."""
+              open_performs: bool | None = None,
+              collect: list[str] | None = None,
+              quiet: dict | None = None, args: int | None = None) -> None:
+        """Choose where to stop: event types and paragraph patterns.
+        collect: event types kept and delivered with the next stop.
+        quiet: {program: [decision ids]} reported without their parts.
+        args: argument values longer than this are left out of events."""
         self.cmd("stops", events=events, paras=paras,
-                 open_performs=open_performs)
+                 open_performs=open_performs, collect=collect, quiet=quiet,
+                 args=args)
+
+    def answers(self, results: list[dict] | None = None, *,
+                calls: str | None = None, otherwise: dict | None = None,
+                off: bool = False) -> None:
+        """Give the program the results of the CALLs to come, in order, so
+        that it does not stop to ask for each (see the README)."""
+        self.cmd("answers", results=results, calls=calls,
+                 otherwise=otherwise, off=True if off else None)
 
     def cont(self) -> dict | None:
         """Resume until the next stop.  Returns it, or None when the
@@ -152,18 +178,27 @@ class Session:
 
     def rerun(self, mark: int, *, stdout: str | None = None,
               stderr: str | None = None, max_events: int | None = None,
-              allow_io: bool = False, timeout: float = 30) -> "Session":
+              allow_io: bool = False, timeout: float = 30,
+              then: list[dict] | None = None) -> "Session":
         """Start a copy from a mark.  Returns the copy's session, stopped
         at the marked point.  stdout and stderr name files that receive the
-        copy's output (default: discarded)."""
+        copy's output (default: discarded).
+
+        then: commands the copy does by itself as it starts, as
+        {"cmd": name, ...}, with no reply to each: stops, set, answers,
+        and last one that resumes (continue, finish, run_to).  The copy
+        is then returned running: next_stop() gives the stop it comes to.
+        One message starts it and one comes back."""
         # one at a time: the command goes to this session and the copy
         # then connects to the controller.  The copies themselves can be
         # driven from different threads, each has its own connection.
         with self.controller.lock:
             pid = self.cmd("rerun", mark=mark, stdout=stdout, stderr=stderr,
                            max_events=max_events,
-                           allow_io=True if allow_io else None)["pid"]
-            return self.controller.accept_copy(pid, timeout=timeout)
+                           allow_io=True if allow_io else None,
+                           then=then)["pid"]
+            return self.controller.accept_copy(pid, timeout=timeout,
+                                               first=then is None)
 
     def finish(self) -> dict | None:
         """Resume until the paragraph that was about to run at this stop
@@ -171,10 +206,21 @@ class Session:
         self.cmd("finish")
         return self._next_stop()
 
-    def drop(self, mark: int | None = None) -> None:
-        """End this copy, or (with a mark id) release a mark."""
+    def drop(self, mark: int | None = None, wait: bool = True) -> None:
+        """End this copy, or (with a mark id) release a mark.  wait=False:
+        do not wait for the copy to say it has gone."""
         if mark is not None:
             self.cmd("drop", mark=mark)
+            return
+        if not wait and not self.ended:
+            try:
+                self.file.write(b'{"cmd":"drop"}\n')
+                self.file.flush()
+            except OSError:
+                pass
+            self.ended = True
+            self.stop = None
+            self.close()
             return
         try:
             self.cmd("drop")
@@ -263,7 +309,8 @@ class Controller:
                                 stdin=stdin, stdout=stdout, stderr=stderr)
         return self.accept(proc=proc, timeout=timeout)
 
-    def accept(self, proc=None, timeout: float = 30) -> Session:
+    def accept(self, proc=None, timeout: float = 30,
+               first: bool = True) -> Session:
         """Wait for a program (or a copy) to connect."""
         self.listener.settimeout(timeout)
         try:
@@ -275,16 +322,17 @@ class Controller:
             raise CobulError("the program did not connect; was it "
                              "compiled with -fcobul?") from None
         conn.settimeout(None)
-        session = Session(self, conn, proc)
+        session = Session(self, conn, proc, first)
         self.sessions.append(session)
         return session
 
-    def accept_copy(self, pid: int, timeout: float = 30) -> Session:
+    def accept_copy(self, pid: int, timeout: float = 30,
+                    first: bool = True) -> Session:
         """The session of the copy with this process id."""
         if pid in self._early:
             return self._early.pop(pid)
         while True:
-            session = self.accept(timeout=timeout)
+            session = self.accept(timeout=timeout, first=first)
             if session.hello.get("pid") == pid:
                 return session
             self._early[session.hello.get("pid")] = session

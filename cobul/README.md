@@ -196,6 +196,13 @@ program has displayed so far).
   whose `to` paragraph matches one of the patterns; `[]` removes the limit.
 - **Always stops**: the main program's `prog_enter` and `prog_exit`, whatever
   `stops` says, also during `run_to`.
+- **`stops` can also leave things out of events**, for a controller that
+  makes many runs and reads little of each:
+  `"quiet":{"PROG":[3,7]}` reports those decisions of that program without
+  their `parts`; `"args":256` leaves out (as `null`, in `prog_enter` with
+  `"left_out":true`) argument values longer than that many bytes. Each
+  replaces what was asked before; `{}` and `0` end it. The trace file always
+  has the whole event.
 - **`run_to`** stops at the next `perform`, `goto` or `fall_through` whose `to`
   is the named paragraph.
 
@@ -223,6 +230,24 @@ s.cont()                              # the original run goes on
   `{"hello":1,...,"copy":{"mark":1,"of":<pid of the marked run>}}`, then sends
   the marked stop again as its stop 1. `rerun` and `drop` of a mark are sent
   on the session that made the mark, at any of its stops.
+- **`rerun` with `"then":[...]`**: commands the copy does by itself as it
+  starts, each as it would be sent (`{"cmd":"set","name":"X","value":"1"}`),
+  with no reply to any of them. The list ends with the command that resumes
+  (`continue`, `finish`, `run_to`); `stops`, `set`, `get`, `answers` and the
+  like go before it. The copy says hello and nothing of the marked stop: the
+  first stop the controller hears of is the one it comes to. A command that
+  is refused does not end the list; the refusals are told with that stop, as
+  `"script_errors":[{"cmd":0,"error":"..."}]` (`cmd` counts from 0). With no
+  command that resumes, the copy reports the marked stop after all. `mark`,
+  `rerun`, `supply`, `drop` and `kill` cannot be in the list. So a paragraph
+  is rerun with one message out and one back:
+
+  ```json
+  {"cmd":"rerun","mark":1,"then":[
+    {"cmd":"stops","events":[],"collect":["decision"]},
+    {"cmd":"set","name":"IN-STATE","value":"AK"},
+    {"cmd":"finish"}]}
+  ```
 - **`finish`** works in any session, also the original run.
 - **`drop`** with `"mark"` releases a mark; without, in a copy, ends the copy.
   Marks are also released when the run that made them ends.
@@ -263,7 +288,19 @@ stop = s.supply(status="00", record="001RECORD")   # or s.cont(): let it happen
     take the `ON EXCEPTION` branch. A failure is refused for a `CALL` without
     `ON EXCEPTION`. A `CALL` of a cobul-compiled program can be supplied too.
   - `ACCEPT`: `"value"`.
-- The `external` event that follows says `"supplied": true`.
+- The `external` event that follows says `"supplied": true`. For a `CALL`
+  it has `arg_fields` as the pending stop does.
+- **`answers`** gives the results of the CALLs to come all at once, so that
+  the program does not stop to ask for each:
+  `{"cmd":"answers","results":[{...},{...}],"calls":"!SUBPROG","otherwise":{}}`.
+  Each result is what `supply` takes, used for one CALL, in order. `calls`
+  says which CALLs are answered, as `COBUL_TAPE_CALLS` does; a CALL that is
+  not answered happens, or stops when `external_pending` is asked for.
+  A result can say which CALL it is for with `"name"` and `"line"`; when it
+  is for another one, and for every CALL after the last result, `otherwise`
+  is the result (default: nothing changes, return code 0). Unlike the tape,
+  this never ends the run. `{"cmd":"answers","off":true}` ends it. A copy
+  inherits what its mark had.
 - Supplying does not make a run edited.
 - A pending stop does not end a `run_to` or `finish` that is under way.
 - In a copy (stage 2) a supplied file operation is not a real one, so the
@@ -598,6 +635,12 @@ from 3 to 2 is kept as a step towards the branch for 0.
 
 - **Outbound calls**: every `CALL` the program makes is answered from the
   witness, whatever is called (`CICS`, a subprogram that is not there).
+- **One message a run.** A run is a copy that is told everything in the
+  message that starts it (`rerun` with `then`): what to collect, the entry
+  values, the results of its calls (`answers`), and to go. It reports once,
+  at its end, without the compared values of decisions that have already
+  gone both ways (`quiet`) and without argument values over 256 bytes
+  (`args`). A fuzz trial is started the same way.
 - **`--entry NAME`** names a field of the main program that is an input;
   **`--buffer NAME`** a field it passes to the program as an input buffer,
   with `--bufsize` and `--buflen`. `--cics` sets these for `cics/CICSRUN`.
@@ -720,29 +763,46 @@ The 4 where Specter is still ahead: the two paragraphs nothing performs,
 `3300-SETUP-SCREEN-ATTRS` (248 of 250 here against 94 of 94 in Specter's
 count) and `ABEND-ROUTINE` (3 of 4 against 2 of 2).
 
-### Timings with `--threads`
+### Timings
 
-The same search for 300 seconds, on a machine with 12 fast cores, one run
-of each:
+The same search, on a machine with 12 fast cores, one run of each. "Before"
+is the search as it first ran in parallel; "now" has each run told
+everything in one message and reporting once, with less in it.
 
-| `--threads` | runs and trials made | outcomes after 1 / 2 / 5 min | seconds to 600 outcomes |
+| | 600 outcomes | 700 outcomes | 710 outcomes |
 |---|---|---|---|
-| 1 | 117,124 | 473 / 512 / 616 | 223 |
-| 4 | 252,038 | 512 / 616 / 684 | 98 |
-| 8 | 267,227 | 557 / 614 / 696 | 79 |
+| `--threads 1`, before | 227 s | 901 s | not in 25 min (701) |
+| `--threads 1`, now | 165 s | not within the 300 s run | |
+| `--threads 8`, before | 78 s | 272 s | 351 s |
+| `--threads 8`, now | 48 s | 182 s | 242 s |
 
-With one thread the search needed 15 minutes for 701 outcomes; with 8 it had
-700 after 5. Whole runs alone scale further (317 a second with one worker,
-975 with four, 1,424 with eight, 1,720 with twelve); what does not is the
-part done in one place: judging each result, writing and replaying tapes,
-and the fuzzer's trials, where threads take turns reading what the copies
-report. Threads alone, without worker processes, gave 1.4 times the work
-with four.
+One whole run of `COACTUPC` (fork, run, report, judge):
+
+| | runs a second |
+|---|---|
+| one at a time, before | 317 |
+| one at a time, now | 393 (441 once most decisions have gone both ways) |
+| 8 workers, before | 1,424 |
+| 8 workers, now | 2,272 |
+
+Where a run's time went before: about 14 commands and 25 messages back, and
+210,000 bytes of events to write and read, of which 83,000 were long
+argument values (the communication area, mostly) and 54,000 the values
+decisions compared. Now it is one message out, one back, and 71,000 bytes
+once most decisions have gone both ways. What is left of a 2.3 ms run is about 1.2 ms in the copy
+(fork, the program, writing the events), 0.35 ms reading them, and 0.6 ms of
+Python judging them.
+
+Threads alone, without worker processes, gave 1.4 times the work with four:
+Python threads take turns at reading what the copies report. Whole runs
+therefore go to worker processes, and with eight the search does about 2.8
+times the work of one in the same time; the rest is done in one place (judging each result,
+writing and replaying tapes).
 
 ## Tests
 
 ```
-cd cobul/tests && pytest -q        # about ten minutes, 1150 tests
+cd cobul/tests && pytest -q        # about ten minutes, 1154 tests
 python3 memcheck.py                # macOS: the runtime under Guard Malloc
 python3 bench.py                   # speed
 ```
@@ -766,6 +826,7 @@ python3 bench.py                   # speed
 | `test_stage4_decisions.py` | stage 4: outcomes and parts against clang's branch counts, on 76 programs |
 | `test_stage3_supply.py` | stage 3: feeding a real file's records; `CBACT01C` with everything supplied |
 | `test_tape.py` | the tape: written and played back on calls, files, `CBACT01C` and a CICS sign-on; tapes that end early or do not fit |
+| `test_one_message.py` | a copy told everything in the message that starts it: `then`, `answers`, `quiet` and `args` |
 | `test_carddemo_runs.py` | T2 on four CardDemo batch programs run for real, with their indexed input loaded from the sample data |
 
 GnuCOBOL's own regression suite (`make -C build/tests check`, 1273 tests)
