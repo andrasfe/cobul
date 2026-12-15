@@ -367,10 +367,70 @@ COB_LIBRARY_PATH=build  ./CICSRUN COSGN00C        # under a controller
 - Two CardDemo programs nest `IF`s deeper than clang's default limit, with
   stock GnuCOBOL as well: compile with `-A -fbracket-depth=1024`.
 
+## Fuzzing a paragraph
+
+`cobul/parafuzz.py` is a tool on top of the fork, not part of it (the spec
+keeps tools separate). For one paragraph it finds combinations of values
+that take the paragraph through its different branches, and records each.
+
+```
+cobc -x -fcobul -fcobul-decisions ... PROG.cbl
+cobul/parafuzz.py --para 1000-ACCTFILE-GET-NEXT --out found.jsonl -- ./PROG
+cobul/parafuzz.py --all --budget 200 -- ./PROG
+```
+
+```
+CLASSIFY-PARA: 150 trials, 6 kept, 6 of 6 outcomes of its 3 decisions
+```
+
+- **What it varies**: the data items the paragraph uses, and those of the
+  paragraphs it performs, and nothing else; and the results of its external
+  operations, treated the same way: the file status of each file statement,
+  the return code and the argument variables of each `CALL`, the value of
+  each `ACCEPT`. The record a `READ` delivers is varied through the fields
+  of the record.
+- **How**: the program runs for real up to the paragraph, where the stop is
+  marked. Trial zero is a copy with nothing set: the values the run holds.
+  Each further trial is a copy from the mark with some values set, run with
+  `finish`. New trials come, in this order, from the values the decisions of
+  kept trials compared fields with (the value itself and its neighbours),
+  from other results for each external operation met, and from values
+  shaped by each field's type and 88-levels.
+- **What is kept**: a trial that took the paragraph somewhere no kept trial
+  did: a decision outcome, a part of a condition, or a way of ending. One
+  JSON line each: `set`, `supplied`, `decisions` (with the values compared),
+  `paragraphs` entered, `changed`, `end` (how the paragraph ended and which
+  paragraph comes next), `origin` (`real` for trial zero, else `fuzzed`).
+- **What it reports**: for the paragraph's own decisions, how many outcomes
+  were reached, and for each one that was not, the values it last compared.
+- A copy is an edited run: a record shows what the paragraph does from those
+  values, not that the program can arrive there with them.
+- In a trial, file statements are always supplied (a real one would end the
+  copy); a `CALL` and an `ACCEPT` really happen unless a trial supplies
+  them, or `--supply-calls` is given.
+- A trial that loops without crossing a paragraph boundary makes no events;
+  it is killed after `--timeout` seconds and recorded as such.
+
+It rests on three things the fork provides beyond the spec:
+
+- **`reads` and `writes` per paragraph** in the field table file: the data
+  items its statements refer to, from the compiler's cross-reference. A
+  reference that receives a value is a write, any other a read (so `ADD 1 TO
+  X` is a write of X only). Line numbers are all the cross-reference keeps:
+  a reference in a copybook is attributed by its line number alone. Each
+  decision also has `para`, and each FILE record `file`.
+- **Named operands**: a decision part has `left_field` and `right_field`
+  when the operand is a data item, with its subscripts (`WS-CODE(2)`); a
+  pending `CALL` has `arg_fields`, a pending `ACCEPT` has `field`.
+- **`collect`** in `stops`: event types that are kept and delivered with the
+  next stop (`"collected": [...]`) instead of being stops, so one `finish`
+  returns every decision of the paragraph. At most 20,000 are kept;
+  `collected_dropped` counts the rest.
+
 ## Tests
 
 ```
-cd cobul/tests && pytest -q        # about ten minutes, 1095 tests
+cd cobul/tests && pytest -q        # about ten minutes, 1105 tests
 python3 memcheck.py                # macOS: the runtime under Guard Malloc
 python3 bench.py                   # speed
 ```
@@ -386,6 +446,8 @@ python3 bench.py                   # speed
 | `test_t6_edited.py` | T6 |
 | `test_events.py` | the events, on `tests/programs/*.cbl` |
 | `test_stage2_rerun.py` | stage 2: its three tests on 71 programs, and the rules for copies |
+| `test_parafuzz.py` | the paragraph fuzzer and the field-use lists, named operands and collected events it uses |
+| `test_witness_corpus.py` | Specter's witnesses from the corpus: stock against cobul on 511 inputs |
 | `test_stage5_cics.py` | stage 5: the 17 CardDemo CICS programs compile; `COSGN00C` under a controller playing CICS |
 | `test_stage4_decisions.py` | stage 4: outcomes and parts against clang's branch counts, on 76 programs |
 | `test_stage3_supply.py` | stage 3: feeding a real file's records; `CBACT01C` with everything supplied |
