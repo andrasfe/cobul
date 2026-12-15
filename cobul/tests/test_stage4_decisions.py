@@ -276,3 +276,93 @@ def test_a_decision_in_a_copybook_has_its_paragraph(tmp_path):
     got = [(names[d["para"]], d["line"], "source" in d)
            for d in table["decisions"]]
     assert got == [("MAIN-PARA", 8, False), ("CHECK-PARA", 1, True)]
+
+
+def test_a_paragraph_has_the_data_items_its_copybook_lines_use(tmp_path):
+    """reads and writes of a paragraph: a line of a copybook counts for
+    the paragraph it is in, whether the copybook holds the paragraph or
+    only statements of it, and not for a paragraph of the program that
+    happens to have a line with the same number."""
+    import json
+    (tmp_path / "BODY.cpy").write_text(
+        "           MOVE WS-A TO WS-B.\n")
+    (tmp_path / "PARAS.cpy").write_text(
+        "       COPIED-PARA.\n"
+        "           MOVE WS-C TO WS-D.\n"
+        "       COPIED-EXIT.\n"
+        "           EXIT.\n")
+    src = tmp_path / "COPYUSE.cbl"
+    src.write_text("""\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. COPYUSE.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01  WS-A             PIC 9 VALUE 7.
+       01  WS-B             PIC 9.
+       01  WS-C             PIC 9 VALUE 1.
+       01  WS-D             PIC 9.
+       01  WS-E             PIC 9.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           PERFORM BODY-PARA
+           PERFORM COPIED-PARA THRU COPIED-EXIT
+           STOP RUN.
+       BODY-PARA.
+           COPY BODY.
+       LAST-PARA.
+           MOVE 1 TO WS-E.
+           COPY PARAS.
+""")
+    compile_prog(FORK_COBC, src, tmp_path, flags=DECISION_FLAGS,
+                 includes=[tmp_path])
+    table = json.loads((tmp_path / "COPYUSE.cobul.json").read_text())
+    name = lambda ids: sorted(table["fields"][i]["name"] for i in ids)
+    uses = {p["name"]: (name(p["reads"]), name(p["writes"]))
+            for p in table["paragraphs"]}
+    assert uses["MAIN-PARA"] == ([], [])
+    assert uses["BODY-PARA"] == (["WS-A"], ["WS-B"])
+    assert uses["LAST-PARA"] == ([], ["WS-E"])
+    assert uses["COPIED-PARA"] == (["WS-C"], ["WS-D"])
+    assert uses["COPIED-EXIT"] == ([], [])
+
+
+def test_reporting_a_function_value_does_not_run_the_function_twice(tmp_path):
+    """The value of a function in a condition is reported when computing
+    it again changes nothing (UPPER-CASE, TRIM, NUMVAL, ...).  RANDOM is
+    not such a function: its value is left out, and the numbers the
+    program gets are the ones it gets without decisions."""
+    import json
+    src = tmp_path / "FUNCDEC.cbl"
+    src.write_text("""\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. FUNCDEC.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01  WS-TEXT          PIC X(8) VALUE ' 12.5'.
+       01  WS-R             PIC 9V9(6).
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           COMPUTE WS-R = FUNCTION RANDOM (7)
+           IF FUNCTION RANDOM < 2
+               DISPLAY 'SMALL'
+           END-IF
+           COMPUTE WS-R = FUNCTION RANDOM
+           DISPLAY WS-R
+           IF FUNCTION NUMVAL (WS-TEXT) > 12
+               DISPLAY 'MORE'
+           END-IF
+           IF FUNCTION LENGTH (FUNCTION TRIM (WS-TEXT)) = 4
+               DISPLAY 'FOUR'
+           END-IF
+           STOP RUN.
+""")
+    plain = compile_prog(FORK_COBC, src, tmp_path / "plain", flags=["-fcobul"])
+    dec = compile_prog(FORK_COBC, src, tmp_path / "dec", flags=DECISION_FLAGS)
+    a = run([plain], env=clean_env())
+    trace = tmp_path / "t.jsonl"
+    b = run([dec], env=clean_env({"COBUL_TRACE": str(trace)}))
+    assert a.out == b.out and b"MORE" in b.out and b"FOUR" in b.out
+    parts = [e["parts"][0] for e in read_trace(trace) if e["ev"] == "decision"]
+    assert "left" not in parts[0]                       # RANDOM
+    assert parts[1]["left"] == "12.5" and parts[1]["left_from"] == "WS-TEXT"
+    assert parts[2]["left"] == "4" and parts[2]["left_from"] == "WS-TEXT"

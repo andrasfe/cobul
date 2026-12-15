@@ -588,6 +588,13 @@ struct cb_xref_elem {
 	struct cb_xref_elem	*prev;
 	int			line;
 	int			receive;
+	/* cobul: the source file the line is in, and whether the
+	   reference from that file receives; references from the same
+	   line number of other files (copybooks) follow in same_line */
+	const char		*file;
+	int			file_receive;
+	const struct cb_label	*para;	/* the paragraph being compiled */
+	struct cb_xref_elem	*same_line;
 };
 
 struct cb_xref {

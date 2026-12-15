@@ -11604,21 +11604,75 @@ cobul_stmt_ref (void)
 	return current_statement ? cobul_ref (CB_TREE (current_statement)) : 0;
 }
 
-/* An operand of a comparison, for the runtime to report its value.
-   Only what the program has in storage or wrote as a literal: anything
-   that would have to be computed again is left out. */
+/* Is an operand something the program has in storage or wrote as a
+   literal? */
+static int
+cobul_plain_operand (cb_tree x)
+{
+	if (!x) {
+		return 0;
+	}
+	if (CB_REFERENCE_P (x)) {
+		return CB_FIELD_P (CB_REFERENCE (x)->value)
+		    && CB_FIELD (CB_REFERENCE (x)->value)->level != 88
+		    && !CB_REFERENCE (x)->check;
+	}
+	return CB_LITERAL_P (x)
+	    || x == cb_zero || x == cb_space || x == cb_high
+	    || x == cb_low || x == cb_quote;
+}
+
+/* Is an operand an intrinsic function that gives the same value when
+   it is computed a second time and changes nothing by it (not RANDOM,
+   not CURRENT-DATE), of operands that are plain or such functions? */
+static int
+cobul_pure_function (cb_tree x)
+{
+	const struct cb_intrinsic	*ip;
+	cb_tree				l;
+
+	if (!x || !CB_INTRINSIC_P (x)) {
+		return 0;
+	}
+	ip = CB_INTRINSIC (x);
+	if (ip->isuser || ip->offset || ip->length || !ip->intr_tab) {
+		return 0;
+	}
+	switch (ip->intr_tab->intr_enum) {
+	case CB_INTR_UPPER_CASE:
+	case CB_INTR_LOWER_CASE:
+	case CB_INTR_TRIM:
+	case CB_INTR_REVERSE:
+	case CB_INTR_NUMVAL:
+	case CB_INTR_NUMVAL_C:
+	case CB_INTR_TEST_NUMVAL:
+	case CB_INTR_TEST_NUMVAL_C:
+	case CB_INTR_LENGTH:
+	case CB_INTR_BYTE_LENGTH:
+		break;
+	default:
+		return 0;
+	}
+	for (l = ip->args; l; l = CB_CHAIN (l)) {
+		const cb_tree	a = CB_VALUE (l);
+
+		if (!a || a == cb_null || CB_INTEGER_P (a)
+		 || cobul_plain_operand (a) || cobul_pure_function (a)) {
+			continue;
+		}
+		return 0;
+	}
+	return 1;
+}
+
+/* An operand of a comparison, for the runtime to report its value:
+   what the program has in storage or wrote as a literal, and the value
+   of a function that can be computed again without a difference.
+   Anything else is left out. */
 static void
 output_cobul_operand (cb_tree x, const int id)
 {
-	if (x && CB_REFERENCE_P (x)
-	 && CB_FIELD_P (CB_REFERENCE (x)->value)
-	 && CB_FIELD (CB_REFERENCE (x)->value)->level != 88
-	 && !CB_REFERENCE (x)->check) {
-		output_param (x, id);
-	} else if (x && CB_LITERAL_P (x)) {
-		output_param (x, id);
-	} else if (x == cb_zero || x == cb_space || x == cb_high
-		|| x == cb_low || x == cb_quote) {
+	if (cobul_plain_operand (x) || cobul_pure_function (x)) {
 		output_param (x, id);
 	} else {
 		output ("NULL");
@@ -11640,6 +11694,48 @@ cobul_operand_field (cb_tree x)
 		return cobul_field_index (CB_FIELD (CB_REFERENCE (x)->value));
 	}
 	return -1;
+}
+
+/* The one data item an operand is made from, when it is a part of the
+   item (reference modification) or a function of it: -(index + 2) of
+   the item in the field table, -1 when there is none or more than one. */
+static int
+cobul_operand_from (cb_tree x)
+{
+	if (x && CB_REFERENCE_P (x)
+	 && CB_FIELD_P (CB_REFERENCE (x)->value)
+	 && CB_FIELD (CB_REFERENCE (x)->value)->level != 88
+	 && !CB_REFERENCE (x)->check) {
+		const int idx = cobul_field_index (CB_FIELD (CB_REFERENCE (x)->value));
+		return idx < 0 ? -1 : -(idx + 2);
+	}
+	if (cobul_pure_function (x)) {
+		cb_tree	l;
+		int	found = -1;
+
+		for (l = CB_INTRINSIC (x)->args; l; l = CB_CHAIN (l)) {
+			const int from = cobul_operand_from (CB_VALUE (l));
+			if (from == -1) {
+				continue;
+			}
+			if (found != -1) {
+				return -1;
+			}
+			found = from;
+		}
+		return found;
+	}
+	return -1;
+}
+
+/* What tells the runtime which data item an operand is: its index, or
+   -(index + 2) of the item it is made from, or -1 */
+static int
+cobul_operand_code (cb_tree x)
+{
+	const int	idx = cobul_operand_field (x);
+
+	return idx >= 0 ? idx : cobul_operand_from (x);
 }
 
 static const char *
@@ -11732,8 +11828,8 @@ output_cond_cobul (cb_tree x, const int save_flag)
 	output_cobul_operand (left, 4);
 	output (", ");
 	output_cobul_operand (right, 5);
-	output (", %d, %d)", cobul_operand_field (left),
-		cobul_operand_field (right));
+	output (", %d, %d)", cobul_operand_code (left),
+		cobul_operand_code (right));
 }
 
 /* The condition of an IF, WHEN or UNTIL.  With -fcobul-decisions its
@@ -12222,33 +12318,71 @@ cobul_type_name (struct cb_field *f)
 	}
 }
 
-/* The paragraph a line of the program's own source file is in, -1
-   when it is before the first one.  Paragraphs are in source order. */
+/* The paragraph a line of a source file (the program's own, or a
+   copybook) is in, -1 when it is before the first one of that file.
+   The paragraphs of one file are in source order. */
 static int
-cobul_para_of_line (const int line)
+cobul_para_of_line (const char *file, const int line)
 {
 	int	i;
 	int	found = -1;
 
 	for (i = 0; i < cobul_nparas; i++) {
 		const cb_tree x = CB_TREE (cobul_paras[i].label);
-		if (cobul_source (x->source_file) != 0) {
+		if (file && x->source_file
+		  ? strcmp (file, x->source_file) != 0
+		  : cobul_source (x->source_file) != 0) {
 			continue;
 		}
 		if (x->source_line > line) {
-			break;
+			if (found >= 0) {
+				break;
+			}
+			continue;
 		}
 		found = i;
 	}
 	return found;
 }
 
+/* Does the cross-reference have a use (pass 0: a read, 1: a write) in
+   the paragraph? */
+static int
+cobul_used_in (const struct cb_xref_elem *head, const int pass, const int para)
+{
+	const struct cb_xref_elem	*e, *s;
+
+	for (e = head; e; e = e->next) {
+		for (s = e; s; s = s->same_line) {
+			int	in;
+
+			if ((s->file_receive != 0) != pass) {
+				continue;
+			}
+			in = cobul_para_of_line (s->file, s->line);
+			if (in < 0 && s->para && s->file && cobul_nsources
+			 && strcmp (cobul_sources[0], s->file) != 0) {
+				/* a copybook line before any paragraph of the
+				   copybook: the paragraph that has the COPY */
+				for (in = cobul_nparas - 1; in >= 0; in--) {
+					if (cobul_paras[in].label == s->para) {
+						break;
+					}
+				}
+			}
+			if (in == para) {
+				return 1;
+			}
+		}
+	}
+	return 0;
+}
+
 /* ,"reads":[ids],"writes":[ids] of one paragraph: the data items its
    statements refer to, from the compiler's cross-reference.  A
    reference that receives a value is a write, any other a read; a
-   condition-name counts for the item it belongs to.  Line numbers are
-   all the cross-reference keeps, so a reference from a copybook line
-   with the same number is taken for one of the paragraph. */
+   condition-name counts for the item it belongs to.  A paragraph of a
+   copybook has the uses of the copybook's lines. */
 static void
 cobul_json_uses (FILE *fp, const int para)
 {
@@ -12259,21 +12393,15 @@ cobul_json_uses (FILE *fp, const int para)
 
 		fputs (pass ? ",\"writes\":[" : ",\"reads\":[", fp);
 		for (i = 0; i < cobul_nflds; i++) {
-			const struct cb_xref_elem	*e;
-			int				hit = 0;
+			int	hit = cobul_used_in (cobul_flds[i].f->xref.head,
+						     pass, para);
 
-			for (e = cobul_flds[i].f->xref.head; e && !hit; e = e->next) {
-				hit = (e->receive != 0) == pass
-				   && cobul_para_of_line (e->line) == para;
-			}
 			for (j = 0; j < cobul_ncnds && !hit; j++) {
 				if (cobul_cnds[j].parent != i) {
 					continue;
 				}
-				for (e = cobul_cnds[j].f->xref.head; e && !hit; e = e->next) {
-					hit = (e->receive != 0) == pass
-					   && cobul_para_of_line (e->line) == para;
-				}
+				hit = cobul_used_in (cobul_cnds[j].f->xref.head,
+						     pass, para);
 			}
 			if (hit) {
 				fprintf (fp, n++ ? ",%d" : "%d", i);
@@ -12340,7 +12468,7 @@ cobul_write_json (struct cb_program *prog, const char *path)
 				fprintf (fp, ",\"para\":%d", cobul_decs[i].para);
 			} else if (!COB_GET_FILE_NUM (cobul_decs[i].ref)) {
 				fprintf (fp, ",\"para\":%d", cobul_para_of_line (
-					 (int)COB_GET_LINE_NUM (cobul_decs[i].ref)));
+					 NULL, (int)COB_GET_LINE_NUM (cobul_decs[i].ref)));
 			}
 			fputc ('}', fp);
 		}

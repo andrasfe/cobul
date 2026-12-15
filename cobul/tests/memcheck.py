@@ -77,7 +77,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
         exes = {n: build(n, d) for n in
-                ("TYPES", "FLOW", "FILES", "CALLS", "ENDS")}
+                ("TYPES", "FLOW", "FILES", "CALLS", "ENDS", "FUZZ2")}
         for exe in exes.values():
             traced(exe, d)
 

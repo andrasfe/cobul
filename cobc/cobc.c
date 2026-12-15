@@ -5918,6 +5918,33 @@ cobc_xref_set_receiving (const cb_tree target_ext)
 }
 
 #ifdef COB_INTERNAL_XREF
+/* cobul: a line number alone does not tell a line of the program from
+   the same line of a copybook, so each entry also keeps the file(s) */
+static void
+cobul_xref_file (struct cb_xref_elem *elem, const int receiving)
+{
+	struct cb_xref_elem	*e;
+	struct cb_xref_elem	*last = elem;
+
+	for (e = elem; e; e = e->same_line) {
+		if (e->file == cb_source_file
+		 || (e->file && cb_source_file
+		  && !strcmp (e->file, cb_source_file))) {
+			if (receiving) {
+				e->file_receive = 1;
+			}
+			return;
+		}
+		last = e;
+	}
+	e = cobc_parse_malloc (sizeof (struct cb_xref_elem));
+	e->line = elem->line;
+	e->file = cb_source_file;
+	e->file_receive = receiving;
+	e->para = current_paragraph;
+	last->same_line = e;
+}
+
 /* create xref_elem with line number for existing xref entry */
 void
 cobc_xref_link (struct cb_xref *list, const int line, const int receiving)
@@ -5931,6 +5958,9 @@ cobc_xref_link (struct cb_xref *list, const int line, const int receiving)
 			if (elem->line == line) {
 				if (receiving) {
 					elem->receive = 1;
+				}
+				if (cb_flag_cobul) {
+					cobul_xref_file (elem, receiving);
 				}
 				return;
 			}
@@ -5947,6 +5977,9 @@ cobc_xref_link (struct cb_xref *list, const int line, const int receiving)
 	new_elem->line = line;
 	new_elem->receive = receiving;
 	new_elem->prev = elem;
+	new_elem->file = cb_source_file;
+	new_elem->file_receive = receiving;
+	new_elem->para = current_paragraph;
 
 	/* add xref_elem to head/tail
 	   remark: if head == NULL, then tail may contain reference to child's

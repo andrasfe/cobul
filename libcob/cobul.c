@@ -4460,6 +4460,23 @@ part_field_name (struct sb *b, const char *key, const cob_cobul_prog *p,
 	sb_field_name (b, p, idx, subs, rt->ndims[idx]);
 }
 
+/* ,"key":"NAME": the data item an operand was made from, when the
+   operand is not the item itself but a part of it or a function of it.
+   The compiler gives -(index + 2) for that. */
+static void
+part_from_name (struct sb *b, const char *key, const cob_cobul_prog *p,
+		const int code)
+{
+	const struct prog_rt	*rt = rt_of (p);
+	const int		idx = -code - 2;
+
+	if (!rt || idx < 0 || idx >= p->nfields || rt->ndims[idx]) {
+		return;
+	}
+	sb_printf (b, ",\"%s\":", key);
+	sb_field_name (b, p, idx, NULL, 0);
+}
+
 int
 cob_cobul_part (cob_cobul_prog *p, const int n, const char *op,
 		const int result, cob_field *left, cob_field *right,
@@ -4478,11 +4495,13 @@ cob_cobul_part (cob_cobul_prog *p, const int n, const char *op,
 		sb_put (&dec_parts, ",\"left\":");
 		(void)fmt_value (&dec_parts, left);
 		part_field_name (&dec_parts, "left_field", p, left_id, left);
+		part_from_name (&dec_parts, "left_from", p, left_id);
 	}
 	if (right) {
 		sb_put (&dec_parts, ",\"right\":");
 		(void)fmt_value (&dec_parts, right);
 		part_field_name (&dec_parts, "right_field", p, right_id, right);
+		part_from_name (&dec_parts, "right_from", p, right_id);
 	}
 	sb_putc (&dec_parts, '}');
 	return result;
