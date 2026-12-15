@@ -25,6 +25,7 @@ import os
 import shutil
 import socket
 import subprocess
+import threading
 import tempfile
 
 
@@ -155,10 +156,14 @@ class Session:
         """Start a copy from a mark.  Returns the copy's session, stopped
         at the marked point.  stdout and stderr name files that receive the
         copy's output (default: discarded)."""
-        pid = self.cmd("rerun", mark=mark, stdout=stdout, stderr=stderr,
-                       max_events=max_events,
-                       allow_io=True if allow_io else None)["pid"]
-        return self.controller.accept_copy(pid, timeout=timeout)
+        # one at a time: the command goes to this session and the copy
+        # then connects to the controller.  The copies themselves can be
+        # driven from different threads, each has its own connection.
+        with self.controller.lock:
+            pid = self.cmd("rerun", mark=mark, stdout=stdout, stderr=stderr,
+                           max_events=max_events,
+                           allow_io=True if allow_io else None)["pid"]
+            return self.controller.accept_copy(pid, timeout=timeout)
 
     def finish(self) -> dict | None:
         """Resume until the paragraph that was about to run at this stop
@@ -245,6 +250,7 @@ class Controller:
         self.listener.bind(path)
         self.listener.listen(16)
         self.sessions: list[Session] = []
+        self.lock = threading.RLock()       # see Session.rerun
         self._early: dict[int, Session] = {}
 
     def start(self, argv, *, cwd=None, env=None, stdin=subprocess.DEVNULL,

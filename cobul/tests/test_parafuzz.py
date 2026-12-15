@@ -133,10 +133,84 @@ def test_fuzz_call_results(fuzz):
     assert real["supplied"][0]["arg_fields"] == ["WS-RC"]
 
 
+# ------------------------------------------- values the paragraph copies
+
+@pytest.fixture(scope="module")
+def fuzz2(tmp_path_factory):
+    d = tmp_path_factory.mktemp("fuzz2")
+    return compile_prog(FORK_COBC, own_program("FUZZ2"), d, flags=FLAGS), d
+
+
+def sets_for(summary, result):
+    return [rec["set"] for rec in summary["records"]
+            if rec["changed"].get("WS-RESULT", "").strip() == result]
+
+
+def test_fuzz_a_value_compared_after_it_was_copied(fuzz2):
+    """COPY-PARA moves IN-SSN to a work item and tests that: setting the
+    work item does nothing.  The fuzzer finds that the compared value is
+    a copy of IN-SSN and sets IN-SSN to what the test compares with."""
+    r = run_fuzz(fuzz2, "COPY-PARA")
+    assert (r["outcomes_covered"], r["outcomes_possible"]) == (4, 4)
+    assert results(r) == {"NOT-NUMBER", "GOOD", "BAD"}
+    bad = [rec for rec in r["records"]
+           if rec["changed"].get("WS-RESULT", "").strip() == "BAD"][0]
+    assert set(bad["set"]) == {"IN-SSN"}
+    assert bad["set"]["IN-SSN"] in ("000", "666", "900", "999")
+    assert bad["derived"].endswith("through IN-SSN")
+
+
+def test_fuzz_a_value_put_together_from_two_items(fuzz2):
+    """JOIN-PARA strings a state and two digits of a zip code into one
+    item and tests that for a list of values: both inputs have to fit."""
+    r = run_fuzz(fuzz2, "JOIN-PARA")
+    assert (r["outcomes_covered"], r["outcomes_possible"]) == (2, 2)
+    combo = sets_for(r, "COMBO")[0]
+    assert combo["IN-STATE"] + combo["IN-ZIP"][:2] in (
+        "AK99", "AL35", "AL36", "AZ85")
+    assert combo["IN-ZIP"][2:] == "000"         # the rest is left as it was
+
+
+def test_fuzz_a_condition_of_many_parts(fuzz2):
+    """SAME-PARA: twelve comparisons joined by AND, all false at first.
+    Each trial that passes one more part is built on at once."""
+    r = run_fuzz(fuzz2, "SAME-PARA", budget=60)
+    assert (r["outcomes_covered"], r["outcomes_possible"]) == (2, 2)
+    same = sets_for(r, "SAME")[0]
+    assert len(same) == 12
+
+
+def test_fuzz_a_function_of_an_item(fuzz2):
+    """NAME-PARA compares FUNCTION UPPER-CASE (FUNCTION TRIM (IN-NAME)):
+    the decision shows the function's value and the item it is of."""
+    r = run_fuzz(fuzz2, "NAME-PARA", budget=40)
+    assert (r["outcomes_covered"], r["outcomes_possible"]) == (2, 2)
+    part = r["records"][0]["decisions"][0]["parts"][0]
+    assert part["left"] == "" and part["left_from"] == "IN-NAME"
+    assert "left_field" not in part
+    assert sets_for(r, "ADA")[0] == {"IN-NAME": "ADA"}
+
+
 def test_fuzz_is_repeatable(fuzz):
     a = run_fuzz(fuzz, "CLASSIFY-PARA", budget=60, seed=7)
     b = run_fuzz(fuzz, "CLASSIFY-PARA", budget=60, seed=7)
     assert a["records"] == b["records"] and a["trials"] == b["trials"]
+
+
+def test_fuzz_with_threads(fuzz, fuzz2):
+    """Several trials at a time, each a copy of its own: the same
+    outcomes are found, and two such runs give the same records."""
+    one = run_fuzz(fuzz, "CLASSIFY-PARA")
+    four = run_fuzz(fuzz, "CLASSIFY-PARA", threads=4)
+    assert four["outcomes_covered"] == one["outcomes_covered"] == 6
+    assert results(four) == results(one)
+    assert four["trials"] == one["trials"]
+    again = run_fuzz(fuzz, "CLASSIFY-PARA", threads=4)
+    assert again["records"] == four["records"]
+    r = run_fuzz(fuzz2, "SAME-PARA", threads=4)
+    assert (r["outcomes_covered"], r["outcomes_possible"]) == (2, 2)
+    r = run_fuzz(fuzz, "READ-PARA", threads=3)
+    assert (r["outcomes_covered"], r["outcomes_possible"]) == (6, 6)
 
 
 def test_paragraph_not_reached(fuzz):

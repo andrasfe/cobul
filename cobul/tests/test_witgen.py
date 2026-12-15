@@ -4,7 +4,9 @@ programs/WITDEMO.cbl is a CICS program whose branches need an entry value
 (EIBAID), a part of the communication area, fields of a received map and
 the result of a READ.  Its READ-PARA is reached only when three edits
 pass in the same run: three findings made paragraph by paragraph that
-have to be put together.
+have to be put together.  READ-PARA also tests a copy it makes of a field
+of the record it reads, and an item that nothing ever sets: that branch
+can be taken inside the paragraph, with the item set, and by no whole run.
 """
 import json
 import sys
@@ -22,8 +24,8 @@ from cicspp import preprocess        # noqa: E402
 import witgen                        # noqa: E402
 
 
-@pytest.fixture(scope="module")
-def found(tmp_path_factory):
+@pytest.fixture(scope="module", params=[1, 4], ids=["1 thread", "4 threads"])
+def found(tmp_path_factory, request):
     d = tmp_path_factory.mktemp("witdemo")
     text, _ = preprocess(own_program("WITDEMO").read_text())
     (d / "WITDEMO.cbl").write_text(text)
@@ -36,7 +38,8 @@ def found(tmp_path_factory):
     assert r.rc == 0, r.err.decode()
     out = d / "out"
     rc = witgen.main(["--program", "WITDEMO", "--cics", "--bufsize", "9",
-                      "--out", str(out), "--seconds", "120", "--",
+                      "--out", str(out), "--seconds", "120",
+                      "--threads", str(request.param), "--",
                       str(d / "CICSRUN"), "WITDEMO"])
     assert rc == 0
     return d, out, json.loads((out / "report.txt.json").read_text())
@@ -45,7 +48,9 @@ def found(tmp_path_factory):
 def test_every_outcome_is_reached_from_nothing(found):
     _, _, summary = found
     assert summary["paragraphs_reached"] == summary["paragraphs"] == 5
-    assert summary["outcomes_covered"] == summary["outcomes_possible"] == 26
+    # all but one: IF WS-MODE = 'T', and nothing sets WS-MODE
+    assert summary["outcomes_possible"] == 30
+    assert summary["outcomes_covered"] == 29
     assert summary["not_reached"] == []
     # every witness was run for real from its tape, and no run differed
     # from the copy it was found in
@@ -81,8 +86,11 @@ def test_the_tapes_are_whole_runs(found):
         assert got == {tuple(x) for x in witnesses[wid]["outcomes"]}
         covered |= got
         outputs.append(r.out)
-    assert len(covered) == 26
+    assert len(covered) == 29
     assert any(b"ACTIVE" in o for o in outputs)
+    # the record's plan is tested through a copy the paragraph makes
+    assert any(b"SPECIAL PLAN" in o for o in outputs)
+    assert not any(b"TEST MODE" in o for o in outputs)
     assert any(b"SAME NAME" in o for o in outputs)
     assert any(b"WRONG CENTURY" in o for o in outputs)
 
@@ -100,3 +108,46 @@ def test_a_witness_names_its_inputs(found):
     assert [r["_name"] for r in w["results"]] == ["CICS"] * 3
     received = w["results"][0]["fields"]
     assert len(received) == 3           # MAP-ID, MAP-COUNT and MAP-YEAR
+
+
+def test_an_outcome_only_a_paragraph_reaches_is_reported_apart(found):
+    """What the fuzzing of a paragraph reached with values set at its
+    start, and no whole run reaches, is not coverage: it is listed
+    apart, with the values and the witness whose run it was tried in."""
+    _, out, summary = found
+    assert summary["outcomes_paragraph_only"] == 1
+    only = [json.loads(line) for line in
+            (out / "paragraph_only.jsonl").read_text().splitlines()]
+    assert len(only) == 1
+    o = only[0]
+    assert (o["stmt"], o["outcome"], o["paragraph"]) == ("IF", True, "READ-PARA")
+    assert o["set"] == {"WS-MODE": "T"}
+    assert (out / o["tape"]).exists()
+    report = (out / "report.txt").read_text()
+    assert "29 of 30 in whole runs" in report
+    assert "1 more only inside a paragraph" in report
+
+
+def test_a_paragraph_only_finding_can_be_tried_again(found):
+    """The record says enough to repeat the trial: the witness, the
+    arrival, the values.  With them the branch is taken; without, not."""
+    d, out, _ = found
+    o = json.loads((out / "paragraph_only.jsonl").read_text().splitlines()[0])
+    w = [json.loads(line) for line in
+         (out / "witnesses.jsonl").read_text().splitlines()][o["witness"]]
+    env = clean_env({"COB_LIBRARY_PATH": str(d)})
+    g = witgen.Gen([str(d / "CICSRUN"), "WITDEMO"], str(d), env, "WITDEMO",
+                   d / "again", buffer="CICS-COMMAREA", bufsize=9,
+                   buflen="EIBCALEN", entry_scalars=["EIBCALEN", "EIBAID"])
+    g.open()
+    try:
+        wit = witgen.Witness(w["entry"], w["results"])
+        want = (o["decision"], o["outcome"])
+        t = g.try_in_paragraph(wit, o["paragraph"], o["arrival"], o["set"],
+                               o["results"])
+        assert want in t.outcomes("WITDEMO")
+        t = g.try_in_paragraph(wit, o["paragraph"], o["arrival"], {})
+        assert want not in t.outcomes("WITDEMO")
+        assert (want[0], not want[1]) in t.outcomes("WITDEMO")
+    finally:
+        g.close()

@@ -3,7 +3,8 @@
       * For witgen.py: a CICS program whose branches need an entry
       * value, a part of the communication area, fields of a received
       * map and the result of a READ.  READ-PARA is only reached when
-      * three edits pass in the same run.
+      * three edits pass in the same run.  It tests a copy it makes of
+      * a field of the record, and an item that nothing ever sets.
        DATA DIVISION.
        WORKING-STORAGE SECTION.
        01  WS-RESP          PIC S9(8) COMP.
@@ -26,6 +27,12 @@
        01  WS-REC.
            05  REC-ID       PIC X(4).
            05  REC-STATUS   PIC X.
+           05  REC-PLAN     PIC X(3).
+       01  WS-PLAN.
+           05  WS-PLAN-X    PIC X(3).
+           05  WS-PLAN-N REDEFINES WS-PLAN-X PIC 9(3).
+               88  PLAN-SPECIAL VALUES 250, 300 THRU 310.
+       01  WS-MODE          PIC X VALUE 'A'.
        LINKAGE SECTION.
        01  DFHCOMMAREA      PIC X(9).
        PROCEDURE DIVISION.
@@ -102,4 +109,11 @@
            END-IF
            IF MAP-NAME = WS-OLD-NAME
                DISPLAY 'SAME NAME'
+           END-IF
+           MOVE REC-PLAN TO WS-PLAN-X
+           IF WS-PLAN-X IS NUMERIC AND PLAN-SPECIAL
+               DISPLAY 'SPECIAL PLAN'
+           END-IF
+           IF WS-MODE = 'T'
+               DISPLAY 'TEST MODE'
            END-IF.

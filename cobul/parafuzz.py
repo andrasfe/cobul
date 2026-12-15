@@ -21,7 +21,13 @@ How a paragraph is explored:
 4. New trials are derived from the trials kept so far: the values a
    decision compared a field with (to make it go the other way), other
    results for each external operation, and values shaped by each field's
-   type and 88-levels.
+   type and 88-levels.  A value the paragraph compares is often a copy
+   it made itself (MOVE the input to a work field, then test the work
+   field): setting the work field at the start does nothing.  So each
+   item is once given a text with a different character in every place,
+   and where that text turns up in a compared value shows which places
+   of which item the value is made of.  The other way of the decision is
+   then tried through those items.
 5. A trial is kept when it took the paragraph somewhere new: a decision
    outcome, or a way of ending, that no kept trial shows.  Only what the
    run itself reports counts.
@@ -51,6 +57,7 @@ import socket
 import subprocess
 import sys
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -61,6 +68,7 @@ from cobulctl import CobulError, Controller, Session  # noqa: E402
 FILE_STATUSES = ["00", "10", "23", "35", "22", "30"]
 RETURN_CODES = [0, 4, 8, 12, 16]
 CLASS_TESTS = {"NUMERIC", "ALPHABETIC", "ALPHABETIC-UPPER", "ALPHABETIC-LOWER"}
+MANY_PARTS = 8          # parts of one decision tried the other way
 
 
 class Table:
@@ -117,7 +125,7 @@ class Table:
             out += self.elementary(k)
         return out
 
-    def symbols(self, para_names) -> list[dict]:
+    def symbols(self, para_names, reads_only=False) -> list[dict]:
         """The elementary data items the paragraphs use: read ones first."""
         reads, writes = [], []
         for name in para_names:
@@ -125,7 +133,8 @@ class Table:
             if not p:
                 continue
             reads += p.get("reads", [])
-            writes += p.get("writes", [])
+            if not reads_only:
+                writes += p.get("writes", [])
         seen, out = set(), []
         for fid in reads + writes:
             for f in self.elementary(fid):
@@ -186,6 +195,51 @@ def flip_values(f, other: str) -> list[tuple]:
     return [("value", other), ("value", "X" if other.strip() != "X" else "Y")]
 
 
+LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+DIGITS = "1234567890"
+
+
+def tracers(f) -> list[tuple]:
+    """Texts with a different character in every place, to see where the
+    paragraph copies the item to: digits (they pass a numeric test) and
+    letters."""
+    if f["type"] == "numeric":
+        return []           # a number is found again whole, by its value
+    n = f["size"]
+    return [("value", (DIGITS * (n // 10 + 1))[:n]),
+            ("value", (LETTERS * (n // 26 + 1))[:n])]
+
+
+def runs_of(value: str, text: str, least=2) -> list[tuple]:
+    """Where pieces of text turn up in value: (place in value, place in
+    text, length), longest first match at each place."""
+    out, i = [], 0
+    while i < len(value):
+        best = (0, 0)
+        j = text.find(value[i])
+        while j >= 0:
+            n = 1
+            while i + n < len(value) and j + n < len(text) \
+                    and value[i + n] == text[j + n]:
+                n += 1
+            if n > best[0]:
+                best = (n, j)
+            j = text.find(value[i], j + 1)
+        if best[0] >= least:
+            out.append((i, best[1], best[0]))
+            i += best[0]
+        else:
+            i += 1
+    return out
+
+
+def same_number(a: str, b: str) -> bool:
+    try:
+        return Decimal(a.strip()) == Decimal(b.strip())
+    except (InvalidOperation, ValueError):
+        return False
+
+
 class Trial:
     def __init__(self, sets, plan):
         self.sets = sets            # name -> (kind, payload)
@@ -199,6 +253,15 @@ class Trial:
         self.refused = []
         self.why = ""
         self.origin = "fuzzed"
+        self.focus = None           # (item varied, tracer text?, trial built on)
+        self._compared = None
+
+    def compared(self) -> dict:
+        """place -> value, for every value the trial compared."""
+        if self._compared is None:
+            self._compared = {place: v for place, _, _, _, v
+                              in Explorer.places(self)}
+        return self._compared
 
     def outcomes(self, program=None, ids=None) -> set:
         return {(d["id"], d["outcome"]) for d in self.decisions
@@ -237,7 +300,8 @@ class Explorer:
     """Trials from one mark, for one arrival at one paragraph."""
 
     def __init__(self, session: Session, mark: int, table: Table, para: str,
-                 *, budget, timeout, max_events, supply_calls, rng):
+                 *, budget, timeout, max_events, supply_calls, rng,
+                 threads=1, pool=None):
         self.s = session
         self.mark = mark
         self.table = table
@@ -247,10 +311,19 @@ class Explorer:
         self.max_events = max_events
         self.supply_calls = supply_calls
         self.rng = rng
+        # trials made at the same time: each is a copy, a process of its
+        # own, so this is as many processors at work
+        self.threads = max(int(threads), 1)
+        self.pool = pool if self.threads > 1 else None
+        if self.threads > 1 and pool is None:
+            self.pool = ThreadPoolExecutor(self.threads)
         self.trials = 0
         self.tried = set()
         self.literals = {}          # field name -> values it was compared with
         self.statuses = list(FILE_STATUSES)
+        self.made_of = {}           # compared value -> the items it copies
+        self.fresh_copies = []      # places whose items were just found
+        self.base = {}              # item -> the bytes the run holds there
 
     # ---- one trial
 
@@ -274,10 +347,29 @@ class Explorer:
             except CobulError as exc:
                 t.refused.append(f"{name}: {exc}")
 
-    def run(self, sets: dict, plan: dict, why="") -> Trial:
-        self.trials += 1
+    def run(self, sets: dict, plan: dict, why="", focus=None) -> Trial:
+        return self.run_many([(sets, plan, why, focus)])[0]
+
+    def run_many(self, items) -> list[Trial]:
+        """Trials (sets, plan, why, focus), each in a copy of its own:
+        at the same time when there are threads for it."""
+        items = list(items)
+        self.trials += len(items)
+        if self.pool is None or len(items) < 2:
+            done = [self.attempt(*item) for item in items]
+        else:
+            done = list(self.pool.map(lambda item: self.attempt(*item), items))
+        for t in done:
+            self.learn(t)
+            self.trace(t)
+        return done
+
+    def attempt(self, sets: dict, plan: dict, why="", focus=None) -> Trial:
+        """One trial.  Touches nothing the explorer keeps, so several can
+        run at once."""
         t = Trial(dict(sets), dict(plan))
         t.why = why
+        t.focus = focus
         copy = self.s.rerun(self.mark, max_events=self.max_events)
         copy.conn.settimeout(self.timeout)
         try:
@@ -339,7 +431,6 @@ class Explorer:
             t.end = {"kind": "ended", "error": str(exc)}
         finally:
             copy.close()
-        self.learn(t)
         return t
 
     def learn(self, t: Trial):
@@ -347,7 +438,9 @@ class Explorer:
         for d in t.decisions:
             for p in d.get("parts", []):
                 for side, other in (("left", "right"), ("right", "left")):
-                    name = p.get(side + "_field")
+                    # the item itself, or the item the operand is a part
+                    # or a function of
+                    name = p.get(side + "_field") or p.get(side + "_from")
                     value = p.get(other)
                     if name and isinstance(value, str):
                         self.literals.setdefault(name, set()).add(value)
@@ -355,32 +448,196 @@ class Explorer:
                             and value not in self.statuses:
                         self.statuses.append(value)
 
+    # ---- where compared values come from
+
+    @staticmethod
+    def places(t: Trial, valued=True):
+        """Every value a trial compared: (place, decision, part, side,
+        value) with place = (decision, which time it was taken, part,
+        side).  valued=False: the sides with no value to show as well."""
+        times = {}
+        for d in t.decisions:
+            k = times[d["id"]] = times.get(d["id"], -1) + 1
+            for p in d.get("parts", []):
+                for side in ("left", "right"):
+                    v = p.get(side)
+                    if (isinstance(v, str) and v) or not valued:
+                        yield (d["id"], k, p["n"], side), d, p, side, v
+
+    def trace(self, t: Trial):
+        """Which compared values are copies of the item the trial varied:
+        the value differs from trial zero's and holds the item's text."""
+        if not t.focus:
+            return
+        name, tracer, parent = t.focus
+        kind, x = t.sets.get(name, (None, None))
+        f = self.table.field(name)
+        if kind != "value" or not f or not x.strip() or parent is None:
+            return
+        before = parent.compared()
+        others = [v for n, (k, v) in t.sets.items() if n != name and k == "value"]
+        for place, d, p, side, v in self.places(t):
+            if p.get(side + "_field") == name or before.get(place) == v:
+                continue
+            got = None
+            if f["type"] == "numeric" or x.strip().isdigit():
+                if same_number(v, x) and (len(x.strip()) > 1 or tracer):
+                    # a number shows without its leading zeros
+                    n = len(x.strip()) if f["type"] != "numeric" else 0
+                    got = [(0, 0, n)]
+            if got is None and f["type"] != "numeric":
+                if v.rstrip(" \x00") == x.rstrip() and \
+                        (len(x.rstrip()) > 1 or tracer):
+                    got = [(0, 0, len(x.rstrip()))]
+                elif tracer:
+                    got = runs_of(v, x, least=min(2, f["size"]))
+            if not got:
+                continue
+            at, frm, n = got[0]
+            piece = x[frm:frm + n] if n else x.strip()
+            if any(piece in o for o in others):
+                continue        # another value of the trial has that text too
+            known = self.made_of.setdefault(place, {})
+            if name not in known:
+                known[name] = got[0]
+                self.fresh_copies.append(place)
+
+    def base_text(self, name) -> str:
+        """The bytes the run holds in an item where the paragraph starts."""
+        if name not in self.base:
+            try:
+                # not while a trial is being started from this session
+                with self.s.controller.lock:
+                    got = self.s.get(self.table.ref_of(name), raw=True)
+                self.base[name] = bytes.fromhex(got[0]["hex"]).decode("latin-1")
+            except (CobulError, KeyError, IndexError, ValueError):
+                self.base[name] = None
+        return self.base[name]
+
+    def through(self, t: Trial, place, text: str):
+        """Sets that give a compared value the text, through the items
+        it is a copy of: all of them, and each one alone."""
+        known = self.made_of.get(place, {})
+
+        def with_items(names):
+            sets = dict(t.sets)
+            for name in names:
+                at, frm, n = known[name]
+                f = self.table.field(name)
+                if f["type"] == "numeric":
+                    if not text.strip().lstrip("-").replace(".", "", 1).isdigit():
+                        return None
+                    sets[name] = ("value", text.strip())
+                    continue
+                piece = text[at:at + n] if n else text
+                if n and text.strip().isdigit() and not at and len(text.strip()) <= n:
+                    piece = text.strip().zfill(n)       # a number, as digits
+                room = f["size"] - frm
+                if len(piece) > room and not piece[room:].strip(" \x00"):
+                    piece = piece[:room]    # only padding does not fit
+                if not piece or len(piece) > room:
+                    return None
+                kind, cur = t.sets.get(name, (None, None))
+                if kind == "hex":
+                    cur = bytes.fromhex(cur).decode("latin-1")
+                elif kind != "value":
+                    cur = self.base_text(name)
+                cur = (cur or "").ljust(f["size"])[:f["size"]]
+                new = cur[:frm] + piece + cur[frm + len(piece):]
+                if all(" " <= ch <= "~" for ch in new):
+                    sets[name] = ("value", new.rstrip() or " ")
+                else:
+                    sets[name] = ("hex", new.encode("latin-1").hex().upper())
+            return sets
+
+        names = list(known)
+        for group in [names] + ([[x] for x in names] if len(names) > 1 else []):
+            sets = with_items(group)
+            if sets is not None and sets != t.sets:
+                yield sets, group
+
     # ---- deriving trials
 
-    def directed(self, t: Trial):
-        """Make a decision of t go the other way: set the field it
-        compared to the value it was compared with, and its neighbours."""
+    @staticmethod
+    def deciding(t: Trial) -> set:
+        """The part each decision of a trial stopped at: with AND and OR
+        the parts after the one that settles the condition are not
+        evaluated, so the last one shown is the one to change."""
+        times, out = {}, set()
         for d in t.decisions:
-            for p in d.get("parts", []):
-                pairs = [(p.get("left_field"), p.get("right")),
-                         (p.get("right_field"), p.get("left"))]
-                for name, other in pairs:
-                    f = self.table.field(name) if name else None
-                    if not f:
-                        continue
-                    if p["op"] in CLASS_TESTS:
-                        # the whole item of one class: "0" alone would
-                        # be a digit followed by spaces
-                        values = [("value", "0" * f["size"]),
-                                  ("value", "A" * f["size"]),
-                                  ("value", "a" * f["size"])] \
-                            if f["type"] != "numeric" \
-                            else [("value", "0"), ("hex", "41" * f["size"])]
-                    else:
-                        values = flip_values(f, other)
-                    for v in values:
-                        yield ({**t.sets, name: v}, t.plan,
-                               f"decision {d['id']} part {p['n']}: {name}")
+            k = times[d["id"]] = times.get(d["id"], -1) + 1
+            if d.get("parts"):
+                p = d["parts"][-1]
+                out.add((d["id"], k, p["n"], p.get("result")))
+        return out
+
+    def directed(self, t: Trial, only=None, frontier=False):
+        """Make a decision of t go the other way: set the field it
+        compared to the value it was compared with, and its neighbours.
+        The same through the items the compared value is a copy of
+        (only=place: just that).  frontier=True: only the part each
+        decision stopped at, and only where that is not the part the
+        trial t was built on stopped at.  A condition of forty parts
+        joined by AND is passed one part at a time; these are the trials
+        that take the next step."""
+        before = set()
+        if frontier and t.focus and t.focus[2] is not None:
+            before = self.deciding(t.focus[2])
+        for place, d, p, side, _ in self.places(t, valued=False):
+            parts = d.get("parts", [])
+            if frontier:
+                if p is not parts[-1] or \
+                        (place[0], place[1], p["n"], p.get("result")) in before:
+                    continue
+            elif len(parts) > MANY_PARTS:
+                # a condition name with a long list of values: a few of
+                # them, spread over the list
+                step = len(parts) / MANY_PARTS
+                if parts.index(p) not in {int(i * step) for i in range(MANY_PARTS)} \
+                        and p is not parts[-1]:
+                    continue
+            other = p.get("right" if side == "left" else "left")
+            name = p.get(side + "_field")
+            f = self.table.field(name) if name else None
+            if f and only is None:
+                if p["op"] in CLASS_TESTS:
+                    # the whole item of one class: "0" alone would
+                    # be a digit followed by spaces
+                    values = [("value", "0" * f["size"]),
+                              ("value", "A" * f["size"]),
+                              ("value", "a" * f["size"])] \
+                        if f["type"] != "numeric" \
+                        else [("value", "0"), ("hex", "41" * f["size"])]
+                else:
+                    values = flip_values(f, other)
+                for v in values:
+                    yield ({**t.sets, name: v}, t.plan,
+                           f"decision {d['id']} part {p['n']}: {name}",
+                           (name, False, t))
+            made = p.get(side + "_from")
+            if made and self.table.field(made):
+                # the compiler says which item the operand is made from
+                # (a part of it, or a function of it): the whole item
+                self.made_of.setdefault(place, {}).setdefault(made, (0, 0, 0))
+            known = self.made_of.get(place)
+            if not known or (only is not None and only != place):
+                continue
+            size = max(at + (n or self.table.field(nm)["size"])
+                       for nm, (at, _, n) in known.items())
+            if p["op"] in CLASS_TESTS:
+                texts = ["0" * size, "A" * size, "a" * size]
+            elif f and f["type"] == "numeric":
+                texts = [v for _, v in flip_values(f, other)]
+            elif isinstance(other, str):
+                texts = [other, "X" if other.strip() != "X" else "Y"]
+            else:
+                texts = []
+            for text in texts:
+                for sets, group in self.through(t, place, text):
+                    yield (sets, t.plan,
+                           f"decision {d['id']} part {p['n']}: "
+                           f"{name or 'the value compared'} through "
+                           f"{', '.join(group)}", (group[0], False, t))
 
     def typed_for(self, name) -> list[tuple]:
         f = self.table.field(name) if name else None
@@ -410,7 +667,8 @@ class Explorer:
                 if result != x["result"]:
                     yield (t.sets, {**t.plan, x["slot"]: result},
                            f"external {x['slot']} "
-                           f"({x.get('stmt') or x.get('name') or x.get('source')})")
+                           f"({x.get('stmt') or x.get('name') or x.get('source')})",
+                           None)
 
     def typed(self, t: Trial, symbols):
         """One symbol of the paragraph set to a value of its type."""
@@ -418,7 +676,17 @@ class Explorer:
             name = self.table.name_of(f)
             values = [("value", v) for v in sorted(self.literals.get(name, ()))]
             for v in values + typed_values(f) + self.borrowed(f, name):
-                yield ({**t.sets, name: v}, t.plan, f"value of {name}")
+                yield ({**t.sets, name: v}, t.plan, f"value of {name}",
+                       (name, False, t))
+
+    def tracing(self, t: Trial, symbols):
+        """Each item the paragraph reads, given a text that shows where
+        the paragraph copies it to."""
+        for f in symbols:
+            name = self.table.name_of(f)
+            for v in tracers(f):
+                yield ({**t.sets, name: v}, t.plan, f"where {name} goes",
+                       (name, True, t))
 
     def borrowed(self, f, name, most=6) -> list[tuple]:
         """Values other items of the same length were compared with: the
@@ -437,6 +705,7 @@ class Explorer:
         seen = set()
         covered = set()
         kept = []
+        hot = deque()           # the next step of a condition part by part
         first = deque()         # directed and external variants
         later = deque()         # values by type
         paragraphs = {self.para}
@@ -450,6 +719,7 @@ class Explorer:
             covered.update(new)
             kept.append(t)
             paragraphs.update(p for p in t.paragraphs if p)
+            hot.appendleft(self.directed(t, frontier=True))
             first.append(self.directed(t))
             first.append(self.external(t))
             later.append(self.typed(t, self.table.symbols(sorted(paragraphs))))
@@ -458,55 +728,97 @@ class Explorer:
         zero = self.run({}, {}, "the values the run holds here")
         zero.origin = "real"
         yield zero, consider(zero)
+        later.appendleft(self.tracing(
+            zero, self.table.symbols(sorted(paragraphs), reads_only=True)))
 
-        while self.trials < self.budget and (first or later):
-            source = first if first else later
-            gen = source[0]
-            item = next(gen, None)
-            if item is None:
-                source.popleft()
-                continue
-            if source is later:
-                # a turn for the values of each kept trial, so that a
-                # paragraph with many symbols does not spend the whole
-                # budget on the first one
-                later.rotate(-1)
-            sets, plan, why = item
-            key = (tuple(sorted(sets.items())),
-                   json.dumps(plan, sort_keys=True))
-            if key in self.tried:
-                continue
-            self.tried.add(key)
-            t = self.run(sets, plan, why)
-            new = consider(t)
-            if new is not None:
-                yield t, new
+        def again(place):
+            """The other way of a decision, for every kept trial, through
+            the items its compared value was just found to copy."""
+            for t in list(kept):
+                yield from self.directed(t, only=place)
+
+        turn = 0
+
+        def take():
+            """The next trial to make, or None when nothing is left."""
+            nonlocal turn
+            while hot or first or later:
+                # the next step of a condition first; then two trials
+                # that change a decision or a result for each one that
+                # gives an item a value of its type, so that neither
+                # kind waits for the other to run out
+                if hot:
+                    source = hot
+                else:
+                    turn += 1
+                    source = later if later and (not first or turn % 3 == 0) \
+                        else first
+                gen = source[0]
+                item = next(gen, None)
+                if item is None:
+                    source.popleft()
+                    continue
+                if source is later:
+                    # a turn for the values of each kept trial, so that
+                    # a paragraph with many symbols does not spend the
+                    # whole budget on the first one
+                    later.rotate(-1)
+                key = (tuple(sorted(item[0].items())),
+                       json.dumps(item[1], sort_keys=True))
+                if key in self.tried:
+                    continue
+                self.tried.add(key)
+                return item
+            return None
+
+        # With several threads, that many trials are taken before any of
+        # them has run: each is a copy of its own.  Their results are
+        # looked at in the order they were taken.
+        while self.trials < self.budget:
+            batch = []
+            while len(batch) < min(self.threads, self.budget - self.trials):
+                item = take()
+                if item is None:
+                    break
+                batch.append(item)
+            if not batch:
+                break
+            for t in self.run_many(batch):
+                new = consider(t)
+                while self.fresh_copies:
+                    first.appendleft(again(self.fresh_copies.pop()))
+                if new is not None:
+                    yield t, new
 
         # what is left of the budget: two symbols at once
         symbols = self.table.symbols(sorted(paragraphs))
         while self.trials < self.budget and len(symbols) >= 2 and kept:
-            base = self.rng.choice(kept)
-            sets = dict(base.sets)
-            for f in self.rng.sample(symbols, 2):
-                name = self.table.name_of(f)
-                pool = [("value", v) for v in sorted(self.literals.get(name, ()))] \
-                    + typed_values(f)
-                sets[name] = self.rng.choice(pool)
-            key = (tuple(sorted(sets.items())),
-                   json.dumps(base.plan, sort_keys=True))
-            if key in self.tried:
-                self.trials += 1        # do not spin on a small space
-                continue
-            self.tried.add(key)
-            t = self.run(sets, base.plan, "two values at once")
-            new = consider(t)
-            if new is not None:
-                yield t, new
+            batch = []
+            for _ in range(min(self.threads, self.budget - self.trials)):
+                base = self.rng.choice(kept)
+                sets = dict(base.sets)
+                for f in self.rng.sample(symbols, 2):
+                    name = self.table.name_of(f)
+                    pool = [("value", v)
+                            for v in sorted(self.literals.get(name, ()))] \
+                        + typed_values(f)
+                    sets[name] = self.rng.choice(pool)
+                key = (tuple(sorted(sets.items())),
+                       json.dumps(base.plan, sort_keys=True))
+                if key in self.tried:
+                    self.trials += 1        # do not spin on a small space
+                    continue
+                self.tried.add(key)
+                batch.append((sets, base.plan, "two values at once", None))
+            for t in self.run_many(batch):
+                new = consider(t)
+                if new is not None:
+                    yield t, new
 
 
 def fuzz_paragraph(argv, para, *, cwd=None, env=None, budget=300, arrivals=1,
                    seed=1, timeout=5.0, max_events=20000, supply_calls=False,
-                   out=None) -> dict:
+                   out=None, threads=1) -> dict:
     """Fuzz one paragraph.  Writes the kept trials to `out` (an open
     file) as JSON lines and returns a summary."""
     rng = random.Random(seed)
@@ -543,7 +855,7 @@ def fuzz_paragraph(argv, para, *, cwd=None, env=None, budget=300, arrivals=1,
             mark = s.mark()
             ex = Explorer(s, mark, table, para, budget=budget,
                           timeout=timeout, max_events=max_events,
-                          supply_calls=supply_calls, rng=rng)
+                          supply_calls=supply_calls, rng=rng, threads=threads)
             for t, new in ex.explore():
                 rec = t.record(table.program, para, arrival, new)
                 records.append(rec)
@@ -589,6 +901,8 @@ def main(argv=None) -> int:
     ap.add_argument("--supply-calls", action="store_true",
                     help="do not really CALL other programs in trials")
     ap.add_argument("--out", help="write the kept trials here, as JSON lines")
+    ap.add_argument("--threads", type=int, default=1,
+                    help="trials made at the same time (default 1)")
     ap.add_argument("program", nargs=argparse.REMAINDER)
     args = ap.parse_args(argv)
     prog = [a for a in args.program if a != "--"]
@@ -609,7 +923,8 @@ def main(argv=None) -> int:
             r = fuzz_paragraph(prog, para, budget=args.budget,
                                arrivals=args.arrivals, seed=args.seed,
                                timeout=args.timeout,
-                               supply_calls=args.supply_calls, out=out)
+                               supply_calls=args.supply_calls, out=out,
+                               threads=args.threads)
             if not r["reached"]:
                 print(f"{para}: the run does not reach it")
                 continue

@@ -1,12 +1,16 @@
 """The witnesses witgen.py found for CardDemo's COACTUPC, as tapes.
 
-corpus/witnesses/COACTUPC_witgen holds the 155 tapes that keep all the
+corpus/witnesses/COACTUPC_witgen holds the 165 tapes that keep all the
 coverage of one search that started from nothing (report.txt there), and
 for each the decision outcomes its run took.  Each tape is a whole run:
 the communication area and EIB values the program is entered with, and
 the result of every CALL it makes (CICS commands and the date routine
 CSUTLDTC).  Played back with no controller, every run takes the outcomes
-recorded, and together they take 665 of the program's 774.
+recorded, and together they take 710 of the program's 774.
+
+It also holds the 35 outcomes the search reached only inside a paragraph,
+with values set at the paragraph's start: not coverage, but each can be
+tried again from what is recorded.
 """
 import gzip
 import json
@@ -21,10 +25,14 @@ from common import (BASE_FLAGS, CARDDEMO_DIR, CORPUS, FORK_COBC, REPO,
 CICS = REPO / "cobul" / "cics"
 sys.path.insert(0, str(CICS))
 
+sys.path.insert(0, str(REPO / "cobul"))
+
 from cicspp import preprocess        # noqa: E402
+import witgen                        # noqa: E402
 
 HERE = CORPUS / "witnesses" / "COACTUPC_witgen"
 EXPECTED = json.loads(gzip.decompress((HERE / "expected.json.gz").read_bytes()))
+PARAGRAPH_ONLY = 35
 
 
 @pytest.fixture(scope="module")
@@ -75,7 +83,8 @@ def test_the_tapes_replay_with_the_outcomes_recorded(built):
             if e["ev"] == "external":
                 assert e["supplied"] is True and e["tape"] >= 1
                 calls.add(e["name"])
-    assert len(covered) == EXPECTED["outcomes_covered"] == 665
+    assert len(EXPECTED["witnesses"]) == 165
+    assert len(covered) == EXPECTED["outcomes_covered"] == 710
     assert len(paragraphs) == EXPECTED["paragraphs_reached"] == 95
     assert calls == {"CICS", "CSUTLDTC"}
     # what no tape reaches of the 101 paragraphs: two that nothing
@@ -85,3 +94,30 @@ def test_the_tapes_replay_with_the_outcomes_recorded(built):
         "1230-EDIT-ALPHANUM-REQD", "1230-EDIT-ALPHANUM-REQD-EXIT",
         "1240-EDIT-ALPHANUM-OPT", "1240-EDIT-ALPHANUM-OPT-EXIT",
         "0000-MAIN-EXIT", "ABEND-ROUTINE-EXIT"}
+
+
+def test_the_paragraph_only_findings_can_be_tried_again(built):
+    """Outcomes that fuzzing reached inside a paragraph, with values set
+    at its start, and that no tape reaches.  Each record names the run
+    it was tried in, the arrival and the values: tried again, the
+    paragraph takes the outcome; no tape of the corpus does."""
+    d = built
+    only = EXPECTED["paragraph_only"]
+    assert len(only) == EXPECTED["outcomes_paragraph_only"] == PARAGRAPH_ONLY
+    whole = {tuple(x) for w in EXPECTED["witnesses"] for x in w["outcomes"]}
+    g = witgen.Gen([str(d / "CICSRUN"), "COACTUPC"], str(d),
+                   clean_env({"COB_LIBRARY_PATH": str(d)}), "COACTUPC",
+                   d / "again", buffer="CICS-COMMAREA", buflen="EIBCALEN",
+                   entry_scalars=["EIBCALEN", "EIBAID"])
+    g.open()
+    try:
+        for o in only:
+            want = (o["decision"], o["outcome"])
+            assert want not in whole
+            t = g.try_in_paragraph(witgen.Witness(o["entry"], o["calls"]),
+                                   o["paragraph"], o["arrival"], o["set"],
+                                   o["results"])
+            assert t is not None, want
+            assert want in t.outcomes("COACTUPC"), want
+    finally:
+        g.close()

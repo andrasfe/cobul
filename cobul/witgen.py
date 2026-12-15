@@ -26,8 +26,9 @@ the results of its outbound calls.  They are found like this:
 
 What counts as new while searching:
 
-* a decision outcome at a given arrival of its paragraph (the third time
-  1225-EDIT-ALPHA-REQD runs is not the first);
+* a decision outcome of a paragraph entered from a given place (an edit
+  paragraph performed for the first name is not the same performed for
+  the city), and for a place that enters it several times, which time;
 * for a decision that has not yet gone both ways, a value it compared
   that it had not compared before.  A count of errors that goes from 3
   to 2 is a step towards the branch for 0, and the run is kept to build
@@ -45,7 +46,10 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -56,7 +60,9 @@ from parafuzz import Explorer, Table, typed_values  # noqa: E402
 COLLECT = ["decision", "boundary", "prog_enter", "prog_exit", "external"]
 FIRST_BOUNDARY = "@first-boundary"
 HANDLE = "COBUL-HANDLE"      # cicspp: set by a result to take a HANDLE label
-ARRIVALS = 8                 # arrivals of a paragraph told apart
+ARRIVALS = 8                 # arrivals from one place that are told apart
+WAYS = 6                     # trials tried for one outcome a paragraph shows
+VARIANTS = 1                 # other values kept for a finding that was lifted
 VALUES = 24                  # compared values kept per operand of a decision
 
 
@@ -69,6 +75,9 @@ class Witness:
         self.cov = set()
         self.ctx = set()
         self.paras = []
+        self.sites = []             # (paragraph, where it was entered from)
+        self.step = False           # kept for a value only, not for a path
+        self.hot = set()            # (paragraph, site) where it went somewhere new
         self.parents = []
         self.combined = False
 
@@ -90,11 +99,39 @@ class Run:
         self.error = None
 
 
+_WORKER = None      # in a worker process: its own Gen, with its own program
+
+
+def _worker_init(args):
+    global _WORKER
+    g = Gen(**args)
+    g.open(light=True)
+    _WORKER = g
+
+
+def _worker_play(task):
+    """A whole run of a witness, and what it showed."""
+    entry, results, closed = task
+    _, run = _WORKER.play(Witness(entry, results))
+    return _WORKER.digest(run, set(closed))
+
+
+def _worker_values(task):
+    entry, results, para, site, refs = task
+    return _WORKER.values_at(Witness(entry, results), para, tuple(site), refs)
+
+
 class Gen:
     def __init__(self, argv, cwd, env, program, outdir, *,
                  buffer=None, bufsize=2000, buflen=None, entry_scalars=(),
                  budget=300, seed=1, timeout=5.0, max_events=50000,
-                 jobs_per_para=4):
+                 jobs_per_para=4, threads=1):
+        self.args = dict(argv=[str(a) for a in argv], cwd=str(cwd), env=env,
+                         program=program, outdir=str(outdir), buffer=buffer,
+                         bufsize=bufsize, buflen=buflen,
+                         entry_scalars=list(entry_scalars), timeout=timeout,
+                         max_events=max_events)
+        self.procs = None
         self.argv = [str(a) for a in argv]
         self.cwd, self.env, self.program = cwd, env, program
         self.out = Path(outdir)
@@ -104,6 +141,17 @@ class Gen:
         self.entry_scalars = list(entry_scalars)
         self.budget, self.timeout, self.max_events = budget, timeout, max_events
         self.jobs_per_para = jobs_per_para
+        # Runs made at the same time.  A run is a copy of the program,
+        # a process of its own, but reading what it reports is work for
+        # Python, and Python threads take turns at that.  So whole runs
+        # (combining, tracing) are given to that many worker processes,
+        # each with its own program to copy; the trials of the fuzzer,
+        # which are copies of one stopped run, are made by threads.
+        # What is found is looked at here, in the order the runs were
+        # asked for.
+        self.threads = max(int(threads), 1)
+        self.pool = ThreadPoolExecutor(self.threads) if self.threads > 1 else None
+        self.lock = threading.Lock()
         self.rng = random.Random(seed)
         self.witnesses = []
         self.covered = set()
@@ -111,12 +159,14 @@ class Gen:
         self.paras_covered = set()
         self.seen_keys = set()
         self.queue = []
+        self.parked = []
         self.done_jobs = set()
         self.para_jobs = {}
+        self.hot_jobs = {}
         self.deltas = []
         self.delta_keys = set()
         self.values = {}
-        self.src_memo = {}
+        self.src_all = {}
         self.bufmap = {}
         self.enc_cache = {}
         self.stats = dict(plays=0, trials=0, jobs=0, recipes=0, lifted=0,
@@ -124,11 +174,13 @@ class Gen:
                           taint_plays=0, combine_plays=0,
                           by_lift=0, by_combine=0, steps=0)
         self.history = []
+        self.local = {}             # outcome -> how a paragraph reached it
         self.t0 = time.time()
 
     # ---------------------------------------------------------- set-up
 
-    def open(self):
+    def open(self, light=False):
+        """light: only what a run needs (for a worker process)."""
         self.ctl = Controller()
         self.root = self.ctl.start(self.argv, cwd=self.cwd, env=self.env,
                                    stdout=subprocess.DEVNULL,
@@ -141,20 +193,39 @@ class Gen:
             if d.get("para") is not None:
                 self.own.setdefault(self.table.paragraphs[d["para"]]["name"],
                                     []).append(d["id"])
+        self.para_of = {d: p for p, ds in self.own.items() for d in ds}
         self.scratch = None
+        if light:
+            return
+        if self.threads > 1:
+            self.procs = ProcessPoolExecutor(
+                self.threads, mp_context=multiprocessing.get_context("spawn"),
+                initializer=_worker_init, initargs=(self.args,))
         if self.buffer:
             self.discover_buffer()
         if self.scratch is None:
             # a copy stopped inside the program, to ask what bytes a
             # value makes in a field
-            self.scratch, _ = self.play(Witness(), until=(FIRST_BOUNDARY, 0))
+            self.scratch, _ = self.play(Witness(), until=(FIRST_BOUNDARY, (0, 0)))
 
     def close(self):
+        if self.pool is not None:
+            self.pool.shutdown(wait=True)
+        if self.procs is not None:
+            self.procs.shutdown(wait=True, cancel_futures=True)
         try:
             self.root.kill()
         except Exception:
             pass
         self.ctl.close()
+
+    def each(self, fn, items):
+        """fn of every item, in order: at the same time when there are
+        threads for it."""
+        items = list(items)
+        if self.pool is None or len(items) < 2:
+            return [fn(x) for x in items]
+        return list(self.pool.map(fn, items))
 
     def log(self, *a):
         print(f"[{time.time() - self.t0:7.1f}s]", *a, flush=True)
@@ -197,10 +268,12 @@ class Gen:
         c.close()
 
     def play(self, wit, until=None):
-        """Run a witness in a copy.  With until=(paragraph, n) the copy
-        is returned stopped at that arrival; otherwise it runs to the
-        end and None is returned with what happened."""
-        self.stats["plays"] += 1
+        """Run a witness in a copy.  With until=(paragraph, site) the
+        copy is returned stopped at that arrival (site: see arrivals);
+        otherwise it runs to the end and None is returned with what
+        happened."""
+        with self.lock:
+            self.stats["plays"] += 1
         run = Run()
         c = self.root.rerun(self.m0, max_events=self.max_events)
         c.conn.settimeout(self.timeout)
@@ -213,7 +286,7 @@ class Gen:
             c.cmd("stops", events=events, collect=COLLECT, **kw)
             for name, value in wit.entry.items():
                 c.set(name, value)
-            seen = 0
+            seen = {}
             jumped = False
             stop = c.cont()
             while stop is not None:
@@ -252,10 +325,12 @@ class Gen:
                     run.end = e
                     break
                 if until and self.arrives(e, until[0]):
-                    if seen == until[1]:
+                    line = self.entered_from(e)
+                    k = seen.get(line, 0)
+                    seen[line] = k + 1
+                    if until[0] == FIRST_BOUNDARY or (line, k) == tuple(until[1]):
                         run.at = e
                         return c, run
-                    seen += 1
                 stop = c.cont()
         except (socket.timeout, TimeoutError):
             run.error = "timeout"
@@ -272,20 +347,47 @@ class Gen:
         return {(e["id"], e["outcome"]) for e in events
                 if e["ev"] == "decision" and e["prog"] == self.program}
 
-    def contexts(self, events):
-        """Decision outcomes with the arrival of their paragraph they
-        were taken in: (decision, outcome, arrival)."""
-        count, out = {}, set()
-        for e in events:
+    @staticmethod
+    def entered_from(e):
+        """The line a paragraph was entered from (0: the program's
+        entry)."""
+        return (e.get("from") or {}).get("line", 0) if e["ev"] == "boundary" \
+            else 0
+
+    def arrivals(self, events):
+        """Every arrival at a paragraph, in order: (paragraph, site, at)
+        with site = (the line it was entered from, how many times it
+        had been entered from there before) and at = the event's place
+        in the list.  The line tells the uses of a shared paragraph
+        apart: counting arrivals does not, because which arrival is
+        which changes with the path (in CardDemo's COACTUPC the second
+        and third part of the SSN are only edited when the first is
+        valid, so the second arrival at the numeric edit is the SSN's
+        second part in one run and the FICO score in another)."""
+        count, out = {}, []
+        for i, e in enumerate(events):
             if e.get("prog") != self.program:
                 continue
             if e["ev"] == "prog_enter" or (e["ev"] == "boundary"
                                            and e["kind"] != "return"):
-                p = e["to"]["para"]
-                count[p] = count.get(p, 0) + 1
-            elif e["ev"] == "decision":
-                n = count.get(e["at"]["para"], 1) - 1
-                out.add((e["id"], e["outcome"], min(max(n, 0), ARRIVALS - 1)))
+                p, line = e["to"]["para"], self.entered_from(e)
+                k = count.get((p, line), 0)
+                count[(p, line)] = k + 1
+                out.append((p, (line, k), i))
+        return out
+
+    def contexts(self, events):
+        """Decision outcomes with the arrival of their paragraph they
+        were taken in: (decision, outcome, site)."""
+        now, out = {}, set()
+        starts = {i: (p, site) for p, site, i in self.arrivals(events)}
+        for i, e in enumerate(events):
+            if i in starts:
+                p, (line, k) = starts[i]
+                now[p] = (line, min(k, ARRIVALS - 1))
+            elif e["ev"] == "decision" and e.get("prog") == self.program:
+                out.add((e["id"], e["outcome"],
+                         now.get(e["at"]["para"], (0, 0))))
         return out
 
     def new_values(self, events):
@@ -312,6 +414,63 @@ class Gen:
         return bool(self.contexts(events) - self.ctx_covered) \
             or bool(self.new_values(events))
 
+    def closed(self):
+        """The decisions that have gone both ways: their values are of
+        no interest any more."""
+        return {d for d, o in self.covered if (d, not o) in self.covered}
+
+    def digest(self, run, closed=None):
+        """What a run showed, in the little that is needed to judge it:
+        made where the run was made, so that the events themselves need
+        not travel between processes."""
+        closed = self.closed() if closed is None else closed
+        vals = set()
+        for e in run.events:
+            if e["ev"] != "decision" or e.get("prog") != self.program \
+                    or e["id"] in closed:
+                continue
+            for p in e.get("parts", []):
+                for side in ("left", "right"):
+                    v = p.get(side)
+                    if p.get(side + "_field") and isinstance(v, str):
+                        vals.add((e["id"], p["n"], side, v))
+        return {"end": run.end is not None, "cov": self.coverage(run.events),
+                "ctx": self.contexts(run.events), "vals": vals,
+                "externals": run.externals}
+
+    def shows_new(self, dg):
+        if dg["ctx"] - self.ctx_covered:
+            return True
+        closed = self.closed()
+        for d, n, side, v in dg["vals"]:
+            seen = self.values.get((d, n, side), ())
+            if d not in closed and v not in seen and len(seen) < VALUES:
+                return True
+        return False
+
+    def plays(self, wits):
+        """Whole runs of witnesses: the digest of each, in order."""
+        wits = list(wits)
+        if self.procs is None or len(wits) < 2:
+            return [self.digest(self.play(w)[1]) for w in wits]
+        self.stats["plays"] += len(wits)
+        closed = sorted(self.closed())
+        return list(self.procs.map(
+            _worker_play, [(w.entry, w.results, closed) for w in wits],
+            chunksize=max(len(wits) // (self.threads * 4), 1)))
+
+    def values_many(self, tasks):
+        """values_at for each (witness, paragraph, site, refs)."""
+        tasks = list(tasks)
+        if self.procs is None or len(tasks) < 2:
+            return [self.values_at(*t) for t in tasks]
+        self.stats["plays"] += len(tasks)
+        return list(self.procs.map(
+            _worker_values,
+            [(w.entry, w.results, para, list(n), refs)
+             for w, para, n, refs in tasks],
+            chunksize=max(len(tasks) // (self.threads * 4), 1)))
+
     def paragraphs(self, events):
         return [e["to"]["para"] for e in events
                 if e.get("prog") == self.program
@@ -334,7 +493,7 @@ class Gen:
             w = Witness({self.buffer: self.pattern(which)})
             if self.buflen:
                 w.entry[self.buflen] = str(self.bufsize)
-            c, run = self.play(w, until=(FIRST_BOUNDARY, 0))
+            c, run = self.play(w, until=(FIRST_BOUNDARY, (0, 0)))
             if c is None:
                 self.log("buffer discovery: no boundary reached", run.error)
                 return
@@ -369,22 +528,25 @@ class Gen:
     def encode(self, fid, kind, payload) -> bytes:
         """The bytes a field holds after it is given a value."""
         key = (fid, kind, payload)
-        if key not in self.enc_cache:
-            ref = f"#{fid}"
-            if self.scratch is None and kind != "hex":
-                return None
-            try:
-                if kind == "hex":
-                    self.enc_cache[key] = bytes.fromhex(payload)
-                    return self.enc_cache[key]
-                if kind == "cond":
-                    self.scratch.set(payload, True, prog=self.program)
-                else:
-                    self.scratch.set(ref, payload, prog=self.program)
-                got = self.scratch.get(ref, raw=True, prog=self.program)
-                self.enc_cache[key] = bytes.fromhex(got[0]["hex"])
-            except CobulError:
-                self.enc_cache[key] = None
+        if key in self.enc_cache:
+            return self.enc_cache[key]
+        if kind == "hex":
+            self.enc_cache[key] = bytes.fromhex(payload)
+            return self.enc_cache[key]
+        if self.scratch is None:
+            return None
+        ref = f"#{fid}"
+        with self.lock:             # one copy answers these, one at a time
+            if key not in self.enc_cache:
+                try:
+                    if kind == "cond":
+                        self.scratch.set(payload, True, prog=self.program)
+                    else:
+                        self.scratch.set(ref, payload, prog=self.program)
+                    got = self.scratch.get(ref, raw=True, prog=self.program)
+                    self.enc_cache[key] = bytes.fromhex(got[0]["hex"])
+                except CobulError:
+                    self.enc_cache[key] = None
         return self.enc_cache[key]
 
     def patch(self, buf, fid, kind, payload):
@@ -427,13 +589,12 @@ class Gen:
     def consider(self, wit, run, why, how="lift"):
         """A candidate that ran to its end in a copy.  It becomes a
         witness when the real run of its tape shows something new."""
-        if run.end is None:
+        dg = run if isinstance(run, dict) else self.digest(run)
+        if not dg["end"] or not self.shows_new(dg):
             return None
-        cov = self.coverage(run.events)
-        if not self.is_new(run.events):
-            return None
+        cov = dg["cov"]
         wit.results = [{**x["result"], "_cmd": x["_cmd"], "_name": x["_name"]}
-                       for x in run.externals]
+                       for x in dg["externals"]]
         if wit.key() in self.seen_keys:
             return None
         self.seen_keys.add(wit.key())
@@ -449,14 +610,20 @@ class Gen:
         if not (ctx - self.ctx_covered) and not values:
             (self.out / f"{name}.tape.jsonl").unlink()
             return None
-        if not (ctx - self.ctx_covered):
+        wit.step = not (ctx - self.ctx_covered)
+        if wit.step:
             self.stats["steps"] += 1
+        # where this run went somewhere no run had gone: the places to
+        # fuzz from this run in particular
+        wit.hot = {(self.para_of.get(d), site)
+                   for d, _, site in ctx - self.ctx_covered}
         for d, n, side, v in values:
             self.values.setdefault((d, n, side), set()).add(v)
         new = real - self.covered
         wit.id = len(self.witnesses)
         wit.cov, wit.ctx = real, ctx
         wit.paras = self.paragraphs(events)
+        wit.sites = [(p, site) for p, site, _ in self.arrivals(events)]
         wit.origin = why
         self.witnesses.append(wit)
         self.covered |= real
@@ -483,14 +650,17 @@ class Gen:
                    for d in self.own.get(para, []) for o in (True, False))
 
     def schedule(self, wit):
-        count = {}
-        for p in wit.paras:
-            n = count.get(p, 0)
-            count[p] = n + 1
-            if n < ARRIVALS and self.own.get(p) \
+        for p, n in wit.sites:
+            if n[1] < ARRIVALS and self.own.get(p) \
                     and (wit.id, p, n) not in self.done_jobs:
                 self.done_jobs.add((wit.id, p, n))
                 self.queue.append((wit, p, n))
+
+    @staticmethod
+    def at(para, site):
+        """A paragraph and where it was entered from, for the log."""
+        line, k = site
+        return f"{para}@{line}" + (f"#{k}" if k else "")
 
     # ---------------------------------------------------------- lifting
 
@@ -591,27 +761,37 @@ class Gen:
         out = {x: [] for x in names}
         if base is None:
             return out, None
-        for src in self.sources(externals):
-            f = self.source_field(src)
-            if not f:
-                continue
-            for s in self.sentinels(f):
-                self.stats["taint_plays"] += 1
-                vals = self.values_at(
-                    self.apply_source(wit, src, "value", s, externals),
-                    para, n, refs)
+        # each input given a value that shows where it goes; a second
+        # value for those whose first one keeps the run from arriving
+        sources = self.sources(externals)
+        texts = [self.sentinels(f) if f else []
+                 for f in map(self.source_field, sources)]
+        got, left = {}, list(range(len(sources)))
+        for turn in (0, 1):
+            tasks = [(i, texts[i][turn]) for i in left if turn < len(texts[i])]
+            self.stats["taint_plays"] += len(tasks)
+            found = self.values_many(
+                (self.apply_source(wit, sources[i], "value", s, externals),
+                 para, n, refs) for i, s in tasks)
+            left = []
+            for (i, s), vals in zip(tasks, found):
                 if vals is None:
-                    continue        # the run no longer arrives here
-                for x, b, v in zip(names, base, vals):
-                    if v != b:
-                        # does the field hold the input, or a part of it?
-                        got = bytes.fromhex(v).decode("latin-1") \
-                            .rstrip(" \x00") if isinstance(v, str) else ""
-                        off = s.find(got) if got else -1
-                        if off < 0 and got and got.startswith(s):
-                            off = 0
-                        out[x].append((src, off >= 0, max(off, 0)))
-                break
+                    left.append(i)
+                else:
+                    got[i] = (s, vals)
+        for i, src in enumerate(sources):
+            if i not in got:
+                continue
+            s, vals = got[i]
+            for x, b, v in zip(names, base, vals):
+                if v != b:
+                    # does the field hold the input, or a part of it?
+                    text = bytes.fromhex(v).decode("latin-1") \
+                        .rstrip(" \x00") if isinstance(v, str) else ""
+                    off = s.find(text) if text else -1
+                    if off < 0 and text and text.startswith(s):
+                        off = 0
+                    out[x].append((src, off >= 0, max(off, 0)))
         return out, dict(zip(names, base))
 
     def value_of(self, name, kind, payload):
@@ -725,29 +905,51 @@ class Gen:
         return None if w.key() == wit.key() else w
 
     def combine(self, wits, deltas):
-        """Intersect: each change of inputs on each witness."""
+        """Intersect: each change of inputs on each witness that arrives
+        where the change was found.  (A run that never gets to the edit
+        of the month has no use for a valid month.)"""
+        todo = []
+
+        def flush():
+            for (w, why), dg in zip(todo, self.plays(w for w, _ in todo)):
+                if dg["end"] and self.shows_new(dg):
+                    self.seen_keys.discard(w.key())
+                    self.consider(w, dg, why, "combine")
+            todo.clear()
+
+        # with workers, enough at a time to keep them all busy
+        many = self.threads * 8 if self.procs is not None else 1
+
         for wit in wits:
-            for delta, why in deltas:
+            arrives = set(wit.sites)
+            for delta, why, where in deltas:
+                if where not in arrives:
+                    continue
                 w = self.apply_delta(wit, delta)
                 if w is None or w.key() in self.seen_keys:
                     continue
                 self.seen_keys.add(w.key())
                 self.stats["combine_plays"] += 1
-                _, r = self.play(w)
-                if r.end is None:
-                    continue
-                if self.is_new(r.events):
-                    self.seen_keys.discard(w.key())
-                    self.consider(w, r, f"w{wit.id:04d} with {why}", "combine")
+                todo.append((w, f"w{wit.id:04d} with {why}"))
+                if len(todo) >= many:
+                    flush()
+        flush()
 
     # ---------------------------------------------------------- fuzzing
 
     def job(self, wit, para, n):
         """Fuzz one paragraph where a witness arrives, and lift what the
         fuzzing found."""
-        if not self.uncovered_own(para, n) or \
-                self.para_jobs.get((para, n), 0) >= self.jobs_per_para:
+        if not self.uncovered_own(para, n):
             return
+        if self.para_jobs.get((para, n), 0) >= self.jobs_per_para:
+            # fuzzed often enough from other runs.  A run that went
+            # somewhere new right here still gets its turn: what the
+            # others arrive with is not what it arrives with.
+            if (para, n) not in wit.hot or \
+                    self.hot_jobs.get((para, n), 0) >= self.jobs_per_para:
+                return
+            self.hot_jobs[(para, n)] = self.hot_jobs.get((para, n), 0) + 1
         self.para_jobs[(para, n)] = self.para_jobs.get((para, n), 0) + 1
         self.stats["jobs"] += 1
         c, run = self.play(wit, until=(para, n))
@@ -759,23 +961,41 @@ class Gen:
         mark = c.mark()
         ex = WExplorer(c, mark, self.table, para, budget=self.budget,
                        timeout=self.timeout, max_events=5000,
-                       supply_calls=True, rng=self.rng)
+                       supply_calls=True, rng=self.rng,
+                       threads=self.threads, pool=self.pool)
         ex.gen, ex.base_buf = self, wit.entry.get(self.buffer)
         try:
-            for t, _ in ex.explore():
-                if t.origin == "real" or not t.ok:
-                    continue
-                outs = {(d["id"], d["outcome"]) for d in t.decisions
-                        if d["prog"] == self.program}
-                # what the trial shows that no witness does: an outcome,
-                # or an outcome of this paragraph at this arrival
-                fresh = {x for x in outs if x not in self.covered} | \
-                    {(d, o, n) for d, o in outs
-                     if d in own and (d, o, n) not in self.ctx_covered}
-                if fresh:
-                    recipes.append((t, fresh))
+            for _ in ex.explore():
+                pass
         except (CobulError, OSError) as exc:
             self.log(f"   fuzzing {para}: {exc}")
+        # Every trial that shows what no witness does: an outcome, or an
+        # outcome of this paragraph at this arrival.  The first trial to
+        # show something is often one that cannot be lifted (a value
+        # that an earlier paragraph rejects), so a few are kept for each.
+        ways = {}
+        for t in sorted(ex.all or [], key=lambda t: bool(t.focus and t.focus[1])):
+            if t.origin == "real" or not t.ok:
+                continue
+            outs = {(d["id"], d["outcome"]) for d in t.decisions
+                    if d["prog"] == self.program}
+            fresh = {x for x in outs if x not in self.covered} | \
+                {(d, o, n) for d, o in outs
+                 if d in own and (d, o, n) not in self.ctx_covered}
+            fresh = {x for x in fresh if ways.get(x, 0) < WAYS}
+            if fresh:
+                for x in fresh:
+                    ways[x] = ways.get(x, 0) + 1
+                    if len(x) == 2 and x not in self.local:
+                        self.local[x] = {
+                            "paragraph": para, "arrival": list(n),
+                            "witness": wit.id,
+                            "set": {k: ({"hex": v} if kind == "hex" else
+                                        True if kind == "cond" else v)
+                                    for k, (kind, v) in t.sets.items()},
+                            "results": {str(k): v for k, v in t.plan.items()},
+                            "derived": t.why}
+                recipes.append((t, fresh))
         self.stats["trials"] += ex.trials
         try:
             c.drop(mark)
@@ -787,19 +1007,38 @@ class Gen:
         before = len(self.covered), len(self.witnesses)
         self.stats["recipes"] += len(recipes)
         names = sorted({x for t, _ in recipes for x in t.sets})
-        taint = {x: [self.src_memo[(para, n, x)]] for x in names
-                 if (para, n, x) in self.src_memo}
-        traced = False
+        # which inputs a field comes from at this arrival is the same for
+        # every run that made the same calls before it: traced once
+        shape = hash(tuple(x["_cmd"] for x in externals))
+        taint = {x: self.src_all[(para, n, shape, x)] for x in names
+                 if (para, n, shape, x) in self.src_all}
+        need = [x for x in names if x not in taint]
         found = []
-        for t, fresh in recipes:
+        won = {}                    # outcome lifted -> [the order used, variants]
+        label = self.at(para, n)
+        for t, fresh0 in recipes:
             def hit(events):
                 return (self.coverage(events) | self.contexts(events)) & fresh
-            fresh = {x for x in fresh
+            fresh = {x for x in fresh0
                      if x not in self.covered and x not in self.ctx_covered}
             if not fresh:
+                # another trial for an outcome just lifted: its values are
+                # kept as a change of inputs too.  One valid year is not
+                # enough when the day it meets is 29 February.
+                x = next((x for x in fresh0
+                          if x in won and won[x][1] < VARIANTS), None)
+                if x is not None:
+                    _, unlifted, delta = self.lift(wit, para, n, externals, t,
+                                                   taint, won[x][0])
+                    dk = json.dumps(delta, sort_keys=True)
+                    if delta and not unlifted and dk not in self.delta_keys:
+                        self.delta_keys.add(dk)
+                        found.append((delta, f"{label}: {t.why} (another value)",
+                                      (para, n)))
+                        won[x][1] += 1
                 continue
             got = None
-            tried = set()
+            tried = {wit.key()}     # the run as it is shows nothing new
             for attempt in (0, 1):
                 for order in (("taint", "inside", "buf"),
                               ("buf", "inside", "taint"),
@@ -813,26 +1052,28 @@ class Gen:
                     if r.end is None or not hit(r.events):
                         continue
                     got = True
+                    count = [order, 0]      # one count for all it showed
+                    for x in hit(r.events):
+                        won.setdefault(x, count)
                     dk = json.dumps(delta, sort_keys=True)
                     if delta and dk not in self.delta_keys:
                         self.delta_keys.add(dk)
-                        found.append((delta, f"{para}#{n}: {t.why}"))
-                    self.consider(w, r, f"{para}#{n}: {t.why}")
+                        found.append((delta, f"{label}: {t.why}", (para, n)))
+                    self.consider(w, r, f"{label}: {t.why}")
                     break
-                if got or traced or not names:
+                if got or not need:
                     break
-                # no luck with the sources remembered: find them by trying
-                traced = True
-                more, _ = self.taint(wit, para, n, externals, names)
-                for x, srcs in more.items():
-                    taint[x] = sorted(srcs, key=lambda y: not y[1])
-                    if srcs and taint[x][0][1]:
-                        self.src_memo[(para, n, x)] = taint[x][0]
+                # fields with no source known yet: find them by trying
+                more, _ = self.taint(wit, para, n, externals, need)
+                for x in need:
+                    taint[x] = sorted(more.get(x, []), key=lambda y: not y[1])
+                    self.src_all[(para, n, shape, x)] = taint[x]
+                need = []
             if got:
                 self.stats["lifted"] += 1
             else:
                 self.stats["lift_failed"] += 1
-        self.log(f"job w{wit.id:04d} {para}#{n}: {ex.trials} trials, "
+        self.log(f"job w{wit.id:04d} {self.at(para, n)}: {ex.trials} trials, "
                  f"{len(recipes)} recipes, {len(found)} changes of inputs kept, "
                  f"{len(self.covered) - before[0]} outcomes and "
                  f"{len(self.witnesses) - before[1]} witnesses more")
@@ -848,20 +1089,52 @@ class Gen:
             # every witness gets every change of inputs found so far
             fresh = [w for w in self.witnesses if not w.combined]
             if fresh and self.deltas:
-                w = fresh[0]
+                # the newest run that went somewhere new first: the one
+                # that got furthest is the one to build on.  Runs kept
+                # only for a value they compared wait their turn.
+                w = max(fresh, key=lambda w: (not w.step,
+                                              -w.id if w.step else w.id))
                 w.combined = True
                 self.combine([w], list(self.deltas))
                 continue
             for w in fresh:
                 w.combined = True
-            if not self.queue:
-                break
-            # the arrival fuzzed least so far, then the one with most
-            # outcomes left
-            self.queue.sort(key=lambda j: (self.para_jobs.get((j[1], j[2]), 0),
-                                           -self.uncovered_own(j[1], j[2])))
-            wit, para, n = self.queue.pop(0)
-            self.job(wit, para, n)
+            # Which arrivals can still be fuzzed: something is left to
+            # find there, and it has not been fuzzed from as many runs
+            # as asked for (a run that went somewhere new right there
+            # has a turn of its own).  The others are put aside.
+            left, ready = {}, []
+            for j in self.queue:
+                k = (j[1], j[2])
+                if k not in left:
+                    left[k] = self.uncovered_own(*k)
+                if not left[k]:
+                    continue
+                if self.para_jobs.get(k, 0) < self.jobs_per_para or \
+                        (k in j[0].hot
+                         and self.hot_jobs.get(k, 0) < self.jobs_per_para):
+                    ready.append(j)
+                else:
+                    self.parked.append(j)
+            self.queue = ready
+            if not ready:
+                if not self.parked:
+                    break
+                # every arrival has had its turns and there is time
+                # left: one more run for each
+                self.jobs_per_para += 1
+                self.queue, self.parked = self.parked, []
+                self.log(f"another round: each arrival fuzzed from up to "
+                         f"{self.jobs_per_para} runs")
+                continue
+            # the arrival fuzzed least so far, then where a run got
+            # further, then the one with most outcomes left
+            j = min(ready, key=lambda j: (
+                self.para_jobs.get((j[1], j[2]), 0),
+                (j[1], j[2]) not in j[0].hot,
+                -left[(j[1], j[2])], -j[0].id))
+            ready.remove(j)
+            self.job(*j)
 
     # ------------------------------------------------------ the result
 
@@ -873,6 +1146,47 @@ class Gen:
                     "origin": w.origin, "parents": w.parents,
                     "entry": w.entry, "results": w.results,
                     "outcomes": sorted(w.cov), "paragraphs": w.paras}) + "\n")
+        with open(self.out / "paragraph_only.jsonl", "w") as f:
+            for (d, o), how in sorted(self.paragraph_only().items()):
+                dec = self.table.decisions[d]
+                f.write(json.dumps({
+                    "decision": d, "outcome": o, "stmt": dec["stmt"],
+                    "line": dec["line"], **how,
+                    "tape": f"w{how['witness']:04d}.tape.jsonl"}) + "\n")
+
+    def try_in_paragraph(self, wit, para, n, sets, results=None):
+        """One trial: the witness run up to an arrival at the paragraph
+        (n = [line it is entered from, which time from there]), the
+        values set there, the paragraph run to its end
+        with the results given for the calls inside it.  Returns the
+        trial (parafuzz.Trial) or None when the run does not arrive.
+        sets is name -> value, {"hex": ...} or True for a condition
+        name, as paragraph_only.jsonl has it."""
+        c, _ = self.play(wit, until=(para, n))
+        if c is None:
+            return None
+        mark = c.mark()
+        ex = WExplorer(c, mark, self.table, para, budget=1,
+                       timeout=self.timeout, max_events=5000,
+                       supply_calls=True, rng=self.rng)
+        ex.gen, ex.base_buf = self, wit.entry.get(self.buffer)
+        kinds = {k: ("cond", k) if v is True else
+                 ("hex", v["hex"]) if isinstance(v, dict) else ("value", v)
+                 for k, v in sets.items()}
+        try:
+            return ex.run(kinds, {int(k): v for k, v in (results or {}).items()})
+        finally:
+            try:
+                c.drop(mark)
+            except CobulError:
+                pass
+            self.shut(c)
+
+    def paragraph_only(self):
+        """Outcomes that a paragraph was seen to reach with values set
+        at its start, and that no whole run reaches."""
+        return {x: how for x, how in self.local.items()
+                if x not in self.covered}
 
     def minimal(self):
         """Greedy set cover: the fewest witnesses with all the coverage."""
@@ -891,7 +1205,16 @@ class WExplorer(Explorer):
     """parafuzz's explorer, for a program run by a driver that passes it
     an entry buffer and whose outbound calls are all supplied."""
 
-    def run(self, sets, plan, why=""):
+    all = None
+
+    def run_many(self, items):
+        if self.all is None:
+            self.all = []
+        done = super().run_many(items)
+        self.all += done
+        return done
+
+    def attempt(self, sets, plan, why="", focus=None):
         # a HANDLE label is taken once: the next result puts it back
         plan = dict(plan)
         for slot in sorted(plan):
@@ -902,7 +1225,7 @@ class WExplorer(Explorer):
                     nxt["fields"] = {**nxt.get("fields", {}), HANDLE: "0"}
                     plan[slot + 1] = nxt
         sets = {k: v for k, v in sets.items() if k != HANDLE}
-        return super().run(sets, plan, why)
+        return super().attempt(sets, plan, why, focus)
 
     def default_result(self, desc):
         return {} if desc["op"] == "call" else None
@@ -956,20 +1279,25 @@ def report(g: Gen, path):
     possible = 2 * len(t.decisions)
     named = [p["name"] for p in t.paragraphs if p["name"]]
     chosen = g.minimal()
+    local = g.paragraph_only()
     lines = [
         f"program            {g.program}",
         f"paragraphs reached {len(g.paras_covered & set(named))} of {len(named)}",
-        f"decision outcomes  {len(g.covered)} of {possible}",
+        f"decision outcomes  {len(g.covered)} of {possible} in whole runs",
+        f"                   {len(local)} more only inside a paragraph, with "
+        f"values set at its start",
         f"witnesses          {len(g.witnesses)} found, {len(chosen)} needed "
         f"for the same coverage",
         f"seconds            {time.time() - g.t0:.0f}",
         "counts             " + json.dumps(g.stats),
-        "", "paragraph: own outcomes covered / possible"]
+        "", "paragraph: own outcomes in whole runs + only inside the "
+        "paragraph / possible"]
     for p in named:
         own = g.own.get(p, [])
         cov = sum((d, o) in g.covered for d in own for o in (True, False))
+        loc = sum((d, o) in local for d in own for o in (True, False))
         mark = " " if p in g.paras_covered else "!"
-        lines.append(f" {mark} {p:34s} {cov:3d} / {2 * len(own):3d}")
+        lines.append(f" {mark} {p:34s} {cov:3d} + {loc:2d} / {2 * len(own):3d}")
     lines += ["", "witnesses needed:"]
     for w in chosen:
         lines.append(f"  w{w.id:04d} {len(w.cov):4d} outcomes, "
@@ -979,6 +1307,7 @@ def report(g: Gen, path):
         "program": g.program, "paragraphs": len(named),
         "paragraphs_reached": len(g.paras_covered & set(named)),
         "outcomes_possible": possible, "outcomes_covered": len(g.covered),
+        "outcomes_paragraph_only": len(local),
         "witnesses": len(g.witnesses), "witnesses_needed": [w.id for w in chosen],
         "stats": g.stats, "history": g.history,
         "not_reached": [p for p in named if p not in g.paras_covered],
@@ -1019,6 +1348,9 @@ def main(argv=None) -> int:
                     help="how many witnesses an arrival of a paragraph is "
                     "fuzzed from (default 4)")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--threads", type=int, default=1,
+                    help="runs of the program made at the same time "
+                    "(default 1)")
     ap.add_argument("command", nargs=argparse.REMAINDER)
     a = ap.parse_args(argv)
     command = [x for x in a.command if x != "--"]
@@ -1035,7 +1367,8 @@ def main(argv=None) -> int:
         if env.get("COB_LIBRARY_PATH") else "")
     g = Gen(command, where, env, a.program, a.out, buffer=a.buffer,
             bufsize=a.bufsize, buflen=a.buflen, entry_scalars=a.entry,
-            budget=a.budget, seed=a.seed, jobs_per_para=a.jobs)
+            budget=a.budget, seed=a.seed, jobs_per_para=a.jobs,
+            threads=a.threads)
     g.open()
     try:
         g.run(a.seconds)

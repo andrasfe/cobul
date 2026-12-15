@@ -377,9 +377,13 @@ cobc -x -fcobul -fcobul-decisions ... PROG.cbl
   own result.
 - **`left`, `right`**: the values compared, in the fixed form, when the
   operand is a data item, a literal or a figurative constant. An operand that
-  is an expression or a function is left out, because reporting it would mean
-  computing it a second time. `op` is `=`, `<`, `<=`, `>`, `>=`, `<>`, or the
-  name of a class test (`NUMERIC`, `ALPHABETIC`, ...).
+  is an expression is left out, because reporting it would mean computing it
+  a second time. The value of a function is reported when computing it again
+  changes nothing: `UPPER-CASE`, `LOWER-CASE`, `TRIM`, `REVERSE`, `NUMVAL`,
+  `NUMVAL-C`, `TEST-NUMVAL`, `TEST-NUMVAL-C`, `LENGTH` and `BYTE-LENGTH`, of
+  data items, literals or such functions. Any other function (`RANDOM`,
+  `CURRENT-DATE`, a user function) is left out. `op` is `=`, `<`, `<=`, `>`,
+  `>=`, `<>`, or the name of a class test (`NUMERIC`, `ALPHABETIC`, ...).
 - **Stops**: `"decision"` can be named in `stops`; it is not a stop by
   default.
 - The condition's own code is unchanged: each comparison is passed through a
@@ -473,10 +477,28 @@ CLASSIFY-PARA: 150 trials, 6 kept, 6 of 6 outcomes of its 3 decisions
 - **How**: the program runs for real up to the paragraph, where the stop is
   marked. Trial zero is a copy with nothing set: the values the run holds.
   Each further trial is a copy from the mark with some values set, run with
-  `finish`. New trials come, in this order, from the values the decisions of
-  kept trials compared fields with (the value itself and its neighbours),
-  from other results for each external operation met, and from values
-  shaped by each field's type and 88-levels.
+  `finish`. New trials come from the values the decisions of kept trials
+  compared fields with (the value itself and its neighbours), from other
+  results for each external operation met, and from values shaped by each
+  field's type and 88-levels. Two trials of the first two kinds are run for
+  each one of the last.
+- **Values the paragraph copies before it tests them**: `MOVE IN-SSN TO
+  WS-PART`, then `IF BAD-PART`. Setting `WS-PART` at the start does nothing.
+  So each text item the paragraph reads is once given a text with a
+  different character in every place (`1234...`, then `ABCD...`), and where
+  that text turns up in a compared value shows which places of which item
+  the value is made of. The decision is then tried the other way through
+  those items: all of them together, and each one alone. A value strung
+  together from two items (a state and the first two digits of a zip code)
+  is handled the same way. Where the compiler names the item (`left_from`,
+  below), no such trial is needed.
+- **Conditions of many parts**: with `AND` and `OR` the parts after the one
+  that settles the condition are not evaluated, so the last part a decision
+  shows is the one to change. A trial that gets one part further is built
+  on at once, before anything else: forty comparisons joined by `AND` take
+  about forty trials.
+- For a condition name with a long list of values, eight of them, spread
+  over the list, are tried.
 - **What is kept**: a trial that took the paragraph somewhere no kept trial
   did: a decision outcome, a part of a condition, or a way of ending. One
   JSON line each: `set`, `supplied`, `decisions` (with the values compared),
@@ -491,21 +513,29 @@ CLASSIFY-PARA: 150 trials, 6 kept, 6 of 6 outcomes of its 3 decisions
   them, or `--supply-calls` is given.
 - A trial that loops without crossing a paragraph boundary makes no events;
   it is killed after `--timeout` seconds and recorded as such.
+- **`--threads N`** makes N trials at a time. Each trial is a copy of the
+  program, a process of its own, so N processors work; the trials are taken
+  N at a time before any of them has run, and their results are looked at in
+  the order they were taken, so two runs with the same N give the same
+  records.
 
 It rests on three things the fork provides beyond the spec:
 
 - **`reads` and `writes` per paragraph** in the field table file: the data
   items its statements refer to, from the compiler's cross-reference. A
   reference that receives a value is a write, any other a read (so `ADD 1 TO
-  X` is a write of X only). Line numbers are all the cross-reference keeps:
-  a reference in a copybook is attributed by its line number alone. Each
-  decision also has `para` (the paragraph whose code holds it, for a line of
-  a copybook too), and each FILE record `file`.
+  X` is a write of X only). A line of a copybook counts for the paragraph it
+  is in: a paragraph of the copybook, or the paragraph of the program that
+  has the `COPY`. Each decision also has `para` (the paragraph whose code
+  holds it, for a line of a copybook too), and each FILE record `file`.
 - **Named operands**: a decision part has `left_field` and `right_field`
-  when the operand is a data item, with its subscripts (`WS-CODE(2)`); a
-  pending `CALL` has `arg_fields`, a pending `ACCEPT` has `field`. An
-  argument is named by the item itself; an item that `REDEFINES` it is named
-  only when nothing else has those bytes.
+  when the operand is a data item, with its subscripts (`WS-CODE(2)`). When
+  the operand is a part of one item (`WS-TEXT(1:3)`) or a function of one
+  item (`FUNCTION UPPER-CASE (FUNCTION TRIM (WS-NAME))`), it has `left_from`
+  or `right_from` instead: the item, when that is not in a table. A pending
+  `CALL` has `arg_fields`, a pending `ACCEPT` has `field`. An argument is
+  named by the item itself; an item that `REDEFINES` it is named only when
+  nothing else has those bytes.
 - **`collect`** in `stops`: event types that are kept and delivered with the
   next stop (`"collected": [...]`) instead of being stops, so one `finish`
   returns every decision of the paragraph. At most 20,000 are kept;
@@ -519,11 +549,12 @@ results of the program's calls) and nothing else, so it replays with no
 controller. It starts from nothing: no stored inputs, no seeds.
 
 ```
-cobul/witgen.py --program COACTUPC --cics --out found --seconds 1500 -- ./CICSRUN COACTUPC
+cobul/witgen.py --program COACTUPC --cics --threads 8 --out found --seconds 900 -- ./CICSRUN COACTUPC
 found/w0000.tape.jsonl ...     one tape per witness
 found/witnesses.jsonl          entry values, results, outcomes and paragraphs of each
 found/report.txt               coverage per paragraph, and the smallest set of
                                witnesses that keeps it
+found/paragraph_only.jsonl     outcomes reached only inside a paragraph (below)
 ```
 
 How it works:
@@ -539,19 +570,31 @@ How it works:
    character is different, and see which needed field holds which of those
    characters at the arrival.
 3. **Run the lifted inputs from the start.** Only what that run shows
-   counts. A local finding the program cannot arrive with is dropped here.
-   A run that shows something new becomes a witness: its tape is written
-   and played for real, and the real run's outcomes are the ones recorded.
+   counts. A local finding the program cannot arrive with is dropped here:
+   the first trial to show an outcome is often one an earlier paragraph
+   rejects (a state code that is not a state), so up to six trials are
+   tried for each outcome. A run that shows something new becomes a
+   witness: its tape is written and played for real, and the real run's
+   outcomes are the ones recorded.
 4. **Intersect.** A lift that worked is kept as a change of inputs (this
    map field gets that value, that call answers so). Every change is tried
    on every other witness. Branches that need several local findings in one
    run, such as "all earlier fields valid, this one not", are reached this
    way.
 
-What counts as new while searching is a decision outcome at a given arrival
-of its paragraph, and, for a decision that has not yet gone both ways, a
-value it had not compared before: a count of errors going from 3 to 2 is
-kept as a step towards the branch for 0.
+What counts as new while searching is a decision outcome of a paragraph
+entered from a given line (an edit paragraph performed for the first name is
+not the same performed for the city), and, for a decision that has not yet
+gone both ways, a value it had not compared before: a count of errors going
+from 3 to 2 is kept as a step towards the branch for 0.
+
+- **Order.** The run that most recently went somewhere new is combined
+  first, and is fuzzed where it went somewhere new even when that arrival
+  has had its share of runs (`--jobs`). When every arrival has had its
+  share and time is left, each gets one more.
+- **More than one value.** For a finding that was lifted, one more trial
+  with other values is kept as a change of inputs. A change is tried only
+  on runs that arrive where it was found.
 
 - **Outbound calls**: every `CALL` the program makes is answered from the
   witness, whatever is called (`CICS`, a subprogram that is not there).
@@ -562,58 +605,144 @@ kept as a step towards the branch for 0.
   found by running with a pattern in it.
 - A `HANDLE` label is taken once: the result after the one that sets
   `COBUL-HANDLE` puts it back to 0.
+- **`--threads N`** makes N runs at a time. Whole runs (combining changes
+  of inputs, tracing a value to an input) are given to N worker processes,
+  each with its own program to copy; the fuzzer's trials, which are copies of
+  one stopped run, are made by N threads. Results are looked at in the order
+  the runs were asked for. Timings are below.
+
+**Outcomes reached only inside a paragraph.** Some outcomes the fuzzing
+reaches with values set at the paragraph's start, and no whole run reaches
+them: the value is not an input (a switch nothing sets, a message an earlier
+edit left), or the search did not find the inputs. They are not coverage
+and are not counted as such. The report gives their number on a line of its
+own and per paragraph, and `paragraph_only.jsonl` has one line each: the
+decision and outcome, the paragraph and arrival, the witness whose run the
+trial was made in (`tape`), the values `set`, the `results` supplied to the
+calls inside the paragraph. `Gen.try_in_paragraph` repeats such a trial.
+This is the same kind of evidence as a test that calls a paragraph directly
+with chosen values in working storage: it shows what the paragraph does, not
+that the program gets there.
 
 ### What it found for CardDemo's `COACTUPC`
 
 `COACTUPC` is the account update screen: 4,236 lines, 101 paragraphs, 387
 decisions, `EXEC CICS` commands and a `CALL` of the date routine `CSUTLDTC`.
-One search, from nothing, on one core (`--seconds 1500 --budget 400 --jobs
-6`):
+One search, from nothing (`--threads 8 --seconds 900 --budget 400 --jobs 6`):
 
 | | |
 |---|---|
-| decision outcomes taken | 665 of 774 (86%) |
+| decision outcomes taken in whole runs | 710 of 774 (92%) |
+| decisions taken both ways | 336 of 387 |
 | paragraphs reached | 95 of 101 |
-| witnesses | 650 kept while searching, 155 needed for that coverage |
-| real runs that differed from the copy they were found in | 0 of 650 |
-| time | 352 outcomes after 6 s, 501 after 1 min, 654 after 5 min, 665 after 8 min; nothing new in the 10 min after |
-| work | 101,270 fuzz trials, 95,403 runs to trace inputs, 102,311 runs to combine |
+| outcomes reached only inside a paragraph | 35 more |
+| witnesses | 823 kept while searching, 165 needed for that coverage |
+| real runs that differed from the copy they were found in | 0 of 823 |
+| time | 298 outcomes after 6 s, 557 after 1 min, 682 after 3 min, 700 after 5 min, 710 after 5 min 51 s; nothing new in the 9 min after |
+| work | 533,600 fuzz trials, 65,749 runs to trace inputs, 208,853 runs to combine |
 
-449 of the outcomes came from lifting one local finding, 216 from combining
-them. The 155 tapes are in `tests/corpus/witnesses/COACTUPC_witgen/` with the
-report, and `test_witgen_corpus.py` plays them back.
+521 of the outcomes came from lifting one local finding, 189 from combining
+them. The 165 tapes are in `tests/corpus/witnesses/COACTUPC_witgen/` with the
+report and the 35 paragraph-only findings, and `test_witgen_corpus.py` plays
+the tapes back and tries the findings again.
 
-What is not reached:
+What is not reached, 29 outcomes:
 
-- **14 outcomes are in two paragraphs nothing performs**
-  (`1230-EDIT-ALPHANUM-REQD`, `1240-EDIT-ALPHANUM-OPT`). The other four
-  paragraphs not reached are exits after the program has returned.
-- **32 are `IF WS-RETURN-MSG-OFF` taken as true**: this edit is the first
-  one to fail. Each needs every earlier field valid and one particular field
-  invalid, about 25 fields in all.
-- **30 are in `3300-SETUP-SCREEN-ATTRS`**, which marks the fields in error:
-  the same combinations.
-- **32 others**, many of them behind "no field in error at all" (`IF
-  INPUT-ERROR` false), which no witness reaches. The search gets closer one
-  valid field at a time and stops short: a valid telephone area code, for
-  one, is a value from a long list, and `VALID-GENERAL-PURP-CODE` is never
-  true.
+- **14 are in two paragraphs nothing performs** (`1230-EDIT-ALPHANUM-REQD`,
+  `1240-EDIT-ALPHANUM-OPT`). No run arrives there, so there is nowhere to
+  fuzz them from. The other four paragraphs not reached are exits after the
+  program has returned.
+- **6 are an abend right after one particular command**, and 2 a `REWRITE`
+  that fails.
+- **3 are in the date-of-birth check**, which compares with `FUNCTION
+  CURRENT-DATE`.
+- **1 is `IF INPUT-ERROR` false**: a run with every one of about 25 fields
+  valid. The search gets as far as the telephone numbers being the first
+  field in error, not further.
+- **3 others**.
+
+The 35 reached only inside a paragraph are mostly what would follow that
+run with no field in error: the cursor placed on the eleventh field or
+later (13), the states after a confirmed update (10), and messages that an
+earlier edit has already set (4).
 
 Limits of the method as built:
 
 - A value is traced to an input only when a field holds the input's
   characters as they are. A value computed from an input is not traced.
-- The fuzzer's list of the items a paragraph uses is wrong for a paragraph
-  whose statements are in a copybook (see "Fuzzing a paragraph"): there it
-  only varies what decisions compare.
-- `FUNCTION CURRENT-DATE` and other intrinsic functions are not inputs.
+- `FUNCTION CURRENT-DATE` is not an input.
 - Entry values are limited to the fields named. Working storage starts as
   the program declares it.
+- A paragraph that no run reaches is not fuzzed (the spec's open question 6).
+
+### Against Specter's stored tests for the same program
+
+Specter (`~/specter`) has 179 stored tests with coverage for `COACTUPC`. The
+two count decisions differently (455 outcomes in Specter's model of the
+program, 774 here, which include the copybooks), so only a paragraph by
+paragraph view compares them. `tests/specter_coverage.py` makes it, for the
+35 paragraphs in which both count decisions:
+
+| | witgen higher | Specter higher | same |
+|---|---|---|---|
+| whole runs, before the changes below (665 outcomes) | 12 | 17 | 6 |
+| whole runs, now (710 outcomes) | 17 | 10 | 8 |
+| now, with the outcomes reached only inside a paragraph | 19 | 4 | 12 |
+
+Why Specter was ahead in 17, and what was done about it:
+
+- **Specter's tests are mostly not whole runs.** 152 of the 179 call one
+  paragraph directly with chosen values in working storage, constants
+  included, and its simulator goes on after `EXEC CICS RETURN` through every
+  paragraph in turn. That is how it has outcomes in the two paragraphs
+  nothing performs. witgen made the same kind of trial and threw away what
+  it could not lift to a whole run. It now keeps them, counted apart (see
+  "Outcomes reached only inside a paragraph").
+- **The fuzzer could not change a value the paragraph copies before testing
+  it.** A valid SSN was never found, and every field after the SSN could
+  never be the first one in error. It now traces such copies ("Fuzzing a
+  paragraph").
+- **A condition of forty parts** (old values against new) took more trials
+  than there were. The part that stops the condition is now changed first.
+- **Function values were not shown** (`FUNCTION UPPER-CASE (FUNCTION TRIM
+  (X)) = ...`), so there was nothing to aim at. They are now.
+- **The uses of a shared paragraph were told apart by counting arrivals.**
+  In this program the count shifts: the second and third part of the SSN are
+  only edited when the first is valid, so "arrival 2 of the numeric edit" was
+  the FICO score in most runs. They are now told apart by the line the
+  paragraph is entered from.
+- **One valid value per finding was kept.** The year happened to be 1900 in
+  one search, the day 29 February, and no date was ever valid. One more
+  value is now kept for each finding, and the run that got furthest is
+  fuzzed and combined first.
+
+The 4 where Specter is still ahead: the two paragraphs nothing performs,
+`3300-SETUP-SCREEN-ATTRS` (248 of 250 here against 94 of 94 in Specter's
+count) and `ABEND-ROUTINE` (3 of 4 against 2 of 2).
+
+### Timings with `--threads`
+
+The same search for 300 seconds, on a machine with 12 fast cores, one run
+of each:
+
+| `--threads` | runs and trials made | outcomes after 1 / 2 / 5 min | seconds to 600 outcomes |
+|---|---|---|---|
+| 1 | 117,124 | 473 / 512 / 616 | 223 |
+| 4 | 252,038 | 512 / 616 / 684 | 98 |
+| 8 | 267,227 | 557 / 614 / 696 | 79 |
+
+With one thread the search needed 15 minutes for 701 outcomes; with 8 it had
+700 after 5. Whole runs alone scale further (317 a second with one worker,
+975 with four, 1,424 with eight, 1,720 with twelve); what does not is the
+part done in one place: judging each result, writing and replaying tapes,
+and the fuzzer's trials, where threads take turns reading what the copies
+report. Threads alone, without worker processes, gave 1.4 times the work
+with four.
 
 ## Tests
 
 ```
-cd cobul/tests && pytest -q        # about ten minutes, 1134 tests
+cd cobul/tests && pytest -q        # about ten minutes, 1150 tests
 python3 memcheck.py                # macOS: the runtime under Guard Malloc
 python3 bench.py                   # speed
 ```
@@ -629,9 +758,9 @@ python3 bench.py                   # speed
 | `test_t6_edited.py` | T6 |
 | `test_events.py` | the events, on `tests/programs/*.cbl` |
 | `test_stage2_rerun.py` | stage 2: its three tests on 71 programs, and the rules for copies |
-| `test_parafuzz.py` | the paragraph fuzzer and the field-use lists, named operands and collected events it uses |
-| `test_witgen.py` | the witness generator: every outcome of `programs/WITDEMO.cbl` from nothing, its `READ` through three edits that pass in one run |
-| `test_witgen_corpus.py` | the 155 tapes found for `COACTUPC`: each plays back with the outcomes recorded, 665 of 774 together |
+| `test_parafuzz.py` | the paragraph fuzzer and the field-use lists, named operands and collected events it uses; copied and joined values, many-part conditions, function values, threads |
+| `test_witgen.py` | the witness generator, with 1 and with 4 threads: 29 of the 30 outcomes of `programs/WITDEMO.cbl` from nothing, its `READ` through three edits that pass in one run, and the one outcome only a paragraph reaches |
+| `test_witgen_corpus.py` | the 165 tapes found for `COACTUPC`: each plays back with the outcomes recorded, 710 of 774 together; the 35 paragraph-only findings tried again |
 | `test_witness_corpus.py` | Specter's witnesses from the corpus: stock against cobul on 511 inputs |
 | `test_stage5_cics.py` | stage 5: the 17 CardDemo CICS programs compile; `COSGN00C` under a controller playing CICS |
 | `test_stage4_decisions.py` | stage 4: outcomes and parts against clang's branch counts, on 76 programs |
