@@ -23,14 +23,14 @@ cobul/witgen.py --source cobul/tests/corpus/carddemo/cbl/COSGN00C.cbl \
     --out /tmp/found
 ```
 
-For that program, CardDemo's sign-on, it prints after two seconds:
+For that program, CardDemo's sign-on, it prints after three seconds:
 
 ```
 program            COSGN00C
 paragraphs reached 6 of 6
-decision outcomes  19 of 20 in whole runs
+decision outcomes  20 of 20 in whole runs
                    0 more only inside a paragraph, with values set at its start
-witnesses          10 found, 9 needed for the same coverage
+witnesses          11 found, 10 needed for the same coverage
 ```
 
 The steps, in short:
@@ -106,7 +106,7 @@ and a small driver, `CICSRUN`, is compiled to enter it the way CICS would.
 | `--bufsize N` | 2000 | CICS: how many bytes of the communication area are an input. Make it at least the length of the program's `DFHCOMMAREA` |
 | `--program NAME` | the `PROGRAM-ID` in the source | |
 | `--cobc PATH`, `--cobc-flag FLAG` | | another compiler; one more compiler flag (repeatable) |
-| `--budget N`, `--jobs N`, `--seed N` | 400, 6, 1 | search effort per paragraph; leave them alone at first |
+| `--budget N`, `--jobs N`, `--seed N` | 400, 6, 1 | search effort: trials each time a paragraph is fuzzed, and how many runs each place is fuzzed from. Leave them alone: when the search runs out of things to try before `--seconds`, it raises the trials by itself (five times; and five times again if that found something) |
 
 The compiler flags used are `-std=ibm -Wno-dialect -frelax-syntax-checks -A
 -fbracket-depth=1024`.
@@ -144,13 +144,13 @@ found/
                     "COBUL_TAPE_CALLS": "!COSGN00C",
                     "COBUL_TRACE": "<optional: a file for the events>"}},
  "paragraphs": 6, "paragraphs_reached": 6,
- "outcomes_possible": 20, "outcomes_covered": 19,
+ "outcomes_possible": 20, "outcomes_covered": 20,
  "outcomes_paragraph_only": 0,
- "witnesses": 10,
- "witnesses_needed": [9, 1, 2, 6, 0, 3, 4, 5, 7],
+ "witnesses": 11,
+ "witnesses_needed": [9, 1, 2, 6, 0, 3, 4, 5, 7, 10],
  "not_reached": [],
- "stats": {"real_runs": 10, "real_mismatch": 0, "...": "..."},
- "history": [[0.3, 1, 1, 3], [0.6, 2, 4, 3]]}
+ "stats": {"real_runs": 11, "real_mismatch": 0, "...": "..."},
+ "history": [[0.7, 1, 1, 3], [0.8, 2, 4, 3]]}
 ```
 
 - **`outcomes_possible`** is twice the number of decisions: each `IF`,
@@ -239,8 +239,8 @@ return code. A tape can be edited by hand or written from scratch; see
 ### `not_reached.jsonl` and `paragraph_only.jsonl`
 
 ```json
-{"decision": 8, "outcome": true, "stmt": "IF", "line": 230,
- "paragraph": "READ-USER-SEC-FILE", "paragraph_reached": true}
+{"decision": 8, "outcome": true, "stmt": "WHEN", "line": 171,
+ "paragraph": "PROCESS-ENTER-KEY", "paragraph_reached": true}
 ```
 
 One line for each outcome no witness takes. `line` is the line in the
@@ -447,23 +447,23 @@ command at the top of this page and `--seconds 60`:
 | Program | Lines | Paragraphs reached | Outcomes in whole runs | Only inside a paragraph | Tapes needed | Seconds |
 |---|---|---|---|---|---|---|
 | `COACTUPC` | 4,236 | 90 of 101 | 613 of 774 | 76 | 135 | 60 |
-| `COACTVWC` | 941 | 32 of 37 | 135 of 148 | 7 | 42 | 30 |
-| `COADM01C` | 288 | 8 of 8 | 30 of 44 | 9 | 6 | 63 |
-| `COBIL00C` | 572 | 16 of 16 | 57 of 58 | 1 | 18 | 3 |
-| `COCRDLIC` | 1,459 | 36 of 41 | 201 of 228 | 17 | 38 | 62 |
-| `COCRDSLC` | 887 | 30 of 36 | 140 of 156 | 5 | 42 | 27 |
+| `COACTVWC` | 941 | 32 of 37 | 135 of 148 | 7 | 42 | 49 |
+| `COADM01C` | 288 | 8 of 8 | 30 of 44 | 9 | 6 | 61 |
+| `COBIL00C` | 572 | 16 of 16 | 57 of 58 | 1 | 18 | 11 |
+| `COCRDLIC` | 1,459 | 36 of 41 | 201 of 228 | 17 | 38 | 61 |
+| `COCRDSLC` | 887 | 30 of 36 | 140 of 156 | 5 | 42 | 37 |
 | `COCRDUPC` | 1,560 | 45 of 47 | 272 of 288 | 14 | 65 | 60 |
-| `COMEN01C` | 308 | 7 of 7 | 37 of 50 | 3 | 5 | 2 |
-| `CORPT00C` | 649 | 10 of 10 | 55 of 70 | 4 | 19 | 17 |
-| `COSGN00C` | 260 | 6 of 6 | 19 of 20 | 0 | 9 | 2 |
+| `COMEN01C` | 308 | 7 of 7 | 43 of 50 | 5 | 7 | 59 |
+| `CORPT00C` | 649 | 10 of 10 | 55 of 70 | 4 | 19 | 60 |
+| `COSGN00C` | 260 | 6 of 6 | 20 of 20 | 0 | 10 | 3 |
 | `COTRN00C` | 699 | 16 of 16 | 134 of 142 | 5 | 26 | 60 |
-| `COTRN01C` | 330 | 9 of 9 | 27 of 28 | 1 | 11 | 2 |
-| `COTRN02C` | 783 | 16 of 18 | 70 of 96 | 3 | 30 | 14 |
+| `COTRN01C` | 330 | 9 of 9 | 27 of 28 | 1 | 11 | 8 |
+| `COTRN02C` | 783 | 16 of 18 | 70 of 96 | 3 | 30 | 42 |
 | `COUSR00C` | 695 | 16 of 16 | 132 of 142 | 5 | 26 | 60 |
-| `COUSR01C` | 299 | 9 of 9 | 27 of 28 | 1 | 13 | 1 |
-| `COUSR02C` | 414 | 11 of 11 | 54 of 56 | 1 | 19 | 9 |
-| `COUSR03C` | 359 | 11 of 11 | 37 of 38 | 1 | 13 | 2 |
-| all 17 | | 368 of 399 | 2040 of 2366 (86%) | 153 | | |
+| `COUSR01C` | 299 | 9 of 9 | 27 of 28 | 1 | 13 | 3 |
+| `COUSR02C` | 414 | 11 of 11 | 54 of 56 | 1 | 19 | 33 |
+| `COUSR03C` | 359 | 11 of 11 | 37 of 38 | 1 | 13 | 7 |
+| all 17 | | 368 of 399 | 2,047 of 2,366 (86%) | 155 | | |
 
 A search ends before its 60 seconds when it has nothing left to try. No replay
 differed from the run it was found in. `COACTUPC`, the largest, is still
@@ -476,13 +476,21 @@ coverage comes early and the last few outcomes take most of the time.
 
 | Program | Size | Time | Result |
 |---|---|---|---|
-| `tests/programs/WITDEMO.cbl` | 5 paragraphs, 15 decisions | 2 s | 29 of 30 outcomes |
-| CardDemo `COSGN00C` | 6 paragraphs, 10 decisions | 2 s | 19 of 20 |
+| `tests/programs/WITDEMO.cbl` | 5 paragraphs, 15 decisions | 4 s | 29 of 30 outcomes |
+| CardDemo `COSGN00C` | 6 paragraphs, 10 decisions | 3 s | 20 of 20 |
 | CardDemo `COACTUPC` | 101 paragraphs, 387 decisions, 4,236 lines | 4 min with 8 threads | 710 of 774; 600 after 50 s |
 
-With one thread `COACTUPC` takes about three times as long. The search
-ends before `--seconds` when every place it can fuzz has had its turns; for
-a small program that is a few seconds.
+With one thread `COACTUPC` takes about three times as long.
+
+The search ends before `--seconds` when it has nothing left to try. It gets
+there in two stages. First every place a paragraph is entered is fuzzed
+with 400 trials from up to six runs. When that is used up and time is left,
+it goes again with 2,000 trials (a value that opens a branch may just not
+have come up: a valid menu option in CardDemo's menus comes up within
+2,000 trials and not within 800), and with 10,000 if the 2,000 found
+anything. A small program is through all of it in seconds to a minute; a
+large one uses the time it is given. `--seconds` is never exceeded by more
+than a moment.
 
 Each run of the program costs 2 to 3 ms, and a search makes hundreds of
 thousands. `--threads` spreads them over processors.

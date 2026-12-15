@@ -227,3 +227,28 @@ def test_what_witgen_says_when_it_cannot(tmp_path, capsys):
     with pytest.raises(SystemExit, match="no cobc"):
         witgen.build(
             own_program("FUZZ2"), [], tmp_path / "c", cobc="/no/such/cobc")
+
+
+def test_more_trials_when_nothing_is_left_to_try(tmp_path, capsys, monkeypatch):
+    """With 80 trials each time a paragraph is fuzzed, WITDEMO's plan
+    branch is not found.  The search does not stop there: with time left
+    it goes again with five times the trials, finds it, and so goes once
+    more; then it ends by itself."""
+    def search(out):
+        rc = witgen.main(["--source", str(own_program("WITDEMO")),
+                          "--out", str(out), "--bufsize", "9", "--budget", "80",
+                          "--seconds", "120", "--threads", "1"])
+        assert rc == 0
+        return json.loads((out / "report.txt.json").read_text())
+
+    rep = search(tmp_path / "more")
+    log = capsys.readouterr().out
+    assert "nothing left to try with 80 trials an arrival: again with 400" in log
+    assert "again with 2000" in log and "again with 10000" not in log
+    assert rep["outcomes_covered"] == 29
+    assert rep["stats"]["trials_an_arrival"] == 2000
+    # the same search held to the 80 trials it was given
+    monkeypatch.setattr(witgen, "MOST_TRIALS", 1)
+    rep = search(tmp_path / "held")
+    assert rep["outcomes_covered"] == 28
+    assert rep["stats"]["trials_an_arrival"] == 80

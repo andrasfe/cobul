@@ -56,6 +56,7 @@ import signal
 import socket
 import subprocess
 import sys
+import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
@@ -300,6 +301,7 @@ class Explorer:
     """Trials from one mark, for one arrival at one paragraph."""
 
     want_changes = True     # ask each trial what it changed (for the record)
+    deadline = None         # time.time() after which no more trials are made
 
     def __init__(self, session: Session, mark: int, table: Table, para: str,
                  *, budget, timeout, max_events, supply_calls, rng,
@@ -786,7 +788,10 @@ class Explorer:
         # With several threads, that many trials are taken before any of
         # them has run: each is a copy of its own.  Their results are
         # looked at in the order they were taken.
-        while self.trials < self.budget:
+        def in_time():
+            return self.deadline is None or time.time() < self.deadline
+
+        while self.trials < self.budget and in_time():
             batch = []
             while len(batch) < min(self.threads, self.budget - self.trials):
                 item = take()
@@ -804,7 +809,8 @@ class Explorer:
 
         # what is left of the budget: two symbols at once
         symbols = self.table.symbols(sorted(paragraphs))
-        while self.trials < self.budget and len(symbols) >= 2 and kept:
+        while self.trials < self.budget and len(symbols) >= 2 and kept \
+                and in_time():
             batch = []
             for _ in range(min(self.threads, self.budget - self.trials)):
                 base = self.rng.choice(kept)

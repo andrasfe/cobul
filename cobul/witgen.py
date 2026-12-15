@@ -63,6 +63,8 @@ HANDLE = "COBUL-HANDLE"      # cicspp: set by a result to take a HANDLE label
 ARRIVALS = 8                 # arrivals from one place that are told apart
 WAYS = 6                     # trials tried for one outcome a paragraph shows
 VARIANTS = 1                 # other values kept for a finding that was lifted
+MORE_TRIALS = 5              # the trials an arrival gets are raised by this,
+MOST_TRIALS = 25             # ... up to this many times the number asked for
 VALUES = 24                  # compared values kept per operand of a decision
 ARGS = 256                   # longest argument value a run reports
 
@@ -123,6 +125,11 @@ def _worker_init(args):
     _WORKER = g
 
 
+def _worker_ready(_):
+    time.sleep(0.2)         # long enough for every worker to get one
+    return os.getpid()
+
+
 def _worker_play(task):
     """A whole run of a witness, and what it showed."""
     entry, results, closed = task
@@ -156,6 +163,9 @@ class Gen:
         self.entry_scalars = list(entry_scalars)
         self.budget, self.timeout, self.max_events = budget, timeout, max_events
         self.jobs_per_para = jobs_per_para
+        self.budget0, self.jobs0 = budget, jobs_per_para
+        self.deadline = None
+        self.at_dry = self.at_more = None
         # Runs made at the same time.  A run is a copy of the program,
         # a process of its own, but reading what it reports is work for
         # Python, and Python threads take turns at that.  So whole runs
@@ -216,6 +226,20 @@ class Gen:
             self.procs = ProcessPoolExecutor(
                 self.threads, mp_context=multiprocessing.get_context("spawn"),
                 initializer=_worker_init, initargs=(self.args,))
+            # Start them all now.  A worker begins by loading the main
+            # program again from its file; when there is no such file
+            # (the caller is a script read from standard input, or an
+            # interactive session) it must not try.
+            main = sys.modules.get("__main__")
+            path = getattr(main, "__file__", None)
+            hide = path is not None and not os.path.exists(path)
+            if hide:
+                del main.__file__
+            try:
+                list(self.procs.map(_worker_ready, range(self.threads)))
+            finally:
+                if hide:
+                    main.__file__ = path
         if self.buffer:
             self.discover_buffer()
         if self.scratch is None:
@@ -1032,6 +1056,8 @@ class Gen:
                 todo.append((w, f"w{wit.id:04d} with {why}"))
                 if len(todo) >= many:
                     flush()
+                    if self.deadline and time.time() > self.deadline:
+                        return
         flush()
 
     # ---------------------------------------------------------- fuzzing
@@ -1039,6 +1065,7 @@ class Gen:
     def job(self, wit, para, n):
         """Fuzz one paragraph where a witness arrives, and lift what the
         fuzzing found."""
+        self.stats["trials_an_arrival"] = self.budget
         if not self.uncovered_own(para, n):
             return
         if self.para_jobs.get((para, n), 0) >= self.jobs_per_para:
@@ -1064,6 +1091,7 @@ class Gen:
                        threads=self.threads, pool=self.pool)
         ex.gen, ex.base_buf = self, wit.entry.get(self.buffer)
         ex.base_len = wit.entry.get(self.buflen) if self.buflen else None
+        ex.deadline = self.deadline
         try:
             for _ in ex.explore():
                 pass
@@ -1182,6 +1210,7 @@ class Gen:
             self.combine(list(self.witnesses), found)
 
     def run(self, seconds):
+        self.deadline = self.t0 + seconds
         zero = Witness(origin="nothing set")
         _, r = self.play(zero)
         if r.end is not None and r.end.get("how") == "blocked_io":
@@ -1233,14 +1262,35 @@ class Gen:
                     self.parked.append(j)
             self.queue = ready
             if not ready:
-                if not self.parked:
+                # Every arrival has had its turns and there is time left.
+                # Something was found since the last time this happened:
+                # one more run for each arrival.  Nothing was: five times
+                # the trials for each.  (Measured on CardDemo's menus: a
+                # valid option number, which opens six branches, comes up
+                # within 2,000 trials and not within 800.)  That is done
+                # once whatever happens, and again only when it found
+                # something; then that is the end.
+                now = (len(self.covered), len(self.ctx_covered))
+                gained, self.at_dry = now != self.at_dry, now
+                if self.parked and gained:
+                    self.jobs_per_para += 1
+                    self.queue, self.parked = self.parked, []
+                    self.log(f"another round: each arrival fuzzed from up "
+                             f"to {self.jobs_per_para} runs")
+                    continue
+                if self.budget >= self.budget0 * MOST_TRIALS or \
+                        (self.budget > self.budget0 and now == self.at_more):
                     break
-                # every arrival has had its turns and there is time
-                # left: one more run for each
-                self.jobs_per_para += 1
-                self.queue, self.parked = self.parked, []
-                self.log(f"another round: each arrival fuzzed from up to "
-                         f"{self.jobs_per_para} runs")
+                self.at_more = now
+                self.budget *= MORE_TRIALS
+                self.jobs_per_para = self.jobs0
+                self.para_jobs, self.hot_jobs, self.parked = {}, {}, []
+                self.queue = [(wit, p, n) for wit in self.witnesses
+                              for p, n in dict.fromkeys(wit.sites)
+                              if n[1] < ARRIVALS and self.own.get(p)]
+                self.log(f"nothing left to try with "
+                         f"{self.budget // MORE_TRIALS} trials an arrival: "
+                         f"again with {self.budget}")
                 continue
             # the arrival fuzzed least so far, then where a run got
             # further, then the one with most outcomes left

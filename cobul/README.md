@@ -646,8 +646,16 @@ from 3 to 2 is kept as a step towards the branch for 0.
 
 - **Order.** The run that most recently went somewhere new is combined
   first, and is fuzzed where it went somewhere new even when that arrival
-  has had its share of runs (`--jobs`). When every arrival has had its
-  share and time is left, each gets one more.
+  has had its share of runs (`--jobs`).
+- **When it runs out of things to try and time is left**: if something was
+  found since the last time, each arrival gets one more run to be fuzzed
+  from. If nothing was, each gets five times the trials (`--budget`), once
+  whatever happens and once more only when that found something; then the
+  search ends. More trials help where a branch needs one value among a few
+  (CardDemo's main menu: 37 of 50 outcomes with 400 trials, 43 with 2,000)
+  and do nothing where the obstacle is not a matter of luck (`CORPT00C`
+  and `COTRN02C` stay at 55 of 70 and 70 of 96 with five times the trials).
+- **The time limit** is kept inside a job too: no trial starts after it.
 - **More than one value.** For a finding that was lifted, one more trial
   with other values is kept as a change of inputs. A change is tried only
   on runs that arrive where it was found.
@@ -832,7 +840,7 @@ writing and replaying tapes).
 ## Tests
 
 ```
-cd cobul/tests && pytest -q        # about ten minutes, 1158 tests
+cd cobul/tests && pytest -q        # about ten minutes, 1159 tests
 python3 memcheck.py                # macOS: the runtime under Guard Malloc
 python3 bench.py                   # speed
 ```
