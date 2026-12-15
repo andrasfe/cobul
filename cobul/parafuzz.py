@@ -182,7 +182,28 @@ def typed_values(f) -> list[tuple]:
     return out
 
 
-def flip_values(f, other: str) -> list[tuple]:
+ORDERED = {"<", "<=", ">", ">="}
+
+
+def text_values(other: str, op: str) -> list[str]:
+    """Texts around the text a decision compared with: the text itself,
+    something else, and where the order matters the texts just above and
+    just below it ('13' and '11' for '12')."""
+    out = [other, "X" if other.strip() != "X" else "Y"]
+    if op in ORDERED:
+        body = other.rstrip(" \x00")
+        if body.isdigit():
+            for v in (int(body) + 1, int(body) - 1):
+                if v >= 0 and len(str(v)) <= len(body):
+                    out.append(str(v).zfill(len(body)))
+        elif body:
+            last = ord(body[-1])
+            out += [body[:-1] + chr(c) for c in (last + 1, last - 1)
+                    if 0x20 <= c <= 0x7e]
+    return out
+
+
+def flip_values(f, other: str, op: str = "=") -> list[tuple]:
     """Values for field f around the value a decision compared it with."""
     if f["type"] == "numeric":
         try:
@@ -193,7 +214,7 @@ def flip_values(f, other: str) -> list[tuple]:
         return [("value", number_text(x, f)) for x in (v, v + u, v - u)]
     if other is None:
         return []
-    return [("value", other), ("value", "X" if other.strip() != "X" else "Y")]
+    return [("value", v) for v in text_values(other, op)]
 
 
 LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -338,6 +359,11 @@ class Explorer:
             return {}
         return None                     # let it happen
 
+    def result_for(self, slot, desc, t: Trial):
+        """What the slot-th external operation of a trial is answered:
+        None lets it happen."""
+        return t.plan.get(slot, self.default_result(desc))
+
     def set_commands(self, sets: dict) -> list[tuple]:
         """The values of a trial as commands for the copy: (what it is
         for, command)."""
@@ -400,7 +426,8 @@ class Explorer:
                 desc = {k: e[k] for k in ("op", "file", "stmt", "name",
                                           "arg_fields", "source", "field")
                         if k in e}
-                result = plan.get(slot, self.default_result(desc))
+                desc["line"] = e["at"]["line"]
+                result = self.result_for(slot, desc, t)
                 try:
                     stop = copy.cont() if result is None \
                         else copy.supply(**result)
@@ -538,7 +565,8 @@ class Explorer:
             for name in names:
                 at, frm, n = known[name]
                 f = self.table.field(name)
-                if f["type"] == "numeric":
+                part = n and (frm or n < f["size"])
+                if f["type"] == "numeric" and not part:
                     if not text.strip().lstrip("-").replace(".", "", 1).isdigit():
                         return None
                     sets[name] = ("value", text.strip())
@@ -546,6 +574,10 @@ class Explorer:
                 piece = text[at:at + n] if n else text
                 if n and text.strip().isdigit() and not at and len(text.strip()) <= n:
                     piece = text.strip().zfill(n)       # a number, as digits
+                if piece and len(piece) < n:
+                    # the whole part: spaces, or the same figurative value
+                    blank = not piece.strip(" \x00")
+                    piece += (piece[-1] if blank else " ") * (n - len(piece))
                 room = f["size"] - frm
                 if len(piece) > room and not piece[room:].strip(" \x00"):
                     piece = piece[:room]    # only padding does not fit
@@ -558,7 +590,8 @@ class Explorer:
                     cur = self.base_text(name)
                 cur = (cur or "").ljust(f["size"])[:f["size"]]
                 new = cur[:frm] + piece + cur[frm + len(piece):]
-                if all(" " <= ch <= "~" for ch in new):
+                if all(" " <= ch <= "~" for ch in new) \
+                        and f["type"] != "numeric":
                     sets[name] = ("value", new.rstrip() or " ")
                 else:
                     sets[name] = ("hex", new.encode("latin-1").hex().upper())
@@ -585,6 +618,27 @@ class Explorer:
                 out.add((d["id"], k, p["n"], p.get("result")))
         return out
 
+    def is_input(self, name) -> bool:
+        """Is an item known to be an input of the whole run?  Where two
+        items are compared, such a one is changed first."""
+        return False
+
+    def sides(self, t: Trial):
+        """The places of a trial, the two sides of a comparison in the
+        order they are to be changed."""
+        both = []
+        for x in self.places(t, valued=False):
+            both.append(x)
+            if x[3] == "right":
+                names = [y[2].get(y[3] + "_field") or y[2].get(y[3] + "_from")
+                         for y in both]
+                if len(both) == 2 and names[1] and self.is_input(names[1]) \
+                        and not (names[0] and self.is_input(names[0])):
+                    both.reverse()
+                yield from both
+                both = []
+        yield from both
+
     def directed(self, t: Trial, only=None, frontier=False):
         """Make a decision of t go the other way: set the field it
         compared to the value it was compared with, and its neighbours.
@@ -597,7 +651,7 @@ class Explorer:
         before = set()
         if frontier and t.focus and t.focus[2] is not None:
             before = self.deciding(t.focus[2])
-        for place, d, p, side, _ in self.places(t, valued=False):
+        for place, d, p, side, _ in self.sides(t):
             parts = d.get("parts", [])
             if frontier:
                 if p is not parts[-1] or \
@@ -623,16 +677,18 @@ class Explorer:
                         if f["type"] != "numeric" \
                         else [("value", "0"), ("hex", "41" * f["size"])]
                 else:
-                    values = flip_values(f, other)
+                    values = flip_values(f, other, p["op"])
                 for v in values:
                     yield ({**t.sets, name: v}, t.plan,
                            f"decision {d['id']} part {p['n']}: {name}",
                            (name, False, t))
             made = p.get(side + "_from")
             if made and self.table.field(made):
-                # the compiler says which item the operand is made from
-                # (a part of it, or a function of it): the whole item
-                self.made_of.setdefault(place, {}).setdefault(made, (0, 0, 0))
+                # the program says which item the operand is made from:
+                # which characters of it, or (a function) the whole item
+                at = p.get(side + "_at")
+                self.made_of.setdefault(place, {}).setdefault(
+                    made, (0, at[0], at[1]) if at else (0, 0, 0))
             known = self.made_of.get(place)
             if not known or (only is not None and only != place):
                 continue
@@ -643,7 +699,7 @@ class Explorer:
             elif f and f["type"] == "numeric":
                 texts = [v for _, v in flip_values(f, other)]
             elif isinstance(other, str):
-                texts = [other, "X" if other.strip() != "X" else "Y"]
+                texts = text_values(other, p["op"])
             else:
                 texts = []
             for text in texts:

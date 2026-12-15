@@ -146,9 +146,10 @@ def test_a_paragraph_only_finding_can_be_tried_again(found):
         wit = witgen.Witness(w["entry"], w["results"])
         want = (o["decision"], o["outcome"])
         t = g.try_in_paragraph(wit, o["paragraph"], o["arrival"], o["set"],
-                               o["results"])
+                               o["results"], o["answers"])
         assert want in t.outcomes("WITDEMO")
-        t = g.try_in_paragraph(wit, o["paragraph"], o["arrival"], {})
+        t = g.try_in_paragraph(wit, o["paragraph"], o["arrival"], {}, None,
+                               o["answers"])
         assert want not in t.outcomes("WITDEMO")
     finally:
         g.close()
@@ -252,3 +253,22 @@ def test_more_trials_when_nothing_is_left_to_try(tmp_path, capsys, monkeypatch):
     rep = search(tmp_path / "held")
     assert rep["outcomes_covered"] == 28
     assert rep["stats"]["trials_an_arrival"] == 80
+
+
+def test_checks_in_a_row_that_each_end_the_run(tmp_path):
+    """WITCHAIN stops at the first check that fails.  Getting through
+    takes a field right in two places, a subprogram that says '0000',
+    a month and a code; then the WRITE can fail.  A run that got past
+    the subprogram is fuzzed with the subprogram's answer it had, and
+    each call is also simply given other results."""
+    out, rep = from_source(tmp_path, "WITCHAIN")
+    assert rep["outcomes_covered"] == rep["outcomes_possible"] == 12
+    assert rep["stats"]["by_vary"] > 0
+    assert rep["stats"]["real_mismatch"] == 0
+    wits = [json.loads(line) for line in (out / "witnesses.jsonl").open()]
+    through = [w for w in wits if "WRITE-PARA" in w["paragraphs"]]
+    calls = [c["call"].split(":")[1].split()[0:2] for c in through[0]["inputs"]["calls"]]
+    assert calls[0] == ["CICS", "RECEIVE"] and calls[1][0] == "CHKDATE"
+    fields = through[0]["inputs"]["calls"][0]["fields"]
+    assert fields["WITMI.AMTI"][0] in "+-" and fields["WITMI.AMTI"][1:].isdigit()
+    assert through[0]["inputs"]["calls"][1]["fields"]["CHK-RESULT.CHK-SEV"] == "0000"

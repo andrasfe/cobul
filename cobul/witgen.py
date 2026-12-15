@@ -63,6 +63,8 @@ HANDLE = "COBUL-HANDLE"      # cicspp: set by a result to take a HANDLE label
 ARRIVALS = 8                 # arrivals from one place that are told apart
 WAYS = 6                     # trials tried for one outcome a paragraph shows
 VARIANTS = 1                 # other values kept for a finding that was lifted
+RESPS = (13, 20, 1, 12, 14, 15, 16, 22, 27, 36, 70)     # RESP values given
+VARIED = 2                   # runs in which each call is given other results
 MORE_TRIALS = 5              # the trials an arrival gets are raised by this,
 MOST_TRIALS = 25             # ... up to this many times the number asked for
 VALUES = 24                  # compared values kept per operand of a decision
@@ -81,6 +83,8 @@ class Witness:
         self.sites = []             # (paragraph, where it was entered from)
         self.step = False           # kept for a value only, not for a path
         self.hot = set()            # (paragraph, site) where it went somewhere new
+        self.calls = []             # (command, argument fields) of each CALL
+        self.varied = False         # its calls have been given other results
         self.parents = []
         self.combined = False
 
@@ -185,9 +189,13 @@ class Gen:
         self.seen_keys = set()
         self.queue = []
         self.parked = []
+        self.varied = {}            # (call, result) -> runs it was tried in
+        self.compared = {}          # item -> values it was compared with
         self.done_jobs = set()
         self.para_jobs = {}
         self.hot_jobs = {}
+        self.ways_done = set()      # (paragraph, site, way) fuzzed from
+        self.way_of = {}
         self.deltas = []
         self.delta_keys = set()
         self.values = {}
@@ -197,7 +205,7 @@ class Gen:
         self.stats = dict(plays=0, trials=0, jobs=0, recipes=0, lifted=0,
                           lift_failed=0, real_runs=0, real_mismatch=0,
                           taint_plays=0, combine_plays=0,
-                          by_lift=0, by_combine=0, steps=0)
+                          by_lift=0, by_combine=0, by_vary=0, steps=0)
         self.history = []
         self.local = {}             # outcome -> how a paragraph reached it
         self.t0 = time.time()
@@ -735,6 +743,8 @@ class Gen:
         for d, n, side, v in values:
             self.values.setdefault((d, n, side), set()).add(v)
         new = real - self.covered
+        wit.calls = [(x["_cmd"], x.get("arg_fields") or [])
+                     for x in dg["externals"]]
         wit.id = len(self.witnesses)
         wit.cov, wit.ctx = real, ctx
         wit.paras = self.paragraphs(events)
@@ -770,6 +780,16 @@ class Gen:
                     and (wit.id, p, n) not in self.done_jobs:
                 self.done_jobs.add((wit.id, p, n))
                 self.queue.append((wit, p, n))
+
+    def way(self, wit, para, site):
+        """Which way a run takes a paragraph at an arrival: the outcomes
+        of the paragraph's own decisions there."""
+        key = (wit.id, para, site)
+        if key not in self.way_of:
+            self.way_of[key] = hash(frozenset(
+                (d, o) for d, o, at in wit.ctx
+                if at == site and self.para_of.get(d) == para))
+        return self.way_of[key]
 
     @staticmethod
     def at(para, site):
@@ -1060,6 +1080,112 @@ class Gen:
                         return
         flush()
 
+    @staticmethod
+    def resp_field(cmd, arg_fields):
+        """The data item a CICS command's RESP option names.  The command
+        text has `()` after each option with an argument, and the
+        arguments follow the pieces of the text in the same order."""
+        options = [word[:-2] for word in cmd.split(":", 1)[-1].split()
+                   if word.endswith("()")]
+        pieces = len(arg_fields) - len(options)
+        if "RESP" not in options or pieces < 1:
+            return None
+        return arg_fields[pieces + options.index("RESP")]
+
+    def results_to_try(self, cmd, arg_fields):
+        """Other results for a CALL.  A command's RESP gets the values
+        commands give; a subprogram's return code the usual ones.  And
+        the items the call can fill (its arguments, or what is in them)
+        get each value the program was seen to compare them with: the
+        severity a date routine returns, a flag in a record."""
+        out = []
+        cics = cmd.split(" ")[0].endswith(":CICS")
+        resp = self.resp_field(cmd, arg_fields) if cics else None
+        if resp:
+            out += [{"fields": {resp: str(v)}} for v in RESPS]
+        if cics and self.table.field(HANDLE):
+            out += [{"fields": {HANDLE: str(n)}} for n in (1, 2, 3)]
+        if cics and self.table.field("EIBRESP"):
+            out += [{"fields": {"EIBRESP": str(v)}} for v in (13, 20, 27)]
+        if not cics:
+            out += [{"return_code": v} for v in (4, 8, 12, 16)]
+        for name in arg_fields:
+            f = self.table.field(name) if name else None
+            if not f or name == resp:
+                continue
+            for e in ([f] if f["type"] != "group"
+                      else self.table.elementary(f["id"])):
+                en = self.table.name_of(e)
+                for v in sorted(self.compared.get(en, ()))[:8]:
+                    out.append({"fields": {en: v}})
+        return out
+
+    def vary_calls(self, wit):
+        """Every CALL of a witness with another result.  Fuzzing would
+        get there when a paragraph happens to be fuzzed with the call in
+        it; this is direct, and each result of a call needs it in a run
+        or two only."""
+        out = []
+        for k, (cmd, arg_fields) in enumerate(wit.calls):
+            call = cmd.split(" ")[0]            # line:name
+            for r in self.results_to_try(cmd, arg_fields):
+                key = (call, json.dumps(r, sort_keys=True))
+                if self.varied.get(key, 0) >= VARIED:
+                    continue
+                self.varied[key] = self.varied.get(key, 0) + 1
+                w = wit.clone()
+                while len(w.results) <= k:
+                    w.results.append({})
+                old = dict(w.results[k])
+                new = {**old, **r}
+                if "fields" in r:
+                    new["fields"] = {**old.get("fields", {}), **r["fields"]}
+                w.results[k] = new
+                what = next(iter(r.get("fields", r).items()))
+                out.append((w, f"w{wit.id:04d} with {cmd.split('(')[0].strip()} "
+                               f"({what[0]} {what[1]!r})"))
+        for i in range(0, len(out), 64):
+            some = out[i:i + 64]
+            for (w, why), dg in zip(some, self.plays(w for w, _ in some)):
+                if dg["end"] and self.shows_new(dg):
+                    self.consider(w, dg, why, "vary")
+            if self.deadline and time.time() > self.deadline:
+                return
+
+    def learn_compared(self, literals):
+        """Values the fuzzer saw the program compare items with.  When
+        there are new ones, the calls of every run may be worth varying
+        again (only the results not yet tried are)."""
+        more = False
+        for name, values in literals.items():
+            have = self.compared.setdefault(name, set())
+            new = {v for v in values if len(v) <= 64} - have
+            if new:
+                have |= new
+                more = True
+        if more:
+            for w in self.witnesses:
+                w.varied = False
+
+    def still_passed_in(self, c, wit):
+        """The fields that hold, where a run is stopped, what the entry
+        buffer put there: a field the program has given another value
+        since is no input any more."""
+        if not self.bufmap:
+            return set()
+        buf = (wit.entry.get(self.buffer) or "").ljust(self.bufsize, "\x00")
+        try:
+            got = c.get(*(f"#{fid}" for fid in self.bufmap), raw=True,
+                        prog=self.program)
+        except CobulError:
+            return set()
+        out = set()
+        for fid, x in zip(self.bufmap, got):
+            off, size = self.bufmap[fid]
+            if x.get("hex") == buf[off:off + size].encode("latin-1").hex().upper():
+                out.add(fid)
+        return out
+
     # ---------------------------------------------------------- fuzzing
 
     def job(self, wit, para, n):
@@ -1091,6 +1217,19 @@ class Gen:
                        threads=self.threads, pool=self.pool)
         ex.gen, ex.base_buf = self, wit.entry.get(self.buffer)
         ex.base_len = wit.entry.get(self.buflen) if self.buflen else None
+        # The calls inside the paragraph are answered as in this run, or
+        # with nothing at all: both show things the other does not (past
+        # a check the run passed; a screen on which nothing was typed).
+        # Turn about, starting with the run's own.
+        filled = self.still_passed_in(c, wit)
+        for _, arg_fields in wit.calls:
+            for name in arg_fields:
+                f = self.table.field(name) if name else None
+                if f:
+                    filled |= {e["id"] for e in self.table.elementary(f["id"])}
+        ex.inputs = filled
+        blank = self.para_jobs.get((para, n), 1) % 2 == 0
+        ex.given = () if blank else wit.results[len(externals):]
         ex.deadline = self.deadline
         try:
             for _ in ex.explore():
@@ -1122,9 +1261,11 @@ class Gen:
                                         True if kind == "cond" else v)
                                     for k, (kind, v) in t.sets.items()},
                             "results": {str(k): v for k, v in t.plan.items()},
+                            "answers": "blank" if blank else "run",
                             "derived": t.why}
                 recipes.append((t, fresh))
         self.stats["trials"] += ex.trials
+        self.learn_compared(ex.literals)
         try:
             c.drop(mark)
         except CobulError:
@@ -1230,6 +1371,13 @@ class Gen:
                 f"({r.error or 'more than %d events' % self.max_events}).")
         self.consider(zero, r, "nothing set")
         while time.time() - self.t0 < seconds:
+            # each call of a run that went somewhere new, failing
+            plain = next((w for w in self.witnesses
+                          if not w.varied and not w.step), None)
+            if plain:
+                plain.varied = True
+                self.vary_calls(plain)
+                continue
             # every witness gets every change of inputs found so far
             fresh = [w for w in self.witnesses if not w.combined]
             if fresh and self.deltas:
@@ -1285,6 +1433,7 @@ class Gen:
                 self.budget *= MORE_TRIALS
                 self.jobs_per_para = self.jobs0
                 self.para_jobs, self.hot_jobs, self.parked = {}, {}, []
+                self.ways_done = set()
                 self.queue = [(wit, p, n) for wit in self.witnesses
                               for p, n in dict.fromkeys(wit.sites)
                               if n[1] < ARRIVALS and self.own.get(p)]
@@ -1292,13 +1441,19 @@ class Gen:
                          f"{self.budget // MORE_TRIALS} trials an arrival: "
                          f"again with {self.budget}")
                 continue
-            # the arrival fuzzed least so far, then where a run got
-            # further, then the one with most outcomes left
+            # The arrival fuzzed least so far; from a run that takes the
+            # paragraph a way it has not been fuzzed from yet (most runs
+            # go the same few ways, and the next one of the same kind
+            # shows little new); then where a run got further, then the
+            # arrival with most outcomes left, then the newest run, which
+            # has got furthest.
             j = min(ready, key=lambda j: (
                 self.para_jobs.get((j[1], j[2]), 0),
+                (j[1], j[2], self.way(*j)) in self.ways_done,
                 (j[1], j[2]) not in j[0].hot,
                 -left[(j[1], j[2])], -j[0].id))
             ready.remove(j)
+            self.ways_done.add((j[1], j[2], self.way(*j)))
             self.job(*j)
 
     # ------------------------------------------------------ the result
@@ -1361,18 +1516,23 @@ class Gen:
                 dec = self.table.decisions[d]
                 f.write(json.dumps({
                     "decision": d, "outcome": o, "stmt": dec["stmt"],
-                    "line": dec["line"], **how,
+                    "line": dec["line"],
+                    **({"source": dec["source"]} if "source" in dec else {}),
+                    **how,
                     "tape": f"w{how['witness']:04d}.tape.jsonl"}) + "\n")
 
-    def try_in_paragraph(self, wit, para, n, sets, results=None):
+    def try_in_paragraph(self, wit, para, n, sets, results=None,
+                         answers="run"):
         """One trial: the witness run up to an arrival at the paragraph
         (n = [line it is entered from, which time from there]), the
         values set there, the paragraph run to its end
         with the results given for the calls inside it.  Returns the
         trial (parafuzz.Trial) or None when the run does not arrive.
         sets is name -> value, {"hex": ...} or True for a condition
-        name, as paragraph_only.jsonl has it."""
-        c, _ = self.play(wit, until=(para, n))
+        name, as paragraph_only.jsonl has it.  answers: what the calls
+        inside the paragraph return apart from results: "run", what they
+        return in the witness, or "blank", nothing (as the record says)."""
+        c, run = self.play(wit, until=(para, n))
         if c is None:
             return None
         mark = c.mark()
@@ -1381,6 +1541,7 @@ class Gen:
                        supply_calls=True, rng=self.rng)
         ex.gen, ex.base_buf = self, wit.entry.get(self.buffer)
         ex.base_len = wit.entry.get(self.buflen) if self.buflen else None
+        ex.given = wit.results[len(run.externals):] if answers == "run" else ()
         kinds = {k: ("cond", k) if v is True else
                  ("hex", v["hex"]) if isinstance(v, dict) else ("value", v)
                  for k, v in sets.items()}
@@ -1440,6 +1601,49 @@ class WExplorer(Explorer):
 
     def default_result(self, desc):
         return {} if desc["op"] == "call" else None
+
+    given = ()              # the run's own results from here on
+    inputs = frozenset()    # fields the entry buffer or a call fills
+
+    def is_input(self, name):
+        f = self.table.field(name)
+        return f is not None and f["id"] in self.inputs
+
+    def result_for(self, slot, desc, t):
+        """A call in the paragraph is answered as in the run that is
+        fuzzed from, changed by what the trial plans for it.  (With a
+        blank answer a run that got past the date routine could not be
+        fuzzed any further than the date routine.)  An item the trial
+        set and the answer sets too gets the trial's value: what the
+        trial varies is then the call's result."""
+        if desc["op"] != "call":
+            return super().result_for(slot, desc, t)
+        own = {}
+        if slot < len(self.given):
+            r = self.given[slot]
+            if Gen.same_call(r.get("_cmd"), f"{desc['line']}:{desc['name']}"):
+                own = {k: v for k, v in r.items() if k[0] != "_"}
+        fields = dict(own.get("fields", {}))
+        if fields:
+            sets = {}
+            for name, (kind, value) in t.sets.items():
+                f = self.table.field(name)
+                if f:
+                    sets[f["id"]] = (value, True) if kind == "cond" else \
+                        (name, {"hex": value} if kind == "hex" else value)
+            for key in list(fields):
+                f = self.table.fields[int(key[1:])] if key[:1] == "#" \
+                    and key[1:].isdigit() else self.table.field(key)
+                if f and f["id"] in sets:
+                    del fields[key]
+                    key, value = sets[f["id"]]
+                    fields[key] = value
+        planned = t.plan.get(slot) or {}
+        out = {**own, **planned}
+        fields.update(planned.get("fields", {}))
+        if fields:
+            out["fields"] = fields
+        return out
 
     want_changes = False    # witgen judges a trial by its decisions
     base_len = None         # the buffer's length in the run fuzzed from

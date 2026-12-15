@@ -12,7 +12,7 @@ with).
 | `carddemo/cpy/`, `cpy-bms/` | their copybooks | CardDemo `app/cpy`, `app/cpy-bms` |
 | `carddemo/data/ASCII/` | the sample data four batch programs read | CardDemo `app/data/ASCII/` |
 | `witnesses/` | Specter's mock programs and witnesses | below |
-| `witnesses/COACTUPC_witgen/` | 172 tapes `witgen.py` found for `COACTUPC` | made here, see the end |
+| `witnesses/COACTUPC_witgen/` | 181 tapes `witgen.py` found for `COACTUPC` | made here, see the end |
 
 CardDemo is Amazon's, under the Apache License 2.0: `carddemo/LICENSE` and
 `carddemo/NOTICE`. Left out of `carddemo/cbl/`: `CBEXPORT`, `CBIMPORT` and
@@ -59,14 +59,14 @@ GnuCOBOL, by cobul and by cobul with decisions. The inputs were captured with
 Specter. It holds what `cobul/witgen.py` found for CardDemo's `COACTUPC`
 starting from nothing (the main README has the numbers):
 
-- **`tapes.tar.gz`**: 172 tapes. Each is a whole run: a first line with the
+- **`tapes.tar.gz`**: 181 tapes. Each is a whole run: a first line with the
   entry values (EIB fields and the communication area), then the result of
-  every `CALL` the program makes, in order. `COBUL_TAPE` plays one. 165 of
-  them keep all the coverage; the other 7 are runs a paragraph-only finding
+  every `CALL` the program makes, in order. `COBUL_TAPE` plays one. 178 of
+  them keep all the coverage; the other 3 are runs a paragraph-only finding
   was made in.
-- **`expected.json.gz`**: for each of the 165, the decision outcomes its run
+- **`expected.json.gz`**: for each of the 178, the decision outcomes its run
   takes (decision id and outcome, as in `COACTUPC.cobul.json`), and how it
-  was found; and `paragraph_only`, the 35 outcomes reached only inside a
+  was found; and `paragraph_only`, the 37 outcomes reached only inside a
   paragraph, each with the run, the arrival, the values set and the results
   supplied.
 - **`report.txt`**: the search's own report, coverage per paragraph.

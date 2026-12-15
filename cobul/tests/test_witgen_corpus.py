@@ -1,14 +1,14 @@
 """The witnesses witgen.py found for CardDemo's COACTUPC, as tapes.
 
-corpus/witnesses/COACTUPC_witgen holds the 165 tapes that keep all the
+corpus/witnesses/COACTUPC_witgen holds the 178 tapes that keep all the
 coverage of one search that started from nothing (report.txt there), and
 for each the decision outcomes its run took.  Each tape is a whole run:
 the communication area and EIB values the program is entered with, and
 the result of every CALL it makes (CICS commands and the date routine
 CSUTLDTC).  Played back with no controller, every run takes the outcomes
-recorded, and together they take 710 of the program's 774.
+recorded, and together they take 718 of the program's 774.
 
-It also holds the 35 outcomes the search reached only inside a paragraph,
+It also holds the 37 outcomes the search reached only inside a paragraph,
 with values set at the paragraph's start: not coverage, but each can be
 tried again from what is recorded.
 """
@@ -32,7 +32,7 @@ import witgen                        # noqa: E402
 
 HERE = CORPUS / "witnesses" / "COACTUPC_witgen"
 EXPECTED = json.loads(gzip.decompress((HERE / "expected.json.gz").read_bytes()))
-PARAGRAPH_ONLY = 35
+PARAGRAPH_ONLY = 37
 
 
 @pytest.fixture(scope="module")
@@ -83,8 +83,8 @@ def test_the_tapes_replay_with_the_outcomes_recorded(built):
             if e["ev"] == "external":
                 assert e["supplied"] is True and e["tape"] >= 1
                 calls.add(e["name"])
-    assert len(EXPECTED["witnesses"]) == 165
-    assert len(covered) == EXPECTED["outcomes_covered"] == 710
+    assert len(EXPECTED["witnesses"]) == 178
+    assert len(covered) == EXPECTED["outcomes_covered"] == 718
     assert len(paragraphs) == EXPECTED["paragraphs_reached"] == 95
     assert calls == {"CICS", "CSUTLDTC"}
     # what no tape reaches of the 101 paragraphs: two that nothing
@@ -116,7 +116,7 @@ def test_the_paragraph_only_findings_can_be_tried_again(built):
             assert want not in whole
             t = g.try_in_paragraph(witgen.Witness(o["entry"], o["calls"]),
                                    o["paragraph"], o["arrival"], o["set"],
-                                   o["results"])
+                                   o["results"], o.get("answers", "blank"))
             assert t is not None, want
             assert want in t.outcomes("COACTUPC"), want
     finally:

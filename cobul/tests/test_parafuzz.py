@@ -191,6 +191,30 @@ def test_fuzz_a_function_of_an_item(fuzz2):
     assert sets_for(r, "ADA")[0] == {"IN-NAME": "ADA"}
 
 
+def test_fuzz_an_item_tested_piece_by_piece(tmp_path):
+    """IN-AMT is right when four different places of it are.  The
+    decision says which places it looked at, and only those are
+    changed: each piece that is right stays."""
+    exe = compile_prog(FORK_COBC, own_program("FUZZ3"), tmp_path, flags=FLAGS)
+    r = run_fuzz((exe, tmp_path), "AMOUNT-PARA", budget=60)
+    assert (r["outcomes_covered"], r["outcomes_possible"]) == (8, 8)
+    ok = sets_for(r, "AMOUNT-OK")[0]["IN-AMT"]
+    assert ok[0] in "+-" and ok[1:3].isdigit() and ok[3] == "." \
+        and ok[4:].isdigit()
+    part = r["records"][0]["decisions"][0]["parts"][0]
+    assert (part["left_from"], part["left_at"]) == ("IN-AMT", [0, 1])
+    assert "left_field" not in part
+
+
+def test_fuzz_a_text_compared_for_order(tmp_path):
+    """Past '12' is '13': the neighbours of the text compared with are
+    tried too, here through the item the compared one is a copy of."""
+    exe = compile_prog(FORK_COBC, own_program("FUZZ3"), tmp_path, flags=FLAGS)
+    r = run_fuzz((exe, tmp_path), "MONTH-PARA", budget=25)
+    assert (r["outcomes_covered"], r["outcomes_possible"]) == (2, 2)
+    assert sets_for(r, "TOO-LATE")[0] == {"IN-MONTH": "13"}
+
+
 def test_fuzz_is_repeatable(fuzz):
     a = run_fuzz(fuzz, "CLASSIFY-PARA", budget=60, seed=7)
     b = run_fuzz(fuzz, "CLASSIFY-PARA", budget=60, seed=7)

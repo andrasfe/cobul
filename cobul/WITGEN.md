@@ -378,7 +378,7 @@ them:
     "paragraph": "MAIN-PARA", "arrival": [0, 0], "witness": 0,
     "tape": "w0000.tape.jsonl",
     "set": {"EIBCALEN": "1", "CDEMO-ADMIN-OPT-COUNT": "7"}, "results": {},
-    "derived": "decision 11 part 1: CDEMO-ADMIN-OPT-COUNT"}
+    "answers": "run", "derived": "decision 11 part 1: CDEMO-ADMIN-OPT-COUNT"}
    ```
 
    (From CardDemo's admin menu: the branch needs seven menu options, and
@@ -388,7 +388,9 @@ them:
    `arrival[0]` for the `arrival[1]`-th time (counting from 0; line 0 is
    the program's own entry), set the items in `set`, give the calls inside
    the paragraph the `results` (numbered from 0 in the paragraph), and the
-   outcome follows. Section 10 shows the call that does this.
+   outcome follows. `answers` says what those calls return otherwise: `run`,
+   what they return in the witness, or `blank`, nothing. Section 10 shows
+   the call that does this.
 3. **Not reached** (`not_reached.jsonl`). Nothing got there. With
    `paragraph_reached: false`, no run enters the paragraph, and the first
    thing to check in the source is whether anything performs it: dead code
@@ -446,24 +448,24 @@ command at the top of this page and `--seconds 60`:
 
 | Program | Lines | Paragraphs reached | Outcomes in whole runs | Only inside a paragraph | Tapes needed | Seconds |
 |---|---|---|---|---|---|---|
-| `COACTUPC` | 4,236 | 90 of 101 | 613 of 774 | 76 | 135 | 60 |
-| `COACTVWC` | 941 | 32 of 37 | 135 of 148 | 7 | 42 | 49 |
-| `COADM01C` | 288 | 8 of 8 | 30 of 44 | 9 | 6 | 61 |
-| `COBIL00C` | 572 | 16 of 16 | 57 of 58 | 1 | 18 | 11 |
-| `COCRDLIC` | 1,459 | 36 of 41 | 201 of 228 | 17 | 38 | 61 |
-| `COCRDSLC` | 887 | 30 of 36 | 140 of 156 | 5 | 42 | 37 |
-| `COCRDUPC` | 1,560 | 45 of 47 | 272 of 288 | 14 | 65 | 60 |
-| `COMEN01C` | 308 | 7 of 7 | 43 of 50 | 5 | 7 | 59 |
-| `CORPT00C` | 649 | 10 of 10 | 55 of 70 | 4 | 19 | 60 |
-| `COSGN00C` | 260 | 6 of 6 | 20 of 20 | 0 | 10 | 3 |
-| `COTRN00C` | 699 | 16 of 16 | 134 of 142 | 5 | 26 | 60 |
+| `COACTUPC` | 4,236 | 90 of 101 | 584 of 774 | 49 | 109 | 60 |
+| `COACTVWC` | 941 | 32 of 37 | 135 of 148 | 7 | 42 | 60 |
+| `COADM01C` | 288 | 8 of 8 | 34 of 44 | 9 | 7 | 60 |
+| `COBIL00C` | 572 | 16 of 16 | 57 of 58 | 1 | 17 | 12 |
+| `COCRDLIC` | 1,459 | 36 of 41 | 210 of 228 | 12 | 44 | 60 |
+| `COCRDSLC` | 887 | 30 of 36 | 140 of 156 | 5 | 41 | 52 |
+| `COCRDUPC` | 1,560 | 45 of 47 | 273 of 288 | 14 | 66 | 60 |
+| `COMEN01C` | 308 | 7 of 7 | 45 of 50 | 5 | 8 | 60 |
+| `CORPT00C` | 649 | 10 of 10 | 62 of 70 | 5 | 23 | 60 |
+| `COSGN00C` | 260 | 6 of 6 | 20 of 20 | 0 | 10 | 2 |
+| `COTRN00C` | 699 | 16 of 16 | 134 of 142 | 5 | 24 | 60 |
 | `COTRN01C` | 330 | 9 of 9 | 27 of 28 | 1 | 11 | 8 |
-| `COTRN02C` | 783 | 16 of 18 | 70 of 96 | 3 | 30 | 42 |
-| `COUSR00C` | 695 | 16 of 16 | 132 of 142 | 5 | 26 | 60 |
+| `COTRN02C` | 783 | 18 of 18 | 93 of 96 | 3 | 40 | 38 |
+| `COUSR00C` | 695 | 16 of 16 | 132 of 142 | 5 | 24 | 60 |
 | `COUSR01C` | 299 | 9 of 9 | 27 of 28 | 1 | 13 | 3 |
-| `COUSR02C` | 414 | 11 of 11 | 54 of 56 | 1 | 19 | 33 |
-| `COUSR03C` | 359 | 11 of 11 | 37 of 38 | 1 | 13 | 7 |
-| all 17 | | 368 of 399 | 2,047 of 2,366 (86%) | 155 | | |
+| `COUSR02C` | 414 | 11 of 11 | 54 of 56 | 1 | 19 | 34 |
+| `COUSR03C` | 359 | 11 of 11 | 37 of 38 | 1 | 13 | 9 |
+| all 17 | | 370 of 399 | 2,064 of 2,366 (87%) | 124 | | |
 
 A search ends before its 60 seconds when it has nothing left to try. No replay
 differed from the run it was found in. `COACTUPC`, the largest, is still
@@ -478,7 +480,7 @@ coverage comes early and the last few outcomes take most of the time.
 |---|---|---|---|
 | `tests/programs/WITDEMO.cbl` | 5 paragraphs, 15 decisions | 4 s | 29 of 30 outcomes |
 | CardDemo `COSGN00C` | 6 paragraphs, 10 decisions | 3 s | 20 of 20 |
-| CardDemo `COACTUPC` | 101 paragraphs, 387 decisions, 4,236 lines | 4 min with 8 threads | 710 of 774; 600 after 50 s |
+| CardDemo `COACTUPC` | 101 paragraphs, 387 decisions, 4,236 lines | 3 min with 8 threads | 718 of 774; 600 after 1 min |
 
 With one thread `COACTUPC` takes about three times as long.
 
@@ -547,7 +549,7 @@ try:
         w = wits[o["witness"]]
         t = g.try_in_paragraph(witgen.Witness(w["entry"], w["results"]),
                                o["paragraph"], o["arrival"], o["set"],
-                               o["results"])
+                               o["results"], o["answers"])
         assert (o["decision"], o["outcome"]) in t.outcomes(rep["program"])
 finally:
     g.close()

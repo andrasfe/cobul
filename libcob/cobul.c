@@ -4770,21 +4770,30 @@ part_field_name (struct sb *b, const char *key, const cob_cobul_prog *p,
 	sb_field_name (b, p, idx, subs, rt->ndims[idx]);
 }
 
-/* ,"key":"NAME": the data item an operand was made from, when the
-   operand is not the item itself but a part of it or a function of it.
+/* ,"left_from":"NAME"[,"left_at":[offset,length]]: the data item an
+   operand was made from, when the operand is not the item itself but a
+   part of it (then with the place, counted from 0) or a function of it.
    The compiler gives -(index + 2) for that. */
 static void
-part_from_name (struct sb *b, const char *key, const cob_cobul_prog *p,
-		const int code)
+part_from_name (struct sb *b, const char *side, const cob_cobul_prog *p,
+		const int code, const cob_field *f)
 {
 	const struct prog_rt	*rt = rt_of (p);
 	const int		idx = -code - 2;
+	const unsigned char	*item;
 
 	if (!rt || idx < 0 || idx >= p->nfields || rt->ndims[idx]) {
 		return;
 	}
-	sb_printf (b, ",\"%s\":", key);
+	sb_printf (b, ",\"%s_from\":", side);
 	sb_field_name (b, p, idx, NULL, 0);
+	item = field_addr (p, idx, NULL);
+	if (item && f->data >= item
+	 && f->data + f->size <= item + p->fields[idx].size) {
+		/* its bytes are the item's own: a part, not a function */
+		sb_printf (b, ",\"%s_at\":[%ld,%ld]", side,
+			   (long)(f->data - item), (long)f->size);
+	}
 }
 
 int
@@ -4805,13 +4814,13 @@ cob_cobul_part (cob_cobul_prog *p, const int n, const char *op,
 		sb_put (&dec_parts, ",\"left\":");
 		(void)fmt_value (&dec_parts, left);
 		part_field_name (&dec_parts, "left_field", p, left_id, left);
-		part_from_name (&dec_parts, "left_from", p, left_id);
+		part_from_name (&dec_parts, "left", p, left_id, left);
 	}
 	if (right) {
 		sb_put (&dec_parts, ",\"right\":");
 		(void)fmt_value (&dec_parts, right);
 		part_field_name (&dec_parts, "right_field", p, right_id, right);
-		part_from_name (&dec_parts, "right_from", p, right_id);
+		part_from_name (&dec_parts, "right", p, right_id, right);
 	}
 	sb_putc (&dec_parts, '}');
 	return result;
