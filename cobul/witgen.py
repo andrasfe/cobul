@@ -105,6 +105,19 @@ _WORKER = None      # in a worker process: its own Gen, with its own program
 
 def _worker_init(args):
     global _WORKER
+    # the process that started this one ends it; an interrupt from the
+    # keyboard goes to that one
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    parent = os.getppid()
+
+    def watch():
+        # if that process is gone without a word, go too: this one's
+        # program ends when its controller does
+        while os.getppid() == parent:
+            time.sleep(1)
+        os._exit(0)
+
+    threading.Thread(target=watch, daemon=True).start()
     g = Gen(**args)
     g.open(light=True)
     _WORKER = g
@@ -520,14 +533,26 @@ class Gen:
     def pattern(self, which):
         if which == 0:
             return "".join(chr(0x21 + i % 90) for i in range(self.bufsize))
-        return "".join(chr(0x21 + (i // 90) % 90) for i in range(self.bufsize))
+        if which == 1:
+            return "".join(chr(0x21 + (i // 90) % 90)
+                           for i in range(self.bufsize))
+        return "".join(chr(0x21 + 89 - i % 90) for i in range(self.bufsize))
 
     def discover_buffer(self):
         """Which fields of the program are copies of which bytes of the
-        entry buffer: run with two patterns in it and look where they
-        turn up at the program's first boundary."""
+        entry buffer: run with patterns in it and look where they turn
+        up at the program's first boundary.  Two patterns give the place;
+        a third tells a copy from a constant that happens to look like
+        one (a flag the program has just set to '1').
+
+        A program often copies the whole buffer to a record of its own
+        and changes a field or two of it before its first PERFORM.  Such
+        a field does not show the pattern, but its neighbours do: when
+        the fields of a record that were found all sit at the same
+        distance from their place in the record, every other field of
+        the record is taken to sit there too."""
         got = []
-        for which in (0, 1):
+        for which in (0, 1, 2):
             w = Witness({self.buffer: self.pattern(which)})
             if self.buflen:
                 w.entry[self.buflen] = str(self.bufsize)
@@ -539,27 +564,55 @@ class Gen:
                                                 prog=self.program)
                       if "hex" in f}
             got.append(fields)
-            if which == 0:
+            if which < 2:
                 self.shut(c)
             else:
                 self.scratch = c
+
+        def plain(f):
+            return f["type"] != "group" and f["name"] != "FILLER" \
+                and not self.table.dims(f)
+
         for fid, f0 in got[0].items():
             f = self.table.fields[fid]
-            if f["type"] == "group" or f["name"] == "FILLER" \
-                    or self.table.dims(f) or fid not in got[1]:
+            if not plain(f) or fid not in got[1] or fid not in got[2]:
                 continue
             b0 = bytes.fromhex(f0["hex"])
             b1 = bytes.fromhex(got[1][fid]["hex"])
+            b2 = bytes.fromhex(got[2][fid]["hex"])
             if not b0 or not (0x21 <= b0[0] < 0x21 + 90
                               and 0x21 <= b1[0] < 0x21 + 90):
                 continue
             off = (b0[0] - 0x21) + 90 * (b1[0] - 0x21)
-            if off + len(b0) > self.bufsize:
+            if off + len(b0) > self.bufsize or len(b2) != len(b0):
                 continue
             if all(b0[j] == 0x21 + (off + j) % 90
                    and b1[j] == 0x21 + ((off + j) // 90) % 90
+                   and b2[j] == 0x21 + 89 - (off + j) % 90
                    for j in range(len(b0))):
                 self.bufmap[fid] = (off, len(b0))
+
+        # the rest of a record whose fields agree on where it starts
+        def record(f):
+            while f["parent"] is not None:
+                f = self.table.fields[f["parent"]]
+            return f["id"]
+
+        starts = {}
+        for fid, (off, _) in self.bufmap.items():
+            f = self.table.fields[fid]
+            starts.setdefault(record(f), []).append(off - f["offset"])
+        for rec, deltas in starts.items():
+            delta = max(set(deltas), key=deltas.count)
+            if len(deltas) < 3 or deltas.count(delta) * 5 < len(deltas) * 4:
+                continue
+            for f in self.table.fields:
+                if f["id"] in self.bufmap or not plain(f) \
+                        or f["id"] not in got[0] or record(f) != rec:
+                    continue
+                off = f["offset"] + delta
+                if 0 <= off and off + f["size"] <= self.bufsize:
+                    self.bufmap[f["id"]] = (off, f["size"])
         self.log(f"entry buffer: {len(self.bufmap)} fields of {self.program} "
                  f"are copies of {self.buffer}")
 
@@ -752,9 +805,17 @@ class Gen:
             else:
                 w.entry[self.buffer] = self.patch(w.entry.get(self.buffer),
                                                   src[1], kind, payload)
-            if lifting and self.buflen \
-                    and w.entry.get(self.buflen, "0") in ("", "0"):
-                w.entry[self.buflen] = str(self.bufsize)
+            if lifting and self.buflen:
+                # the program has to be told the buffer is that long: a
+                # length of 0, or one that ends before these bytes, would
+                # keep them from it
+                try:
+                    told = int(w.entry.get(self.buflen) or 0)
+                except ValueError:
+                    told = 0
+                off, size = self.bufmap[src[1]]
+                if told < off + size:
+                    w.entry[self.buflen] = str(self.bufsize)
         else:
             k, fid = src[1], src[2]
             while len(w.results) <= k:
@@ -1002,6 +1063,7 @@ class Gen:
                        supply_calls=True, rng=self.rng,
                        threads=self.threads, pool=self.pool)
         ex.gen, ex.base_buf = self, wit.entry.get(self.buffer)
+        ex.base_len = wit.entry.get(self.buflen) if self.buflen else None
         try:
             for _ in ex.explore():
                 pass
@@ -1122,6 +1184,21 @@ class Gen:
     def run(self, seconds):
         zero = Witness(origin="nothing set")
         _, r = self.play(zero)
+        if r.end is not None and r.end.get("how") == "blocked_io":
+            at = next((e["from"] for e in r.events if e["ev"] == "prog_exit"
+                       and e.get("how") == "blocked_io"), {})
+            raise SystemExit(
+                f"witgen: {self.program} does a file operation (line "
+                f"{at.get('line')}, paragraph {at.get('para')}).  witgen "
+                f"gives a run its entry values and the results of its "
+                f"CALLs, not the records of files: this program is not one "
+                f"it can make witnesses for.  parafuzz.py fuzzes a "
+                f"paragraph with file results; the tape (COBUL_TAPE_OPS) "
+                f"replays them.")
+        if r.end is None:
+            raise SystemExit(
+                f"witgen: the run with nothing set does not end "
+                f"({r.error or 'more than %d events' % self.max_events}).")
         self.consider(zero, r, "nothing set")
         while time.time() - self.t0 < seconds:
             # every witness gets every change of inputs found so far
@@ -1176,14 +1253,59 @@ class Gen:
 
     # ------------------------------------------------------ the result
 
+    def describe(self, wit):
+        """The inputs of a witness with names in place of field numbers,
+        for a reader: the entry values, the fields of the program that
+        the entry buffer fills (those that are not empty), and for each
+        CALL its command and what its result sets."""
+        def name(fid):
+            f = self.table.fields[fid]
+            return f.get("qname") or f["name"]
+
+        def named(fields):
+            return {name(int(k[1:])) if k[:1] == "#" and k[1:].isdigit()
+                    else k: v for k, v in fields.items()}
+
+        out = {"entry": {k: v for k, v in wit.entry.items()
+                         if k != self.buffer}}
+        buf = wit.entry.get(self.buffer) if self.buffer else None
+        if buf:
+            out["buffer"] = {
+                name(fid): buf[off:off + size]
+                for fid, (off, size) in sorted(self.bufmap.items(),
+                                               key=lambda x: x[1])
+                if buf[off:off + size].strip(" \x00")}
+        out["calls"] = [
+            {"call": r.get("_cmd"),
+             **{k: named(v) if k == "fields" else v
+                for k, v in r.items() if k[0] != "_"}}
+            for r in wit.results]
+        return out
+
     def save(self):
         with open(self.out / "witnesses.jsonl", "w") as f:
             for w in self.witnesses:
                 f.write(json.dumps({
                     "id": w.id, "tape": f"w{w.id:04d}.tape.jsonl",
                     "origin": w.origin, "parents": w.parents,
+                    "inputs": self.describe(w),
                     "entry": w.entry, "results": w.results,
                     "outcomes": sorted(w.cov), "paragraphs": w.paras}) + "\n")
+        only = self.paragraph_only()
+        names = [p["name"] for p in self.table.paragraphs]
+        with open(self.out / "not_reached.jsonl", "w") as f:
+            for dec in self.table.decisions:
+                for o in (True, False):
+                    if (dec["id"], o) in self.covered or (dec["id"], o) in only:
+                        continue
+                    para = dec.get("para")
+                    f.write(json.dumps({
+                        "decision": dec["id"], "outcome": o,
+                        "stmt": dec["stmt"], "line": dec["line"],
+                        **({"source": dec["source"]} if "source" in dec else {}),
+                        "paragraph": names[para] if para is not None else None,
+                        "paragraph_reached": para is not None
+                        and names[para] in self.paras_covered}) + "\n")
         with open(self.out / "paragraph_only.jsonl", "w") as f:
             for (d, o), how in sorted(self.paragraph_only().items()):
                 dec = self.table.decisions[d]
@@ -1208,6 +1330,7 @@ class Gen:
                        timeout=self.timeout, max_events=5000,
                        supply_calls=True, rng=self.rng)
         ex.gen, ex.base_buf = self, wit.entry.get(self.buffer)
+        ex.base_len = wit.entry.get(self.buflen) if self.buflen else None
         kinds = {k: ("cond", k) if v is True else
                  ("hex", v["hex"]) if isinstance(v, dict) else ("value", v)
                  for k, v in sets.items()}
@@ -1269,10 +1392,11 @@ class WExplorer(Explorer):
         return {} if desc["op"] == "call" else None
 
     want_changes = False    # witgen judges a trial by its decisions
+    base_len = None         # the buffer's length in the run fuzzed from
 
     def set_commands(self, sets):
         out = super().set_commands(sets)
-        g, buf = self.gen, None
+        g, buf, end = self.gen, None, 0
         for name, (kind, value) in sets.items():
             f = self.table.field(name)
             if f and f["id"] in g.bufmap:
@@ -1280,9 +1404,19 @@ class WExplorer(Explorer):
                 # gets the value too, in case the copy is still to be made
                 buf = g.patch(self.base_buf if buf is None else buf,
                               f["id"], kind, value)
+                end = max(end, sum(g.bufmap[f["id"]]))
         if buf is not None:
             out.append((g.buffer, {"cmd": "set", "name": g.buffer,
                                    "value": buf, "prog": g.driver.program}))
+            try:
+                told = int(self.base_len or 0)
+            except ValueError:
+                told = 0
+            if g.buflen and g.buflen not in sets and told < end:
+                # and with a length that reaches those bytes
+                out.append((g.buflen, {"cmd": "set", "name": g.buflen,
+                                       "value": str(g.bufsize),
+                                       "prog": g.driver.program}))
         return out
 
     def external_results(self, desc):
@@ -1329,6 +1463,10 @@ def report(g: Gen, path):
         f"for the same coverage",
         f"seconds            {time.time() - g.t0:.0f}",
         "counts             " + json.dumps(g.stats),
+        "replay a tape      cd " + g.cwd + " && COB_LIBRARY_PATH="
+        + g.env.get("COB_LIBRARY_PATH", "") + " COBUL_TAPE=" + str(g.out)
+        + "/w0000.tape.jsonl COBUL_TAPE_CALLS='!" + g.program + "' "
+        + " ".join(g.argv),
         "", "paragraph: own outcomes in whole runs + only inside the "
         "paragraph / possible"]
     for p in named:
@@ -1342,8 +1480,15 @@ def report(g: Gen, path):
         lines.append(f"  w{w.id:04d} {len(w.cov):4d} outcomes, "
                      f"{len(w.results)} call results  ({w.origin})")
     Path(path).write_text("\n".join(lines) + "\n")
+    replay = {
+        "command": g.argv, "cwd": g.cwd,
+        "env": {"COB_LIBRARY_PATH": g.env.get("COB_LIBRARY_PATH", ""),
+                "COBUL_TAPE": "<a tape of this directory>",
+                "COBUL_TAPE_CALLS": "!" + g.program,
+                "COBUL_TRACE": "<optional: a file for the events>"}}
     summary = {
-        "program": g.program, "paragraphs": len(named),
+        "program": g.program, "table": str(Path(g.cwd) / f"{g.program}.cobul.json"),
+        "replay": replay, "paragraphs": len(named),
         "paragraphs_reached": len(g.paras_covered & set(named)),
         "outcomes_possible": possible, "outcomes_covered": len(g.covered),
         "outcomes_paragraph_only": len(local),
@@ -1355,14 +1500,99 @@ def report(g: Gen, path):
     return lines
 
 
+COBC_FLAGS = ["-std=ibm", "-Wno-dialect", "-frelax-syntax-checks",
+              "-A", "-fbracket-depth=1024"]
+
+
+def find_cobc(given=None) -> str:
+    """The fork's compiler: as given, COBUL_COBC, or the one built in
+    this tree (cobul/build.sh puts it in _inst/bin)."""
+    here = Path(__file__).resolve().parent
+    if given and not Path(given).exists():
+        raise SystemExit(f"witgen: no cobc at {given}")
+    for cand in (given, os.environ.get("COBUL_COBC"),
+                 here.parent / "_inst" / "bin" / "cobc"):
+        if cand and Path(cand).exists():
+            return str(cand)
+    raise SystemExit("witgen: no cobc of the fork found: run cobul/build.sh, "
+                     "or give --cobc PATH")
+
+
+def build(source, includes, where, *, cobc=None, flags=(), program=None):
+    """Compile a program for witgen.  Returns (command, program, is_cics).
+
+    A program with EXEC CICS is preprocessed (cics/cicspp.py), compiled as
+    a module, and run by the driver cics/CICSRUN; any other is compiled as
+    the main program.  Everything goes to the directory `where`."""
+    import re
+    here = Path(__file__).resolve().parent
+    source = Path(source).resolve()
+    where = Path(where).resolve()
+    where.mkdir(parents=True, exist_ok=True)
+    text = source.read_text(encoding="latin-1")
+    code = "\n".join(line for line in text.splitlines()
+                     if len(line) < 7 or line[6] not in "*/")
+    if not program:
+        m = re.search(r"PROGRAM-ID\.?\s+([A-Za-z0-9-]+)", code, re.I)
+        program = m.group(1).upper() if m else source.stem.upper()
+    cics = re.search(r"\bEXEC\s+CICS\b", code, re.I) is not None
+    cobc = find_cobc(cobc)
+    inc = []
+    for d in [here / "cics" / "copy", source.parent, *includes]:
+        inc += ["-I", str(Path(d).resolve())]
+
+    def compile_(args, what):
+        p = subprocess.run([cobc, *COBC_FLAGS, *flags, *inc, *args],
+                           cwd=where, capture_output=True, text=True,
+                           errors="replace")
+        (where / f"{what}.cobc.log").write_text(p.stdout + p.stderr)
+        if p.returncode:
+            errors = [x for x in p.stderr.splitlines() if "error" in x.lower()]
+            raise SystemExit(
+                f"witgen: {what} does not compile (the whole output is in "
+                f"{where / (what + '.cobc.log')}):\n  "
+                + "\n  ".join(errors[:12] or p.stderr.splitlines()[-12:]))
+
+    if cics:
+        sys.path.insert(0, str(here / "cics"))
+        from cicspp import preprocess
+        text, _ = preprocess(text)
+    src = where / f"{program}.cbl"
+    src.write_text(text, encoding="latin-1")
+    if cics:
+        compile_(["-m", "-fcobul", "-fcobul-decisions", "-o",
+                  str(where / program), str(src)], program)
+        compile_(["-x", "-fcobul", "-o", str(where / "CICSRUN"),
+                  str(here / "cics" / "CICSRUN.cbl")], "CICSRUN")
+        return [str(where / "CICSRUN"), program], program, True
+    compile_(["-x", "-fcobul", "-fcobul-decisions", "-o",
+              str(where / program), str(src)], program)
+    return [str(where / program)], program, False
+
+
 def main(argv=None) -> int:
     import argparse
     ap = argparse.ArgumentParser(
-        description="End-to-end witnesses of a program compiled with cobul, "
-                    "from paragraph-level fuzzing.",
-        usage="witgen.py --program NAME --out DIR [options] -- COMMAND [ARGS]")
-    ap.add_argument("--program", required=True,
-                    help="PROGRAM-ID of the program the witnesses are for")
+        description="End-to-end witnesses of a COBOL program, found from "
+                    "nothing by fuzzing it paragraph by paragraph.  "
+                    "See cobul/WITGEN.md.",
+        usage="witgen.py --source PROG.cbl [-I COPYBOOKS]... --out DIR "
+              "[options]\n       witgen.py --program NAME --out DIR "
+              "[options] -- COMMAND [ARGS]")
+    ap.add_argument("--source", help="the COBOL program: it is compiled "
+                    "into DIR/build (with EXEC CICS: preprocessed, and run "
+                    "by the CICS driver)")
+    ap.add_argument("-I", "--include", action="append", default=[],
+                    metavar="DIR", help="a directory of copybooks (may be "
+                    "repeated; the source's own directory is always "
+                    "searched)")
+    ap.add_argument("--cobc", help="the fork's compiler (default: "
+                    "$COBUL_COBC, or _inst/bin/cobc of this tree)")
+    ap.add_argument("--cobc-flag", action="append", default=[],
+                    metavar="FLAG", help="one more flag for cobc")
+    ap.add_argument("--program",
+                    help="PROGRAM-ID of the program the witnesses are for "
+                    "(default with --source: the one in the source)")
     ap.add_argument("--out", required=True,
                     help="directory for the tapes and the report")
     ap.add_argument("--dir", help="where the program and its .cobul.json "
@@ -1378,45 +1608,75 @@ def main(argv=None) -> int:
                     "length of the buffer")
     ap.add_argument("--cics", action="store_true",
                     help="COMMAND is cics/CICSRUN: --entry EIBCALEN --entry "
-                    "EIBAID --buffer CICS-COMMAREA --buflen EIBCALEN")
+                    "EIBAID --buffer CICS-COMMAREA --buflen EIBCALEN "
+                    "(--source sets it by itself)")
     ap.add_argument("--seconds", type=float, default=600,
-                    help="when to stop searching (default 600)")
-    ap.add_argument("--budget", type=int, default=300,
-                    help="trials per fuzzed arrival (default 300)")
-    ap.add_argument("--jobs", type=int, default=4,
+                    help="when to stop searching (default 600); the search "
+                    "ends earlier when it has nothing left to try")
+    ap.add_argument("--budget", type=int, default=400,
+                    help="trials per fuzzed arrival (default 400)")
+    ap.add_argument("--jobs", type=int, default=6,
                     help="how many witnesses an arrival of a paragraph is "
-                    "fuzzed from (default 4)")
+                    "fuzzed from (default 6)")
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--threads", type=int, default=1,
+    ap.add_argument("--threads", type=int, default=0,
                     help="runs of the program made at the same time "
-                    "(default 1)")
+                    "(default: the processors less two, at most 8)")
     ap.add_argument("command", nargs=argparse.REMAINDER)
     a = ap.parse_args(argv)
     command = [x for x in a.command if x != "--"]
-    if not command:
-        ap.error("no command given")
+    out = Path(a.out).resolve()
+    if a.source:
+        if command:
+            ap.error("give --source or a COMMAND, not both")
+        command, a.program, cics = build(
+            a.source, a.include, out / "build", cobc=a.cobc,
+            flags=a.cobc_flag, program=a.program)
+        a.cics = a.cics or cics
+    elif not command or not a.program:
+        ap.error("give --source PROG.cbl, or --program NAME and a COMMAND")
     if a.cics:
         a.entry = a.entry or ["EIBCALEN", "EIBAID"]
         a.buffer = a.buffer or "CICS-COMMAREA"
         a.buflen = a.buflen or "EIBCALEN"
+    if a.threads <= 0:
+        a.threads = max(1, min(8, (os.cpu_count() or 2) - 2))
     where = str(Path(a.dir or Path(command[0]).parent).resolve())
     env = {k: v for k, v in os.environ.items() if not k.startswith("COBUL_")}
     env["COB_LIBRARY_PATH"] = where + (
         os.pathsep + env["COB_LIBRARY_PATH"]
         if env.get("COB_LIBRARY_PATH") else "")
-    g = Gen(command, where, env, a.program, a.out, buffer=a.buffer,
+    g = Gen(command, where, env, a.program, out, buffer=a.buffer,
             bufsize=a.bufsize, buflen=a.buflen, entry_scalars=a.entry,
             budget=a.budget, seed=a.seed, jobs_per_para=a.jobs,
             threads=a.threads)
+    def stop(signum, frame):
+        raise KeyboardInterrupt
+
+    # ended from outside (an interrupt, a time limit of whoever runs
+    # this): stop searching, write what was found, leave nothing running
+    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    before = {}
+    if threading.current_thread() is threading.main_thread():
+        before = {sig: signal.signal(sig, stop) for sig in signals}
+    interrupted = False
     g.open()
     try:
-        g.run(a.seconds)
-        for line in report(g, Path(a.out) / "report.txt"):
+        try:
+            g.run(a.seconds)
+        except KeyboardInterrupt:
+            interrupted = True
+            g.log("interrupted: writing what was found so far")
+        for sig in before:
+            signal.signal(sig, signal.SIG_IGN)
+        for line in report(g, out / "report.txt"):
             print(line)
         g.save()
     finally:
         g.close()
-    return 0
+        for sig, handler in before.items():
+            signal.signal(sig, handler)
+    return 130 if interrupted else 0
 
 
 if __name__ == "__main__":

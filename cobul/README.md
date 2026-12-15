@@ -5,6 +5,11 @@ edited while they run. `SPEC.md` in the top directory says what it is for and
 what it must do; this file says how to build and use what exists, and records
 the choices made where the spec left room.
 
+**To get test inputs for a COBOL program** (witnesses: whole runs that
+replay from a small file), read [`WITGEN.md`](WITGEN.md). It is written to
+be enough by itself: the program's source and its copybook directories are
+all it asks for.
+
 ## Status
 
 | Step | State |
@@ -447,6 +452,10 @@ COB_LIBRARY_PATH=build  ./CICSRUN COSGN00C        # under a controller
        BY REFERENCE WS-FILE WS-REC WS-KEY WS-RESP END-CALL
   ```
 
+  A `RECEIVE MAP('NAME')` with no `INTO` gets `INTO(NAMEI)`, the map's input
+  area, which is where CICS puts what was typed: so the area is an argument
+  of the call like a written one.
+
   It also puts `GOBACK` after `RETURN`, `XCTL` and `ABEND`; replaces
   `DFHRESP(name)` by its number; copies `DFHEIBLK` into the LINKAGE SECTION
   and makes the PROCEDURE DIVISION `USING DFHEIBLK DFHCOMMAREA`.
@@ -586,13 +595,23 @@ results of the program's calls) and nothing else, so it replays with no
 controller. It starts from nothing: no stored inputs, no seeds.
 
 ```
-cobul/witgen.py --program COACTUPC --cics --threads 8 --out found --seconds 900 -- ./CICSRUN COACTUPC
+cobul/witgen.py --source app/cbl/COACTUPC.cbl -I app/cpy -I app/cpy-bms --out found
 found/w0000.tape.jsonl ...     one tape per witness
 found/witnesses.jsonl          entry values, results, outcomes and paragraphs of each
 found/report.txt               coverage per paragraph, and the smallest set of
                                witnesses that keeps it
 found/paragraph_only.jsonl     outcomes reached only inside a paragraph (below)
+found/not_reached.jsonl        outcomes not reached at all
+found/build/                   the compiled program and its field table
 ```
+
+[`WITGEN.md`](WITGEN.md) is the guide for using it: what it needs, every
+option and output file, how to replay a tape, what goes wrong and what to
+do. This section is about how it works.
+
+`--source` compiles the program (rewriting `EXEC CICS` and adding the CICS
+driver when the source has it); a program already compiled is given as
+`--program NAME [--cics] -- COMMAND`.
 
 How it works:
 
@@ -645,7 +664,18 @@ from 3 to 2 is kept as a step towards the branch for 0.
   **`--buffer NAME`** a field it passes to the program as an input buffer,
   with `--bufsize` and `--buflen`. `--cics` sets these for `cics/CICSRUN`.
   Which fields of the program are copies of which bytes of the buffer is
-  found by running with a pattern in it.
+  found by running with three patterns in it and looking at the program's
+  first PERFORM: two give the place, the third tells a copy from a constant
+  that looks like one. A field the program changes before that PERFORM
+  (`SET CDEMO-PGM-REENTER TO TRUE`, in most CardDemo programs) does not
+  show the pattern; it is placed by its neighbours in the same record.
+- **The buffer's length** (`EIBCALEN`) is raised to `--bufsize` when a
+  witness uses bytes beyond the length it has: `MOVE DFHCOMMAREA
+  (1:EIBCALEN)` copies no more than it is told.
+- **Files are not an input.** A program that does a file operation is
+  refused at once.
+- **Ended from outside** (interrupt, terminate), it writes what it has
+  found and exits with 130.
 - A `HANDLE` label is taken once: the result after the one that sets
   `COBUL-HANDLE` puts it back to 0.
 - **`--threads N`** makes N runs at a time. Whole runs (combining changes
@@ -802,7 +832,7 @@ writing and replaying tapes).
 ## Tests
 
 ```
-cd cobul/tests && pytest -q        # about ten minutes, 1154 tests
+cd cobul/tests && pytest -q        # about ten minutes, 1158 tests
 python3 memcheck.py                # macOS: the runtime under Guard Malloc
 python3 bench.py                   # speed
 ```
@@ -819,7 +849,7 @@ python3 bench.py                   # speed
 | `test_events.py` | the events, on `tests/programs/*.cbl` |
 | `test_stage2_rerun.py` | stage 2: its three tests on 71 programs, and the rules for copies |
 | `test_parafuzz.py` | the paragraph fuzzer and the field-use lists, named operands and collected events it uses; copied and joined values, many-part conditions, function values, threads |
-| `test_witgen.py` | the witness generator, with 1 and with 4 threads: 29 of the 30 outcomes of `programs/WITDEMO.cbl` from nothing, its `READ` through three edits that pass in one run, and the one outcome only a paragraph reaches |
+| `test_witgen.py` | the witness generator, with 1 and with 4 threads: 29 of the 30 outcomes of `programs/WITDEMO.cbl` from nothing, its `READ` through three edits that pass in one run, and the one outcome only a paragraph reaches; from the source alone, for a CICS program as they are usually written (`WITCOMM.cbl`) and one that is not CICS; what it says when it cannot |
 | `test_witgen_corpus.py` | the 165 tapes found for `COACTUPC`: each plays back with the outcomes recorded, 710 of 774 together; the 35 paragraph-only findings tried again |
 | `test_witness_corpus.py` | Specter's witnesses from the corpus: stock against cobul on 511 inputs |
 | `test_stage5_cics.py` | stage 5: the 17 CardDemo CICS programs compile; `COSGN00C` under a controller playing CICS |

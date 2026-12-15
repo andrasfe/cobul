@@ -290,3 +290,26 @@ def test_without_a_controller_the_call_fails(demo, tmp_path):
     r = run([demo / "CICSRUN", "CICSDEMO"], cwd=demo,
             env=clean_env({"COB_LIBRARY_PATH": str(demo)}))
     assert r.rc == 1 and b"'CICS' not found" in r.err
+
+
+def test_receive_map_without_into_names_the_input_area():
+    """RECEIVE MAP('NAME') with no INTO fills NAMEI.  The area is made an
+    argument, as a written INTO is, so that a controller sees which data
+    item the command fills.  A written INTO or SET, and a map name that
+    is not a literal, are left as they are."""
+    def args_of(command):
+        text, pp = preprocess(
+            "       PROCEDURE DIVISION.\n       P1.\n"
+            f"           EXEC CICS {command}\n"
+            "           END-EXEC.\n")
+        call = " ".join(text.split())
+        return pp.commands[0]["options"], call
+
+    options, call = args_of("RECEIVE MAP('COSGN0A') MAPSET('COSGN00') RESP(WS-R)")
+    assert options == ["MAP", "MAPSET", "RESP", "INTO"]
+    assert "'RECEIVE MAP() MAPSET() RESP() INTO() .'" in call
+    assert call.split("END-CALL")[0].split()[-1] == "COSGN0AI"
+    assert args_of("RECEIVE MAP('M1') INTO(WS-AREA)")[0] == ["MAP", "INTO"]
+    assert args_of("RECEIVE MAP('M1') SET(WS-PTR)")[0] == ["MAP", "SET"]
+    assert args_of("RECEIVE MAP(WS-MAP-NAME) RESP(WS-R)")[0] == ["MAP", "RESP"]
+    assert args_of("SEND MAP('M1') ERASE")[0] == ["MAP", "ERASE"]

@@ -1,0 +1,576 @@
+# witgen: end-to-end witnesses for a COBOL program
+
+This page is for someone, or some agent, who has a COBOL program and its
+copybooks and wants test inputs that exercise it. It needs nothing from the
+rest of the documentation.
+
+`witgen.py` takes the program's source and finds **witnesses**: complete
+runs of the program that together take as many of its branches as it can
+reach. Each witness is a small file (a **tape**) that replays the run
+exactly, with no CICS, no database and no called programs present. It
+starts from nothing: no seed inputs, no stored tests.
+
+```
+cobul/witgen.py --source app/cbl/COSGN00C.cbl -I app/cpy -I app/cpy-bms --out found
+```
+
+CardDemo is in this repository, so this runs as it stands from the
+repository's top:
+
+```
+cobul/witgen.py --source cobul/tests/corpus/carddemo/cbl/COSGN00C.cbl \
+    -I cobul/tests/corpus/carddemo/cpy -I cobul/tests/corpus/carddemo/cpy-bms \
+    --out /tmp/found
+```
+
+For that program, CardDemo's sign-on, it prints after two seconds:
+
+```
+program            COSGN00C
+paragraphs reached 6 of 6
+decision outcomes  19 of 20 in whole runs
+                   0 more only inside a paragraph, with values set at its start
+witnesses          10 found, 9 needed for the same coverage
+```
+
+The steps, in short:
+
+1. Make sure the compiler is built: `_inst/bin/cobc` exists, or run
+   `cobul/build.sh` once.
+2. Run the command above with the program's source, one `-I` for each
+   directory of copybooks, and a directory for the results.
+3. Read `found/report.txt`. In `found/report.txt.json`, `stats.real_mismatch`
+   must be 0 and `witnesses_needed` lists the witnesses to keep.
+4. Use the tapes: `found/wNNNN.tape.jsonl` replays one run each (section 5);
+   `found/witnesses.jsonl` says what each one's inputs are.
+5. For what was not covered, read `found/not_reached.jsonl` and
+   `found/paragraph_only.jsonl` (section 6).
+
+Contents: [what you need](#1-what-you-need) ·
+[which programs](#2-which-programs-it-works-for) ·
+[running it](#3-running-it) · [what it writes](#4-what-it-writes) ·
+[replaying a tape](#5-replaying-a-tape) ·
+[reading the results](#6-reading-the-results) ·
+[CICS programs](#7-cics-programs) ·
+[how long it takes](#8-how-long-it-takes) ·
+[when something goes wrong](#9-when-something-goes-wrong) ·
+[from Python](#10-from-python) · [limits](#11-limits)
+
+## 1. What you need
+
+| | |
+|---|---|
+| The program's source | one `.cbl` file, fixed format |
+| Its copybooks | the directories they are in, one `-I` each. For a CICS program that includes the BMS map copybooks. The source's own directory is searched without being named |
+| The cobul compiler | `_inst/bin/cobc` of this repository. If it is not there, run `cobul/build.sh` once from the repository's top (a few minutes; needs a C compiler, make, GMP, Berkeley DB, json-c, libxml2, ncurses). A compiler elsewhere: `--cobc PATH` or `COBUL_COBC` |
+| Python | 3.11 or later (run with 3.11 and 3.14). Only the standard library is used |
+
+Nothing else: no CICS region, no files, no database. The stock GnuCOBOL
+compiler will not do; the program has to be compiled by this fork, which
+`witgen.py` does itself.
+
+## 2. Which programs it works for
+
+A witness is made of two kinds of input: **values the program is entered
+with**, and **the result of every `CALL` it makes**. Programs whose
+behaviour depends on those and nothing else are the ones witgen can work
+on.
+
+| Program | Works? | How |
+|---|---|---|
+| CICS program (`EXEC CICS` in the source) | yes | detected by itself. The entry values are the EIB (`EIBCALEN`, `EIBAID`) and the communication area; every `EXEC CICS` command is a call whose result the witness gives |
+| Program with no files, whose inputs are working-storage items | yes | name the items that are inputs with `--entry NAME` (one each) |
+| Program that calls subprograms | yes | each `CALL` is answered from the witness, whether the subprogram exists or not. The subprogram is not run |
+| Program that reads or writes files (`READ`, `WRITE`, `OPEN`) | **no** | witgen stops at once and says so. Records of files are not an input it knows |
+| Program with `EXEC SQL` | no | there is no preprocessor for it here |
+| Program that stock GnuCOBOL 3.2 cannot compile | no | the compile error is shown |
+
+## 3. Running it
+
+```
+cobul/witgen.py --source PROG.cbl [-I DIR]... --out DIR [options]
+```
+
+`--out` is created. The program is compiled into `DIR/build`; if it has
+`EXEC CICS`, it is first rewritten (each command becomes a `CALL 'CICS'`)
+and a small driver, `CICSRUN`, is compiled to enter it the way CICS would.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--source FILE` | | the program |
+| `-I DIR` | | a directory of copybooks; repeat for more |
+| `--out DIR` | | where everything is written |
+| `--seconds N` | 600 | when to stop. The search stops earlier by itself when it has nothing left to try |
+| `--threads N` | processors less two, at most 8 | runs made at the same time |
+| `--entry NAME` | for CICS: `EIBCALEN`, `EIBAID` | an item of the main program that is an input. Not needed for CICS programs |
+| `--bufsize N` | 2000 | CICS: how many bytes of the communication area are an input. Make it at least the length of the program's `DFHCOMMAREA` |
+| `--program NAME` | the `PROGRAM-ID` in the source | |
+| `--cobc PATH`, `--cobc-flag FLAG` | | another compiler; one more compiler flag (repeatable) |
+| `--budget N`, `--jobs N`, `--seed N` | 400, 6, 1 | search effort per paragraph; leave them alone at first |
+
+The compiler flags used are `-std=ibm -Wno-dialect -frelax-syntax-checks -A
+-fbracket-depth=1024`.
+
+A program that is already compiled can be given instead of `--source`:
+`witgen.py --program NAME --out DIR [--cics] -- COMMAND [ARGS]`, where
+COMMAND runs it and `NAME.cobul.json` is next to COMMAND. It must have been
+compiled with `cobc -fcobul -fcobul-decisions`.
+
+While it runs it prints one line for each witness that reaches something
+new, and at the end the report (also in `DIR/report.txt`).
+
+## 4. What it writes
+
+```
+found/
+  report.txt            the summary, and coverage paragraph by paragraph
+  report.txt.json       the same numbers for a program to read
+  witnesses.jsonl       every witness: its inputs and what its run takes
+  wNNNN.tape.jsonl      one tape per witness
+  paragraph_only.jsonl  outcomes reached only inside a paragraph (section 6)
+  not_reached.jsonl     outcomes not reached at all
+  build/                the compiled program, PROG.cobul.json, compiler logs
+```
+
+### `report.txt.json`
+
+```json
+{"program": "COSGN00C",
+ "table": ".../found/build/COSGN00C.cobul.json",
+ "replay": {"command": [".../found/build/CICSRUN", "COSGN00C"],
+            "cwd": ".../found/build",
+            "env": {"COB_LIBRARY_PATH": ".../found/build",
+                    "COBUL_TAPE": "<a tape of this directory>",
+                    "COBUL_TAPE_CALLS": "!COSGN00C",
+                    "COBUL_TRACE": "<optional: a file for the events>"}},
+ "paragraphs": 6, "paragraphs_reached": 6,
+ "outcomes_possible": 20, "outcomes_covered": 19,
+ "outcomes_paragraph_only": 0,
+ "witnesses": 10,
+ "witnesses_needed": [9, 1, 2, 6, 0, 3, 4, 5, 7],
+ "not_reached": [],
+ "stats": {"real_runs": 10, "real_mismatch": 0, "...": "..."},
+ "history": [[0.3, 1, 1, 3], [0.6, 2, 4, 3]]}
+```
+
+- **`outcomes_possible`** is twice the number of decisions: each `IF`,
+  `WHEN`, `UNTIL`, `AT END` and the like can be true or false.
+- **`witnesses_needed`** is the smallest set of witnesses (their ids) that
+  keeps all the coverage, best first. These are the ones to use as tests;
+  the others were kept only as stepping stones.
+- **`not_reached`** lists paragraphs no witness enters.
+- **`stats.real_mismatch`** must be 0. Every witness is replayed from its
+  tape with nothing else present, and this counts the replays whose
+  outcomes differed from what the search saw.
+- **`history`**: seconds, witnesses, outcomes, paragraphs, each time
+  something new was reached.
+
+### `witnesses.jsonl`
+
+One line per witness:
+
+```json
+{"id": 7, "tape": "w0007.tape.jsonl",
+ "origin": "PROCESS-ENTER-KEY@87: decision 9 part 1: WS-RESP-CD",
+ "parents": [2],
+ "inputs": {
+   "entry": {"EIBCALEN": "1", "EIBAID": "'"},
+   "calls": [
+     {"call": "110:CICS RECEIVE MAP() MAPSET() RESP() RESP2() INTO() .",
+      "fields": {"COSGN0AI.USERIDI": "\u0000", "COSGN0AI.PASSWDI": "\u0000",
+                 "WS-VARIABLES.WS-RESP-CD": "13"}},
+     {"call": "211:CICS READ DATASET() INTO() LENGTH() RIDFLD() KEYLENGTH() RESP() RESP2() ."},
+     {"call": "198:CICS ASSIGN APPLID() ."},
+     {"call": "202:CICS ASSIGN SYSID() ."},
+     {"call": "151:CICS SEND MAP() MAPSET() FROM() ERASE CURSOR ."},
+     {"call": "98:CICS RETURN TRANSID() COMMAREA() LENGTH() ."}]},
+ "entry": {"EIBCALEN": "1", "EIBAID": "'"},
+ "results": [{"fields": {"#88": "\u0000", "#94": "\u0000", "#7": "13"},
+              "_cmd": "110:CICS RECEIVE MAP() MAPSET() RESP() RESP2() INTO() .",
+              "_name": "CICS"},
+             {"_cmd": "211:CICS READ DATASET() ...", "_name": "CICS"}, "..."],
+ "outcomes": [[0, false], [1, true], [3, false], [4, false], [5, true], [6, false], [9, true]],
+ "paragraphs": ["MAIN-PARA", "PROCESS-ENTER-KEY", "READ-USER-SEC-FILE",
+                "SEND-SIGNON-SCREEN", "POPULATE-HEADER-INFO"]}
+```
+
+- **`inputs`** is the part to read. `entry`: the values the program is
+  entered with. `buffer` (CICS, when a communication area is passed): the
+  program's items that the communication area fills and that are not
+  empty. `calls`: each `CALL` the run makes, in order, as *line:name
+  command*, and what its result sets (`fields`), with `return_code` or
+  `exception` when it has them. A call with nothing but `call` changed
+  nothing and returned 0.
+- **`entry`** and **`results`** are the same thing as the tape has it:
+  items are named by number (`#88` is field 88 of `PROG.cobul.json`).
+- **`outcomes`**: `[decision id, true or false]` for every decision outcome
+  the run takes. **`paragraphs`**: the paragraphs it enters, in order.
+- **`origin`** says how it was found: the paragraph and calling line that
+  was fuzzed, and the comparison that led to it; `w0005 with ...` means an
+  earlier witness with one more change of inputs. **`parents`**: the
+  witnesses it was built from.
+- Values are strings with one character for each byte: `"\u0000"` is a
+  zero byte. A number is written as COBOL would move it (`"13"`,
+  `"-12.50"`).
+
+### A tape
+
+```
+{"op": "entry", "fields": {"EIBCALEN": "1", "EIBAID": "'"}}
+{"name": "CICS", "fields": {"#88": "\u0000", "#94": "\u0000", "#7": "13"}}
+{"name": "CICS"}
+{"name": "CICS"}
+{"name": "CICS"}
+{"name": "CICS"}
+{"name": "CICS"}
+```
+
+That is witness 7 above: the program is entered with a communication area
+and ENTER pressed, the `RECEIVE MAP` comes back with RESP 13 and nothing
+typed, and the five commands after it succeed and deliver nothing.
+
+The first line gives the entry values (it is absent when there are none).
+Every other line is the result of one `CALL`, in the order the program
+makes them: `fields` sets items of the program as part of that result,
+`args` (not used by witgen) would give the arguments, `return_code` the
+return code. A tape can be edited by hand or written from scratch; see
+"The tape" in `README.md` for all it can hold.
+
+### `not_reached.jsonl` and `paragraph_only.jsonl`
+
+```json
+{"decision": 8, "outcome": true, "stmt": "IF", "line": 230,
+ "paragraph": "READ-USER-SEC-FILE", "paragraph_reached": true}
+```
+
+One line for each outcome no witness takes. `line` is the line in the
+source (`"source": N` is added when the line is in a copybook: the N-th
+entry of `sources` in `PROG.cobul.json`). `paragraph_reached: false` means
+no run gets to the paragraph at all.
+
+`paragraph_only.jsonl` is described in section 6.
+
+## 5. Replaying a tape
+
+`report.txt` ends its summary with the exact command, and
+`report.txt.json` has it under `replay`. It is the compiled program run
+with three environment variables:
+
+```
+cd found/build
+COB_LIBRARY_PATH=$PWD \
+COBUL_TAPE=../w0009.tape.jsonl \
+COBUL_TAPE_CALLS='!COSGN00C' \
+COBUL_TRACE=/tmp/w0009.trace.jsonl \
+./CICSRUN COSGN00C
+```
+
+| Variable | Meaning |
+|---|---|
+| `COBUL_TAPE` | the tape |
+| `COBUL_TAPE_CALLS='!PROG'` | every call is answered from the tape except the driver's call of the program itself. Always give it as shown |
+| `COBUL_TRACE` | optional: every event of the run is written here, one JSON object a line |
+| `COB_LIBRARY_PATH` | where the compiled program is (GnuCOBOL's own variable) |
+
+For a program that is not CICS the command is the program itself
+(`./PROG`) and the variables are the same.
+
+The exit status is the program's own, usually 0. Other values:
+
+| Status | Meaning |
+|---|---|
+| 96 | the tape does not fit the run: it ended before the program did, or an entry is for another call. Standard error says which |
+| 97 | a controller was lost or killed the run (not when replaying) |
+| 98 | `COBUL_MAX_EVENTS` was set and reached (a way to stop a loop) |
+
+What the program `DISPLAY`s goes to standard output as usual. In the trace,
+the lines of interest are:
+
+```json
+{"seq": 5, "ev": "decision", "prog": "COADM01C", "src": "COADM01C.cbl", "id": 0, "stmt": "IF",
+ "at": {"para": "MAIN-PARA", "line": 86}, "outcome": false,
+ "parts": [{"n": 1, "op": "=", "result": false, "left": "2000", "left_field": "EIBCALEN", "right": "0"}]}
+{"seq": 7, "ev": "boundary", "prog": "COADM01C", "src": "COADM01C.cbl", "kind": "perform",
+ "from": {"para": "MAIN-PARA", "line": 96}, "to": {"para": "RECEIVE-MENU-SCREEN", "line": 192}, "depth": 1}
+{"seq": 9, "ev": "external", "prog": "COADM01C", "op": "call", "name": "CICS",
+ "at": {"para": "RECEIVE-MENU-SCREEN", "line": 194}, "args": [...], "supplied": true, "tape": 2}
+{"seq": 49, "ev": "prog_exit", "prog": "CICSRUN", "src": "CICSRUN.cbl",
+ "from": {"para": "CICSRUN-MAIN", "line": 22}, "how": "stop_run", "return_code": 0,
+ "edited": false, "tape_left": 0}
+```
+
+A `decision` has the comparisons it made in `parts`, with the values on
+each side and, where the side is a data item, its name.
+
+`tape_left` on the last line is the number of tape entries the run did not
+use: 0 for a tape that fits. To check a set of witnesses, replay each and
+compare the `(id, outcome)` pairs of its `decision` events for the program
+with `outcomes` in `witnesses.jsonl`:
+
+```python
+import json, os, subprocess
+from pathlib import Path
+
+out = Path("found").resolve()
+rep = json.loads((out / "report.txt.json").read_text())
+wits = {w["id"]: w for w in map(json.loads, (out / "witnesses.jsonl").open())}
+covered = set()
+for wid in rep["witnesses_needed"]:
+    trace = out / "replay.trace"
+    env = {**os.environ, "COB_LIBRARY_PATH": rep["replay"]["cwd"],
+           "COBUL_TAPE": str(out / wits[wid]["tape"]),
+           "COBUL_TAPE_CALLS": "!" + rep["program"],
+           "COBUL_TRACE": str(trace)}
+    p = subprocess.run(rep["replay"]["command"], cwd=rep["replay"]["cwd"],
+                       env=env, capture_output=True)
+    got = {(e["id"], e["outcome"]) for e in map(json.loads, trace.open())
+           if e["ev"] == "decision" and e["prog"] == rep["program"]}
+    assert got == {tuple(x) for x in wits[wid]["outcomes"]}, wid
+    covered |= got
+assert len(covered) == rep["outcomes_covered"]
+```
+
+## 6. Reading the results
+
+**Which decision is which.** `found/build/PROG.cobul.json` is the table the
+compiler wrote:
+
+- `decisions`: `{"id": 7, "stmt": "IF", "line": 223, "para": 5}`. `para` is
+  an index into `paragraphs`; `"source": N` is present when the line is in a
+  copybook.
+- `paragraphs`: `{"id": 5, "name": "READ-USER-SEC-FILE", "line": 209,
+  "reads": [...], "writes": [...]}`: the data items its statements read and
+  write, by field number.
+- `fields`: `{"id": 88, "name": "USERIDI", "qname": "COSGN0AI.USERIDI",
+  "level": 2, "parent": 33, "offset": 200, "size": 8, "type":
+  "alphanumeric", "picture": "X(8)", "line": 72, "source": 3}`.
+- `sources`: the source files; entry 0 is the program.
+
+Lines are those of the source as given: rewriting `EXEC CICS` keeps the
+line numbers.
+
+**The report, paragraph by paragraph:**
+
+```
+   PROCESS-ENTER-KEY                    6 +  0 /   6
+ ! 1230-EDIT-ALPHANUM-REQD              0 +  0 /   8
+```
+
+*outcomes taken in whole runs + outcomes reached only inside the paragraph
+/ outcomes the paragraph has*. `!` marks a paragraph no witness enters.
+
+**Three kinds of result.** Every outcome of every decision ends in one of
+them:
+
+1. **Taken by a witness** (`outcomes_covered`). A whole run of the real
+   program takes it, and the tape replays that run. This is coverage.
+2. **Reached only inside a paragraph** (`paragraph_only.jsonl`). The search
+   got there by setting values at the start of a paragraph, in the middle
+   of a run, and could not find inputs of the program that produce those
+   values. It shows what the paragraph does, not that the program can get
+   there. Typical reasons: the value is not an input at all (a switch
+   nothing sets, a message an earlier check already filled in), or it needs
+   many inputs right at once and the search did not get them all. It is not
+   counted as coverage. Each line says how to repeat it:
+
+   ```json
+   {"decision": 17, "outcome": false, "stmt": "WHEN", "line": 252,
+    "paragraph": "MAIN-PARA", "arrival": [0, 0], "witness": 0,
+    "tape": "w0000.tape.jsonl",
+    "set": {"EIBCALEN": "1", "CDEMO-ADMIN-OPT-COUNT": "7"}, "results": {},
+    "derived": "decision 11 part 1: CDEMO-ADMIN-OPT-COUNT"}
+   ```
+
+   (From CardDemo's admin menu: the branch needs seven menu options, and
+   the number of options is a constant of the program, not an input.)
+
+   Run the witness `tape` until `paragraph` is entered from line
+   `arrival[0]` for the `arrival[1]`-th time (counting from 0; line 0 is
+   the program's own entry), set the items in `set`, give the calls inside
+   the paragraph the `results` (numbered from 0 in the paragraph), and the
+   outcome follows. Section 10 shows the call that does this.
+3. **Not reached** (`not_reached.jsonl`). Nothing got there. With
+   `paragraph_reached: false`, no run enters the paragraph, and the first
+   thing to check in the source is whether anything performs it: dead code
+   shows up here.
+
+**What to do with what is not reached.** Give it more time and threads
+only if `history` shows coverage was still growing near the end; the search
+stops by itself when it has run out of things to try. Otherwise read the
+source at `line`: the condition usually depends on something that is not an
+input (section 11).
+
+## 7. CICS programs
+
+Nothing has to be done for a CICS program beyond `-I` for its copybooks,
+map copybooks included. What witgen does with it:
+
+- **Each `EXEC CICS ... END-EXEC` becomes `CALL 'CICS'`**, its first
+  argument the command with its options (`READ DATASET() INTO() RIDFLD()
+  RESP() .`), the options' data items after it. There is no program called
+  `CICS`: the witness answers each call. Line numbers do not change.
+- **A command's result is what it sets.** A `RECEIVE MAP` result sets the
+  fields of the map's input area; a `READ` result sets the record area; any
+  command's result sets `RESP` (the item named in `RESP(...)`). A result
+  that sets nothing is a command that succeeded and delivered nothing:
+  RESP 0, areas untouched.
+- **`RECEIVE MAP('NAME')` without `INTO`** is given `INTO(NAMEI)`, the
+  map's input area, which is where CICS puts what was typed. The copybook
+  of the map must define it, as it does for any program that compiles under
+  CICS.
+- **RESP values are numbers**: `0` normal, `13` NOTFND, `12` FILENOTFOUND,
+  `14` DUPREC, `16` INVREQ, `22` LENGERR, `27` PGMIDERR, `36` MAPFAIL, `70`
+  NOTAUTH, `84` DISABLED, and so on as in CICS.
+- **One witness is one transaction**: the program is entered, runs to its
+  `RETURN` or `XCTL`, and ends. A pseudo-conversational program is entered
+  with what its previous turn left: that is the communication area, which
+  is an input. So "the user has already seen the screen and now presses
+  ENTER" is a witness with `EIBCALEN` above 0 and the communication area
+  holding the state the program keeps there.
+- **Entry values**: `EIBCALEN` (the communication area's length; 0 is the
+  first entry) and `EIBAID` (the key pressed). Keys are single characters:
+  ENTER `'`, CLEAR `_`, PA1 `%`, PA2 `>`, PF1 to PF9 `1` to `9`, PF10 `:`,
+  PF11 `#`, PF12 `@`, PF13 to PF21 `A` to `I`, PF22 `[`, PF23 `.`, PF24
+  `<`. These are the values of `DFHAID` in `cics/copy/DFHAID.cpy`, which is
+  the copybook the program is compiled with.
+- **`COBUL-HANDLE`** in a result means a `HANDLE CONDITION` or `HANDLE
+  ABEND` label is taken after that command: its value is the number of the
+  label, counted from 1 in the order the labels first appear in the
+  program. This is how an abend is given.
+- **`--bufsize`**: the first 2000 bytes of the communication area are
+  treated as input. A program with a longer `DFHCOMMAREA` needs a larger
+  number.
+
+Coverage of the 17 CardDemo CICS programs, each from its source with the
+command at the top of this page and `--seconds 60`:
+
+| Program | Lines | Paragraphs reached | Outcomes in whole runs | Only inside a paragraph | Tapes needed | Seconds |
+|---|---|---|---|---|---|---|
+| `COACTUPC` | 4,236 | 90 of 101 | 613 of 774 | 76 | 135 | 60 |
+| `COACTVWC` | 941 | 32 of 37 | 135 of 148 | 7 | 42 | 30 |
+| `COADM01C` | 288 | 8 of 8 | 30 of 44 | 9 | 6 | 63 |
+| `COBIL00C` | 572 | 16 of 16 | 57 of 58 | 1 | 18 | 3 |
+| `COCRDLIC` | 1,459 | 36 of 41 | 201 of 228 | 17 | 38 | 62 |
+| `COCRDSLC` | 887 | 30 of 36 | 140 of 156 | 5 | 42 | 27 |
+| `COCRDUPC` | 1,560 | 45 of 47 | 272 of 288 | 14 | 65 | 60 |
+| `COMEN01C` | 308 | 7 of 7 | 37 of 50 | 3 | 5 | 2 |
+| `CORPT00C` | 649 | 10 of 10 | 55 of 70 | 4 | 19 | 17 |
+| `COSGN00C` | 260 | 6 of 6 | 19 of 20 | 0 | 9 | 2 |
+| `COTRN00C` | 699 | 16 of 16 | 134 of 142 | 5 | 26 | 60 |
+| `COTRN01C` | 330 | 9 of 9 | 27 of 28 | 1 | 11 | 2 |
+| `COTRN02C` | 783 | 16 of 18 | 70 of 96 | 3 | 30 | 14 |
+| `COUSR00C` | 695 | 16 of 16 | 132 of 142 | 5 | 26 | 60 |
+| `COUSR01C` | 299 | 9 of 9 | 27 of 28 | 1 | 13 | 1 |
+| `COUSR02C` | 414 | 11 of 11 | 54 of 56 | 1 | 19 | 9 |
+| `COUSR03C` | 359 | 11 of 11 | 37 of 38 | 1 | 13 | 2 |
+| all 17 | | 368 of 399 | 2040 of 2366 (86%) | 153 | | |
+
+A search ends before its 60 seconds when it has nothing left to try. No replay
+differed from the run it was found in. `COACTUPC`, the largest, is still
+finding things at 60 seconds: section 8 has it with more time.
+
+## 8. How long it takes
+
+The search works outward from the run with nothing set, so most of the
+coverage comes early and the last few outcomes take most of the time.
+
+| Program | Size | Time | Result |
+|---|---|---|---|
+| `tests/programs/WITDEMO.cbl` | 5 paragraphs, 15 decisions | 2 s | 29 of 30 outcomes |
+| CardDemo `COSGN00C` | 6 paragraphs, 10 decisions | 2 s | 19 of 20 |
+| CardDemo `COACTUPC` | 101 paragraphs, 387 decisions, 4,236 lines | 4 min with 8 threads | 710 of 774; 600 after 50 s |
+
+With one thread `COACTUPC` takes about three times as long. The search
+ends before `--seconds` when every place it can fuzz has had its turns; for
+a small program that is a few seconds.
+
+Each run of the program costs 2 to 3 ms, and a search makes hundreds of
+thousands. `--threads` spreads them over processors.
+
+## 9. When something goes wrong
+
+| What you see | What it means | What to do |
+|---|---|---|
+| `witgen: no cobc of the fork found` | the compiler is not built | run `cobul/build.sh` from the top of the repository, or give `--cobc` |
+| `witgen: PROG does not compile` followed by `error: NAME: No such file or directory` | a copybook was not found | add its directory with `-I`. Map copybooks are often in a directory of their own |
+| `... does not compile` with other errors | GnuCOBOL does not accept the source | the whole compiler output is in `found/build/PROG.cobc.log`. `--cobc-flag` adds a flag (for example another `-std=`) |
+| `cicspp: line N: command needs 6 lines, has 5; later lines move` | an `EXEC CICS` command was too dense to rewrite in place | harmless, but line numbers after line N are off by the difference |
+| `witgen: PROG does a file operation (line N ...)` | the program reads or writes a file | not a program witgen can work on (section 2) |
+| `witgen: the run with nothing set does not end` | the program loops when entered with nothing, or needs more than 50,000 events | check the loop at the paragraph the trace ends in; a program that waits for input it never gets is the usual cause |
+| `real run of wNNNN differs from its copy` in the log, `real_mismatch` above 0 | a replay did not take the outcomes the search saw | should not happen; the witness is still recorded with what the replay took. Report it |
+| Coverage far below what the source suggests | inputs the search cannot see | read `not_reached.jsonl` and `paragraph_only.jsonl`; section 11 lists the usual causes. For CICS check `--bufsize` |
+| `the program did not connect; was it compiled with -fcobul?` | only with a COMMAND of your own: it was not compiled by the fork or not with `-fcobul` | compile with `cobc -fcobul -fcobul-decisions`, or use `--source` |
+
+**Ending it early.** An interrupt (Ctrl-C) or a terminate signal stops the
+search, writes the report and every file for what was found so far, and
+exits with status 130. Nothing is left running, whether it finishes, is
+interrupted or is killed outright (after a kill the files are not written,
+and its processes go within a second or two).
+
+## 10. From Python
+
+`witgen.py` can be imported (put `cobul/` on `sys.path`):
+
+```python
+import witgen
+
+command, program, cics = witgen.build("app/cbl/COSGN00C.cbl",
+                                      ["app/cpy", "app/cpy-bms"], "found/build")
+```
+
+`build` compiles the program and returns the command that runs it. To
+repeat a finding of `paragraph_only.jsonl`:
+
+```python
+import json, os
+from pathlib import Path
+
+out = Path("found").resolve()
+rep = json.loads((out / "report.txt.json").read_text())
+wits = [json.loads(line) for line in (out / "witnesses.jsonl").open()]
+env = {**os.environ, "COB_LIBRARY_PATH": rep["replay"]["cwd"]}
+g = witgen.Gen(rep["replay"]["command"], rep["replay"]["cwd"], env,
+               rep["program"], out / "again",
+               buffer="CICS-COMMAREA", buflen="EIBCALEN",
+               entry_scalars=["EIBCALEN", "EIBAID"])      # as --cics sets them
+g.open()
+try:
+    for o in map(json.loads, (out / "paragraph_only.jsonl").open()):
+        w = wits[o["witness"]]
+        t = g.try_in_paragraph(witgen.Witness(w["entry"], w["results"]),
+                               o["paragraph"], o["arrival"], o["set"],
+                               o["results"])
+        assert (o["decision"], o["outcome"]) in t.outcomes(rep["program"])
+finally:
+    g.close()
+```
+
+`try_in_paragraph` returns a trial: `t.decisions` are the decision events
+of the paragraph with the values they compared, `t.end` how the paragraph
+ended, `t.outcomes(program)` the `(id, outcome)` pairs. For a program that
+is not CICS leave out `buffer` and `buflen` and give its `--entry` names as
+`entry_scalars`.
+
+The same `Gen` plays any witness: `g.play(witgen.Witness(entry, results))`
+returns `(None, run)` with `run.events`, every event of the run.
+
+## 11. Limits
+
+- **Inputs are entry values and call results, nothing else.** A branch
+  that depends on the date (`FUNCTION CURRENT-DATE`), on a file, or on
+  working storage that nothing in the run sets cannot be taken by a
+  witness. It may still turn up in `paragraph_only.jsonl`.
+- **Called programs are not run.** A `CALL` is answered with what the
+  witness says it returns. What the real subprogram would return for those
+  arguments is not checked.
+- **A value has to arrive unchanged to be traced.** The search finds which
+  input a paragraph's value comes from by putting recognisable text in the
+  inputs and looking for it. A value that is computed from an input
+  (multiplied, looked up in a table) is not traced back, and branches on it
+  are found only by chance.
+- **Many conditions at once are hard.** "Every one of 25 fields valid" is
+  approached one field at a time and may not be completed in the time
+  given.
+- **A paragraph no run reaches is not fuzzed.**
+- **One transaction, one program.** `XCTL` and `LINK` are calls like any
+  other; the program transferred to is not entered.

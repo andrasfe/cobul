@@ -152,3 +152,78 @@ def test_a_paragraph_only_finding_can_be_tried_again(found):
         assert want not in t.outcomes("WITDEMO")
     finally:
         g.close()
+
+
+# ------------------------------------------------- from the source alone
+
+def from_source(tmp_path, name, *more):
+    out = tmp_path / "found"
+    rc = witgen.main(["--source", str(own_program(name)), "--out", str(out),
+                      "--seconds", "60", "--threads", "1", *more])
+    assert rc == 0
+    return out, json.loads((out / "report.txt.json").read_text())
+
+
+def test_a_cics_program_from_its_source(tmp_path):
+    """--source is all it takes: the program is rewritten, compiled and
+    run by the CICS driver.  WITCOMM copies the communication area with
+    the length it is given and sets a field of its copy before its first
+    PERFORM; its RECEIVE MAP names no INTO.  Both branches behind the
+    field, and the one behind the map, are still found."""
+    out, rep = from_source(tmp_path, "WITCOMM", "--bufsize", "20")
+    assert rep["program"] == "WITCOMM"
+    assert rep["outcomes_covered"] == rep["outcomes_possible"] == 6
+    assert rep["stats"]["real_mismatch"] == 0
+    assert (out / "build" / "CICSRUN").exists()
+    assert (out / "not_reached.jsonl").read_text() == ""
+    wits = [json.loads(line) for line in (out / "witnesses.jsonl").open()]
+    again = [w for w in wits if "READ-PARA" in w["paragraphs"]]
+    # entered again: the communication area says so, and is long enough
+    assert all(w["inputs"]["buffer"]["WS-COMM.WS-CONTEXT"] == "1"
+               and int(w["entry"]["EIBCALEN"]) >= 13 for w in again)
+    many = [w for w in again
+            if w["inputs"]["calls"][0].get("fields", {}).get("WITMI.OPTI") == "1"]
+    assert many and many[0]["inputs"]["calls"][0]["call"].startswith(
+        "43:CICS RECEIVE MAP() RESP() INTO()")
+    # the replay command of the report plays a tape
+    replay = rep["replay"]
+    tape = out / many[0]["tape"]
+    r = run(replay["command"], cwd=replay["cwd"],
+            env=clean_env({"COB_LIBRARY_PATH": replay["env"]["COB_LIBRARY_PATH"],
+                           "COBUL_TAPE": str(tape),
+                           "COBUL_TAPE_CALLS": replay["env"]["COBUL_TAPE_CALLS"]}))
+    assert r.rc == 0 and r.out.strip() in (b"MANY", b"FEW")
+
+
+def test_a_program_that_is_not_cics_from_its_source(tmp_path):
+    """Entry values are the items named with --entry."""
+    out, rep = from_source(tmp_path, "FUZZ2", "--entry", "IN-SSN",
+                           "--entry", "IN-STATE", "--entry", "IN-ZIP",
+                           "--entry", "IN-NAME")
+    assert rep["replay"]["command"] == [str(out / "build" / "FUZZ2")]
+    assert rep["outcomes_covered"] >= 9 and rep["outcomes_possible"] == 10
+    missing = [json.loads(line) for line in (out / "not_reached.jsonl").open()] \
+        + [json.loads(line) for line in (out / "paragraph_only.jsonl").open()]
+    # SAME-PARA compares items that were not named as inputs
+    assert {m["paragraph"] for m in missing} == {"SAME-PARA"}
+    wits = [json.loads(line) for line in (out / "witnesses.jsonl").open()]
+    assert {"IN-SSN", "IN-STATE", "IN-ZIP", "IN-NAME"} >= \
+        {k for w in wits for k in w["entry"]}
+
+
+def test_what_witgen_says_when_it_cannot(tmp_path, capsys):
+    # a program that reads a file
+    with pytest.raises(SystemExit, match="FUZZ does a file operation"):
+        witgen.main(["--source", str(own_program("FUZZ")),
+                     "--out", str(tmp_path / "a"), "--threads", "1"])
+    # a copybook that is not found
+    src = tmp_path / "NOCOPY.cbl"
+    src.write_text(own_program("WITDEMO").read_text().replace(
+        "       LINKAGE SECTION.", "       COPY NOSUCHBK.\n       LINKAGE SECTION."))
+    with pytest.raises(SystemExit, match="(?s)does not compile.*NOSUCHBK"):
+        witgen.main(["--source", str(src), "--out", str(tmp_path / "b")])
+    assert "NOSUCHBK" in (tmp_path / "b" / "build" / "WITDEMO.cobc.log").read_text()
+    # no compiler
+    with pytest.raises(SystemExit, match="no cobc"):
+        witgen.build(
+            own_program("FUZZ2"), [], tmp_path / "c", cobc="/no/such/cobc")

@@ -268,7 +268,8 @@ class Preprocessor:
 
     def run(self) -> str:
         found = self.find_commands()
-        parsed = [parse_command(text) for (_, _, _, text, _) in found]
+        parsed = [implicit_into(parse_command(text))
+                  for (_, _, _, text, _) in found]
 
         # paragraphs named in HANDLE commands, in order of appearance
         for items in parsed:
@@ -342,6 +343,20 @@ class Preprocessor:
     def has_commarea(self) -> bool:
         return any(l.is_code and re.match(r"\s*0?1\s+DFHCOMMAREA\b", l.code, re.I)
                    for l in self.lines)
+
+
+def implicit_into(items):
+    """RECEIVE MAP('NAME') with no INTO: CICS puts what was typed in the
+    map's input area, NAMEI.  It is made an argument like a written INTO,
+    so that a controller sees which data item the command fills."""
+    if items[0][0].upper() != "RECEIVE":
+        return items
+    opts = {name.upper(): arg for name, arg in items[1:]}
+    name = (opts.get("MAP") or "").strip()
+    if "INTO" in opts or "SET" in opts \
+            or not re.fullmatch(r"'[A-Za-z0-9@#$-]+'", name):
+        return items
+    return list(items) + [("INTO", name.strip("'") + "I")]
 
 
 def preprocess(source: str) -> tuple[str, Preprocessor]:
