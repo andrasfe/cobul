@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Turn EXEC CICS commands into CALLs (SPEC.md stage 5).
+"""Turn EXEC CICS and EXEC SQL into CALLs (SPEC.md stage 5).
 
 GnuCOBOL cannot compile EXEC CICS.  This preprocessor rewrites a
 fixed-format COBOL program so that it can: every
@@ -30,6 +30,12 @@ Also:
   trigger: it sets COBUL-HANDLE (in DFHEIBLK) to the number of the label,
   counted from 1 in the order the labels first appear in the program.
 
+EXEC SQL is treated in the same way, as a CALL of SQL: see execsql.py.
+
+A copybook that holds EXEC commands has to be rewritten as well:
+copybooks() does that for all a program uses, and finds the members of
+EXEC SQL INCLUDE, whose files have other suffixes.
+
 Line numbers are kept: the generated code replaces the command's own
 lines, so line N of the output is line N of the input.  A command too
 dense for that is reported on standard error and the lines after it move.
@@ -41,6 +47,11 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from execsql import Statement, without_comment      # noqa: E402
 
 # CICS response codes, by condition name
 RESP = {
@@ -155,7 +166,19 @@ def is_literal(arg: str) -> bool:
 
 
 class Preprocessor:
-    def __init__(self, source: str):
+    def __init__(self, source: str, copybook=False, sqlca=None, tests=None,
+                 quiet=False):
+        """copybook: the text is one.  sqlca: does the program have the SQL
+        communication area?  (None: look in this text.)  tests: what
+        WHENEVER has asked for before this text."""
+        self.quiet = quiet
+        self.included: dict[str, dict] = {}     # member -> tests there
+        self.copybook = copybook
+        self.area = "SQLCA"
+        self.add_sqlca = False
+        self.tests: dict[str, list[str]] = dict(tests or {})    # WHENEVER
+        self.procedure = False
+        self.sqlca = sqlca
         self.lines = [Line(t) for t in source.split("\n")]
         if self.lines and self.lines[-1].raw == "":
             self.lines.pop()
@@ -166,17 +189,19 @@ class Preprocessor:
     # -- finding commands
 
     def find_commands(self):
-        """[(first line, last line, start col, end col, text, tail)]"""
+        """[(first line, last line, start col, text, tail, SQL or CICS)]"""
         found = []
         i = 0
         while i < len(self.lines):
             line = self.lines[i]
-            m = re.search(r"\bEXEC\s+CICS\b", line.code, re.I) \
+            m = re.search(r"\bEXEC\s+(CICS|SQL)\b", line.code, re.I) \
                 if line.is_code else None
             if not m:
                 i += 1
                 continue
-            parts = [line.code[m.end():]]
+            sql = m.group(1).upper() == "SQL"
+            clean = without_comment if sql else str
+            parts = [clean(line.code[m.end():])]
             j = i
             while True:
                 end = re.search(r"\bEND-EXEC\b", parts[-1], re.I)
@@ -186,10 +211,12 @@ class Preprocessor:
                     break
                 j += 1
                 if j >= len(self.lines):
-                    raise ValueError(f"line {i + 1}: EXEC CICS without END-EXEC")
+                    raise ValueError(f"line {i + 1}: EXEC {m.group(1)} "
+                                     f"without END-EXEC")
                 nxt = self.lines[j]
-                parts.append(nxt.code if not nxt.is_comment else "")
-            found.append((i, j, m.start(), " ".join(parts), tail.rstrip()))
+                parts.append(clean(nxt.code) if not nxt.is_comment else "")
+            found.append((i, j, m.start(), " ".join(parts), tail.rstrip(),
+                          "SQL" if sql else "CICS"))
             i = j + 1
         return found
 
@@ -268,11 +295,16 @@ class Preprocessor:
 
     def run(self) -> str:
         found = self.find_commands()
-        parsed = [implicit_into(parse_command(text))
-                  for (_, _, _, text, _) in found]
+        parsed = [implicit_into(parse_command(text)) if kind == "CICS"
+                  else Statement(text) for (*_, text, _, kind) in found]
+        self.look_for_sqlca(parsed)
 
+        # is it a CICS program, to be given what CICS gives it?
+        self.cics = any(kind == "CICS" for (*_, kind) in found)
         # paragraphs named in HANDLE commands, in order of appearance
         for items in parsed:
+            if isinstance(items, Statement):
+                continue
             if items[0][0] == "HANDLE":
                 for name, arg in items[1:]:
                     if arg and arg.upper() not in self.labels:
@@ -281,11 +313,16 @@ class Preprocessor:
 
         out: list[str] = []
         pos = 0
-        for (first, last, col, text, tail), items in zip(found, parsed):
+        runs = any(isinstance(x, list) or x.kind == "run" for x in parsed)
+        for (first, last, col, text, tail, _), items in zip(found, parsed):
             for line in self.lines[pos:first]:
                 out.append(self.fix_line(line))
             before = self.lines[first].code[:col]
-            words = self.call_words(items, handles)
+            if isinstance(items, Statement):
+                words, tail = self.sql_words(
+                    items, tail, self.procedure or self.copybook and runs)
+            else:
+                words = self.call_words(items, handles)
             indent = col if not before.strip() else len(before) + 1
             code = self.pack(words, col, tail)
             if before.strip():
@@ -294,20 +331,60 @@ class Preprocessor:
             room = last - first + 1
             if len(code) > room:
                 self.moved += len(code) - room
-                print(f"cicspp: line {first + 1}: command needs "
-                      f"{len(code)} lines, has {room}; later lines move",
-                      file=sys.stderr)
+                if not self.quiet:
+                    print(f"cicspp: line {first + 1}: command needs "
+                          f"{len(code)} lines, has {room}; later lines move",
+                          file=sys.stderr)
             for k in range(max(room, len(code))):
                 seq = self.lines[first + k].seq if k < room else "      "
                 body = code[k] if k < len(code) else ""
                 out.append((seq + " " + body).rstrip())
-            self.commands.append({
-                "line": first + 1, "verb": items[0][0],
-                "options": [n for n, _ in items[1:]]})
+            self.commands.append(
+                {"line": first + 1, "verb": "SQL " + items.verb,
+                 "options": [n for n, _, _ in getattr(items, "args", ())]}
+                if isinstance(items, Statement) else
+                {"line": first + 1, "verb": items[0][0],
+                 "options": [n for n, _ in items[1:]]})
             pos = last + 1
         for line in self.lines[pos:]:
             out.append(self.fix_line(line))
         return "\n".join(out) + "\n"
+
+    def look_for_sqlca(self, parsed):
+        """What tells the program how a statement went: SQLCA, or an item
+        SQLCODE of its own.  A program with neither gets SQLCA, as from
+        Db2's precompiler."""
+        sql = [x for x in parsed if isinstance(x, Statement)]
+        if self.copybook or not any(x.kind == "run" for x in sql):
+            return
+        if self.sqlca or any(x.kind == "include" and x.name.upper() == "SQLCA"
+                             for x in sql):
+            return
+        code = "\n".join(l.code for l in self.lines if l.is_code)
+        if re.search(r"\bSQLCA\b\s*\.", code, re.I):
+            return
+        if re.search(r"^\s*\d+\s+SQLCODE\b", code, re.I | re.M):
+            self.area = "SQLCODE"
+        else:
+            self.add_sqlca = True
+
+    def sql_words(self, x: Statement, tail: str, procedure: bool):
+        """(words, what follows them) for EXEC SQL.  procedure: is this in
+        the PROCEDURE DIVISION, where a statement has to be something?"""
+        if x.kind == "include":
+            self.included.setdefault(x.name.upper(), dict(self.tests))
+            return ["COPY", x.name + "."], \
+                "" if tail.strip() == "." else tail
+        if x.kind == "whenever":
+            if x.stop:
+                self.tests[x.when] = ["STOP", "RUN"]
+            elif x.label:
+                self.tests[x.when] = ["GO", "TO", x.label]
+            else:
+                self.tests.pop(x.when, None)
+        if x.kind != "run":
+            return (["CONTINUE"], tail) if procedure else ([], "")
+        return x.words(self.area, self.tests), tail
 
     def fix_line(self, line: Line) -> str:
         """A line outside any command: DFHRESP, LINKAGE SECTION and the
@@ -323,6 +400,13 @@ class Preprocessor:
             return str(RESP[name])
         code = re.sub(r"\bDFHRESP\s*\(\s*([A-Za-z0-9]+)\s*\)", resp, code)
 
+        if re.match(r"\s*PROCEDURE\s+DIVISION\b", code, re.I):
+            self.procedure = True
+        if self.add_sqlca and re.match(r"\s*WORKING-STORAGE\s+SECTION\s*\.\s*$",
+                                       code, re.I):
+            code = code.rstrip() + " COPY SQLCA."
+        if self.copybook or not self.cics:
+            return (line.seq + line.ind + code).rstrip()
         if re.match(r"\s*LINKAGE\s+SECTION\s*\.\s*$", code, re.I):
             code = code.rstrip() + " COPY DFHEIBLK."
             if not self.has_commarea():
@@ -359,9 +443,62 @@ def implicit_into(items):
     return list(items) + [("INTO", name.strip("'") + "I")]
 
 
-def preprocess(source: str) -> tuple[str, Preprocessor]:
-    pp = Preprocessor(source)
+def preprocess(source: str, **how) -> tuple[str, Preprocessor]:
+    pp = Preprocessor(source, **how)
     return pp.run(), pp
+
+
+SUFFIXES = ("", ".cpy", ".cbl", ".cob", ".dcl", ".inc", ".copy", ".txt")
+
+
+def copybooks(source: str, dirs, out) -> dict:
+    """Rewrites, into the directory `out` (to be searched before `dirs`),
+    the copybooks of a program that hold EXEC commands, and brings there
+    the members of EXEC SQL INCLUDE, under names the compiler finds.  Those
+    that copybooks use are looked at too.  Returns name -> file."""
+    files = {}
+    for d in reversed([Path(x) for x in dirs]):
+        if d.is_dir():
+            for f in d.iterdir():
+                low = f.suffix.lower()
+                if low in SUFFIXES and f.is_file():
+                    files.setdefault(f.stem.upper(), {})[(str(d), low)] = f
+    order = {str(Path(d)): i for i, d in enumerate(dirs)}
+
+    def find(name):
+        got = files.get(name.upper(), {})
+        return got[min(got, key=lambda k: (order[k[0]], SUFFIXES.index(k[1])))] \
+            if got else None
+
+    out, done = Path(out), {}
+    todo = [(source, preprocess(source, quiet=True)[1].included)]
+    while todo:
+        text, included = todo.pop()
+        code = "\n".join(Line(t).code for t in text.split("\n")
+                         if Line(t).is_code)
+        names = [(m.group(1), False) for m in re.finditer(
+            r"\bCOPY\s+['\"]?([\w@#$-]+)", code, re.I)]
+        names += [(name, True) for name in included]
+        for name, by_sql in names:
+            f = find(name)
+            if name.upper() in done or f is None:
+                continue
+            body = f.read_text(encoding="latin-1")
+            done[name.upper()] = f
+            inner = {}
+            if re.search(r"\bEXEC\s+(SQL|CICS)\b", body, re.I):
+                new, pp = preprocess(body, copybook=True, quiet=True,
+                                     tests=included.get(name.upper()))
+                inner = pp.included
+            elif not by_sql and f.suffix.lower() in SUFFIXES[:4]:
+                todo.append((body, {}))
+                continue                # the compiler finds it as it is
+            else:
+                new = body
+            todo.append((body, inner))
+            out.mkdir(parents=True, exist_ok=True)
+            (out / f"{name}.cpy").write_text(new, encoding="latin-1")
+    return done
 
 
 def main(argv=None) -> int:

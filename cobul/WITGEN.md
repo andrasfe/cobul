@@ -55,7 +55,8 @@ Contents: [what you need](#1-what-you-need) ·
 [replaying a tape](#5-replaying-a-tape) ·
 [reading the results](#6-reading-the-results) ·
 [CICS programs](#7-cics-programs) ·
-[how long it takes](#8-how-long-it-takes) ·
+[SQL](#7a-programs-with-embedded-sql) ·
+[how it works, and how long it takes](#8-how-it-works-and-how-long-it-takes) ·
 [when something goes wrong](#9-when-something-goes-wrong) ·
 [from Python](#10-from-python) · [limits](#11-limits)
 
@@ -64,7 +65,7 @@ Contents: [what you need](#1-what-you-need) ·
 | | |
 |---|---|
 | The program's source | one `.cbl` file, fixed format |
-| Its copybooks | the directories they are in, one `-I` each. For a CICS program that includes the BMS map copybooks. The source's own directory is searched without being named |
+| Its copybooks | the directories they are in, one `-I` each. For a CICS program that includes the BMS map copybooks, for one with SQL the members it `INCLUDE`s (DCLGEN output, also as `.dcl`). The source's own directory is searched without being named |
 | The cobul compiler | `_inst/bin/cobc` of this repository. If it is not there, run `cobul/build.sh` once from the repository's top (a few minutes; needs a C compiler, make, GMP, Berkeley DB, json-c, libxml2, ncurses). A compiler elsewhere: `--cobc PATH` or `COBUL_COBC` |
 | Python | 3.11 or later (run with 3.11 and 3.14). Only the standard library is used, and the module `z3-solver` for what section 8 calls the solver. `cobul/build.sh` puts it into `_inst/python`; or `pip install z3-solver`. Without it witgen says so and works, but covers less and cannot tell what is impossible |
 
@@ -85,7 +86,8 @@ on.
 | Program with no files, whose inputs are working-storage items | yes | name the items that are inputs with `--entry NAME` (one each) |
 | Program that calls subprograms | yes | each `CALL` is answered from the witness, whether the subprogram exists or not. The subprogram is not run |
 | Program that reads or writes files (`READ`, `WRITE`, `OPEN`) | **no** | witgen stops at once and says so. Records of files are not an input it knows |
-| Program with `EXEC SQL` | no | there is no preprocessor for it here |
+| Program with `EXEC SQL` (embedded Db2), with or without CICS | yes | detected by itself. Every SQL statement is a call whose result the witness gives: the SQLCODE and the values it returns. Add `-I` for the directory of the DCLGEN members. Section 7a |
+| Program with `EXEC DLI` (IMS) | no | there is no preprocessor for it here |
 | Program that stock GnuCOBOL 3.2 cannot compile | no | the compile error is shown |
 
 ## 3. Running it
@@ -95,7 +97,8 @@ cobul/witgen.py --source PROG.cbl [-I DIR]... --out DIR [options]
 ```
 
 `--out` is created. The program is compiled into `DIR/build`; if it has
-`EXEC CICS`, it is first rewritten (each command becomes a `CALL 'CICS'`)
+`EXEC CICS` or `EXEC SQL`, it is first rewritten (each command becomes a
+`CALL 'CICS'` or `CALL 'SQL'`, in its copybooks too)
 and a small driver, `CICSRUN`, is compiled to enter it the way CICS would.
 
 | Option | Default | Meaning |
@@ -358,7 +361,7 @@ compiler wrote:
   "alphanumeric", "picture": "X(8)", "line": 72, "source": 3}`.
 - `sources`: the source files; entry 0 is the program.
 
-Lines are those of the source as given: rewriting `EXEC CICS` keeps the
+Lines are those of the source as given: rewriting `EXEC` commands keeps the
 line numbers.
 
 **The report, paragraph by paragraph:**
@@ -504,6 +507,53 @@ or impossible, and the search ended there by itself. The 4 left open, in
 records. No replay differed from the run it was found in, and none of the
 546 answers of the solver failed in the program.
 
+## 7a. Programs with embedded SQL
+
+Nothing has to be done beyond `-I` for the members the program includes.
+
+- **Each statement that runs becomes `CALL 'SQL'`.** Its first argument
+  names the statement and what it is about, then one word for each item:
+
+  ```
+  EXEC SQL FETCH C-STAFF INTO :STAFF-ID, :PAY:PAY-IND END-EXEC
+  MOVE 0 TO SQLCODE
+  CALL 'SQL' USING BY CONTENT 'FETCH C-STAFF SQLCA() INTO() INTO() IND() .'
+       BY REFERENCE SQLCA STAFF-ID PAY PAY-IND END-CALL
+  ```
+
+  `INTO()` is a host variable that receives a value, `IND()` its indicator
+  (-1: null), `IN()` one whose value is only used.
+- **A statement's result is what it sets**: `SQLCODE` (0, 100, -911, ...),
+  `SQLSTATE` and whatever else of `SQLCA` the program looks at, and the host
+  variables. A result that does not mention SQLCODE is a statement
+  that worked: it is 0 then. Rows of a
+  cursor are the results of one `FETCH` after the other:
+
+  ```
+  {"name": "SQL"}                                              OPEN
+  {"name": "SQL", "fields": {"STAFF-ID": "0001", "PAY": "1500"}}
+  {"name": "SQL", "fields": {"STAFF-ID": "0002", "PAY": "77"}}
+  {"name": "SQL", "fields": {"SQLCODE": "100"}}                no more rows
+  {"name": "SQL"}                                              CLOSE
+  ```
+- **No SQL is executed and none is checked.** A witness may return a row the
+  `WHERE` clause would exclude, or values with a SQLCODE that means there are
+  none. It tests what the program does with a result, not the statement.
+- `INCLUDE` becomes `COPY`; `SQLCA` is supplied. `DECLARE` (tables, cursors,
+  the declare section) is left out. `WHENEVER` becomes a test after each
+  statement it holds for, in included members too.
+- `DSNTIAC` and `DSNTIAR`, which make a text of the SQLCA, are calls like any
+  other; the solver lets them change nothing but that text and the return
+  code.
+
+| Program (CardDemo) | Lines | SQL statements | Paragraphs reached | Outcomes in whole runs | Impossible | Left open | Tapes needed | Seconds |
+|---|---|---|---|---|---|---|---|---|
+| `COPAUS2C` | 244 | 2 | 2 of 2 | 6 of 6 | 0 | 0 | 4 | 1 |
+| `COTRTUPC` | 1,702 | 4 | 63 of 65 | 257 of 282 | 25 | 0 | 61 | 11 |
+| `COTRTLIC` | 2,098 | 10 | 59 of 63 | 317 of 328 | 11 | 0 | 66 | 197 |
+
+The fourth, `COBTUPDT`, reads a file and is refused.
+
 ## 8. How it works, and how long it takes
 
 Two things go on at the same time:
@@ -550,7 +600,7 @@ thousands. `--threads` spreads them over processors.
 | `witgen: no cobc of the fork found` | the compiler is not built | run `cobul/build.sh` from the top of the repository, or give `--cobc` |
 | `witgen: PROG does not compile` followed by `error: NAME: No such file or directory` | a copybook was not found | add its directory with `-I`. Map copybooks are often in a directory of their own |
 | `... does not compile` with other errors | GnuCOBOL does not accept the source | the whole compiler output is in `found/build/PROG.cobc.log`. `--cobc-flag` adds a flag (for example another `-std=`) |
-| `cicspp: line N: command needs 6 lines, has 5; later lines move` | an `EXEC CICS` command was too dense to rewrite in place | harmless, but line numbers after line N are off by the difference |
+| `cicspp: line N: command needs 6 lines, has 5; later lines move` | an `EXEC CICS` or `EXEC SQL` command was too dense to rewrite in place | harmless, but line numbers after line N are off by the difference |
 | `witgen: PROG does a file operation (line N ...)` | the program reads or writes a file | not a program witgen can work on (section 2) |
 | `witgen: the run with nothing set does not end` | the program loops when entered with nothing, or needs more than 50,000 events | check the loop at the paragraph the trace ends in; a program that waits for input it never gets is the usual cause |
 | `real run of wNNNN differs from its copy` in the log, `real_mismatch` above 0 | a replay did not take the outcomes the search saw | should not happen; the witness is still recorded with what the replay took. Report it |
@@ -631,5 +681,6 @@ returns `(None, run)` with `run.events`, every event of the run.
   the search, which finds where a value comes from only when it arrives
   unchanged.
 - **Loops are followed for 16 rounds** when their end depends on inputs.
+- **SQL and other results are not checked for sense** (section 7a).
 - **One transaction, one program.** `XCTL` and `LINK` are calls like any
   other; the program transferred to is not entered.

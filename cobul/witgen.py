@@ -48,6 +48,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import shutil
 import signal
 import socket
 import subprocess
@@ -67,11 +68,13 @@ import solve                                        # noqa: E402
 
 COLLECT = ["decision", "boundary", "prog_enter", "prog_exit", "external"]
 FIRST_BOUNDARY = "@first-boundary"
+ENTRY = "@entry"             # the program entered, nothing run yet
 HANDLE = "COBUL-HANDLE"      # cicspp: set by a result to take a HANDLE label
 ARRIVALS = 8                 # arrivals from one place that are told apart
 WAYS = 6                     # trials tried for one outcome a paragraph shows
 VARIANTS = 1                 # other values kept for a finding that was lifted
 RESPS = (13, 20, 1, 12, 14, 15, 16, 22, 27, 36, 70)     # RESP values given
+SQLCODES = (100, -911, -803, -532, -805, -904, -305, 1)      # SQLCODEs given
 VARIED = 2                   # runs in which each call is given other results
 MORE_TRIALS = 5              # the trials an arrival gets are raised by this,
 MOST_TRIALS = 25             # ... up to this many times the number asked for
@@ -207,7 +210,7 @@ class Solving:
 
         # storage as a run with nothing set finds it (gen.scratch has had
         # things put in it)
-        c, _ = gen.play(Witness(), until=(FIRST_BOUNDARY, (0, 0)))
+        c, _ = gen.play(Witness(), until=(ENTRY, (0, 0)))
         if c is None:
             raise ValueError("the program does not start")
 
@@ -302,14 +305,15 @@ class Solving:
                     else {"hex": data.hex()} if f["type"] == "numeric" \
                     else data.decode("latin-1")
         for line, name, text, fields in calls:
-            w.results.append({
-                "_cmd": f"{line}:{name} {text}", "_name": name,
-                "fields": {HANDLE if self.program.fields[fid]["name"] == HANDLE
-                           else f"#{fid}":
-                           str(int.from_bytes(data, "big"))
-                           if self.program.fields[fid]["name"] == HANDLE
-                           else {"hex": data.hex()}
-                           for fid, data in fields.items()}})
+            values = {}
+            for fid, items in fields.items():
+                if fid != "return_code":
+                    values |= {HANDLE if self.program.fields[i]["name"] == HANDLE
+                               else f"#{i}": v for i, v in items.items()}
+            w.results.append({"_cmd": f"{line}:{name} {text}", "_name": name,
+                              "fields": values})
+            if "return_code" in fields:
+                w.results[-1]["return_code"] = fields["return_code"][0]
         return w
 
     def decided(self):
@@ -329,7 +333,9 @@ class Solving:
             try:
                 got = solve.deep(lambda: solve.retrace(
                     p, self.start, entry,
-                    [r.get("fields", {}) for r in g.answers(w)],
+                    [{**r.get("fields", {}),
+                      "return_code": r.get("return_code", 0)}
+                     for r in g.answers(w)],
                     buffer=self.buffer, bufsize=g.bufsize))
             except Exception:       # noqa: BLE001
                 got = None
@@ -519,6 +525,8 @@ class Gen:
             return False
         if para == FIRST_BOUNDARY:
             return e["ev"] == "boundary"
+        if para == ENTRY:
+            return e["ev"] == "prog_enter"
         return (e["ev"] == "prog_enter" and e["to"]["para"] == para) or \
             (e["ev"] == "boundary" and e["kind"] != "return"
              and e["to"]["para"] == para)
@@ -588,13 +596,29 @@ class Gen:
         with self.lock:
             self.stats["plays"] += 1
         run = Run()
+        if until and self.driver.program == self.program and (
+                until[0] == ENTRY or tuple(until[1]) == (0, 0)
+                and until[0] == self.first_paragraph()):
+            # the program is its own main program: the mark is its entry
+            c = self.root.rerun(self.m0, max_events=self.max_events)
+            c.conn.settimeout(self.timeout)
+            try:
+                for n, v in wit.entry.items():
+                    c.cmd("set", name=n,
+                          **(v if isinstance(v, dict) else {"value": v}))
+            except (CobulError, OSError) as exc:
+                run.error = str(exc)
+                self.shut(c)
+                return None, run
+            run.at = self.root.hello.get("event")
+            return c, run
         stops = {"cmd": "stops", "events": [], "collect": COLLECT,
                  "args": ARGS,
                  "quiet": {self.program: sorted(
                      self.closed() if closed is None else closed)}}
         if until:
             stops["events"] = ["boundary", "prog_enter"]
-            if until[0] != FIRST_BOUNDARY:
+            if until[0] not in (FIRST_BOUNDARY, ENTRY):
                 stops["paras"] = [until[0]]
         otherwise = {"fields": {HANDLE: "0"}} if self.table.field(HANDLE) else {}
         then = [stops,
@@ -620,7 +644,7 @@ class Gen:
                     line = self.entered_from(e)
                     k = seen.get(line, 0)
                     seen[line] = k + 1
-                    if until[0] == FIRST_BOUNDARY or (line, k) == tuple(until[1]):
+                    if until[0] in (FIRST_BOUNDARY, ENTRY) or (line, k) == tuple(until[1]):
                         run.at = e
                         run.externals = self.externals_of(wit, run.events)
                         # from here on the calls are whoever's that
@@ -639,6 +663,10 @@ class Gen:
         run.externals = self.externals_of(wit, run.events)
         self.shut(c)
         return None, run
+
+    def first_paragraph(self):
+        return next((p["name"] for p in self.table.paragraphs
+                     if not p.get("declarative")), None)
 
     def coverage(self, events):
         return {(e["id"], e["outcome"]) for e in events
@@ -1325,7 +1353,14 @@ class Gen:
             out += [{"fields": {HANDLE: str(n)}} for n in (1, 2, 3)]
         if cics and self.table.field("EIBRESP"):
             out += [{"fields": {"EIBRESP": str(v)}} for v in (13, 20, 27)]
-        if not cics:
+        sql = cmd.split(" ")[0].endswith(":SQL")
+        if sql:
+            resp = next((n for n in arg_fields if n and (
+                n == "SQLCODE" or n == "SQLCA" and self.table.field("SQLCODE"))),
+                None)
+            out += [{"fields": {"SQLCODE": str(v)}} for v in SQLCODES] \
+                if resp else []
+        if not cics and not sql:
             out += [{"return_code": v} for v in (4, 8, 12, 16)]
         for name in arg_fields:
             f = self.table.field(name) if name else None
@@ -2054,24 +2089,37 @@ def find_cobc(given=None) -> str:
 def build(source, includes, where, *, cobc=None, flags=(), program=None):
     """Compile a program for witgen.  Returns (command, program, is_cics).
 
-    A program with EXEC CICS is preprocessed (cics/cicspp.py), compiled as
-    a module, and run by the driver cics/CICSRUN; any other is compiled as
-    the main program.  Everything goes to the directory `where`."""
+    EXEC CICS and EXEC SQL are turned into CALLs (cics/cicspp.py), in the
+    copybooks too.  A program with EXEC CICS is compiled as a module and run
+    by the driver cics/CICSRUN; any other is compiled as the main program.
+    Everything goes to the directory `where`."""
     import re
     here = Path(__file__).resolve().parent
     source = Path(source).resolve()
     where = Path(where).resolve()
     where.mkdir(parents=True, exist_ok=True)
     text = source.read_text(encoding="latin-1")
-    code = "\n".join(line for line in text.splitlines()
-                     if len(line) < 7 or line[6] not in "*/")
+    code = "\n".join(line[7:72] for line in text.splitlines()
+                     if len(line) > 7 and line[6] not in "*/")
     if not program:
         m = re.search(r"PROGRAM-ID\.?\s+([A-Za-z0-9-]+)", code, re.I)
         program = m.group(1).upper() if m else source.stem.upper()
     cics = re.search(r"\bEXEC\s+CICS\b", code, re.I) is not None
     cobc = find_cobc(cobc)
+    sys.path.insert(0, str(here / "cics"))
+    from cicspp import copybooks, preprocess
+    dirs = [here / "cics" / "copy", source.parent, *includes]
+    made = where / "copy"
+    shutil.rmtree(made, ignore_errors=True)
+    try:
+        used = copybooks(text, dirs, made)
+        sql = re.search(r"\bEXEC\s+SQL\b", code, re.I)
+        if cics or sql:
+            text, _ = preprocess(text, sqlca="SQLCA" in used or None)
+    except ValueError as e:
+        raise SystemExit(f"witgen: {program}: {e}")
     inc = []
-    for d in [here / "cics" / "copy", source.parent, *includes]:
+    for d in [made, *dirs]:
         inc += ["-I", str(Path(d).resolve())]
 
     def compile_(args, what):
@@ -2086,10 +2134,6 @@ def build(source, includes, where, *, cobc=None, flags=(), program=None):
                 f"{where / (what + '.cobc.log')}):\n  "
                 + "\n  ".join(errors[:12] or p.stderr.splitlines()[-12:]))
 
-    if cics:
-        sys.path.insert(0, str(here / "cics"))
-        from cicspp import preprocess
-        text, _ = preprocess(text)
     src = where / f"{program}.cbl"
     src.write_text(text, encoding="latin-1")
     # (-o without the directory: cobc leaves the suffix of a module away

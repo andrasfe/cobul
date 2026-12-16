@@ -27,7 +27,9 @@ _memo: dict = {}
 
 
 def mk(kind, op, *a) -> N:
-    key = (op, *a)
+    # the kind too: a choice of 40 or 0 is one thing as a byte and another
+    # as a number
+    key = (kind, op, *a)
     n = _made.get(key)
     if n is None:
         n = N()

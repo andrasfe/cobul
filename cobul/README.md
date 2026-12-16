@@ -25,6 +25,7 @@ all it asks for.
 | Paragraph fuzzer (`parafuzz.py`), beyond the spec | done |
 | The tape: results of outbound calls from a file, beyond the spec | done |
 | Witness generator (`witgen.py`), beyond the spec | done |
+| `EXEC SQL` as calls, beyond the spec | done |
 | Solver (`solve.py`): inputs worked out from the code, beyond the spec | done |
 
 ## Build
@@ -526,6 +527,32 @@ COB_LIBRARY_PATH=build  ./CICSRUN COSGN00C        # under a controller
 - Two CardDemo programs nest `IF`s deeper than clang's default limit, with
   stock GnuCOBOL as well: compile with `-A -fbracket-depth=1024`.
 
+### EXEC SQL
+
+`cicspp.py` treats `EXEC SQL` in the same way (`cics/execsql.py`): a statement
+that runs becomes a `CALL 'SQL'`, and whoever runs the program, a controller or
+a tape, says what it gave.
+
+```
+EXEC SQL SELECT NAME, PAY INTO :NAME, :PAY:PAY-IND FROM STAFF WHERE ID = :ID END-EXEC
+MOVE 0 TO SQLCODE
+CALL 'SQL' USING BY CONTENT 'SELECT STAFF SQLCA() INTO() INTO() IND() IN() .'
+     BY REFERENCE SQLCA NAME PAY PAY-IND BY CONTENT ID END-CALL
+```
+
+- SQLCODE is 0 after a statement unless the answer says otherwise, so it never
+  keeps the value an earlier one gave.
+- What a statement fills is passed by reference and comes first; a host
+  variable it only uses is passed by content, so that nothing can change it.
+- `INCLUDE` is `COPY`. `SQLCA` is in `cics/copy`; a program that has neither it
+  nor an `SQLCODE` of its own gets it, as from Db2's precompiler.
+- `DECLARE` and the `DECLARE SECTION` are dropped. `WHENEVER` adds an `IF SQLCODE
+  ... GO TO ...` after each statement that follows it in the source.
+- **Copybooks with `EXEC` commands** are rewritten too: `cicspp.copybooks`
+  puts them in a directory to be searched first. It also finds members whose
+  files end in `.dcl` or `.inc`, which `cobc` does not look for. `witgen.py
+  --source` calls it.
+
 ## Fuzzing a paragraph
 
 `cobul/parafuzz.py` is a tool on top of the fork, not part of it (the spec
@@ -644,7 +671,7 @@ found/build/                   the compiled program and its field table
 option and output file, how to replay a tape, what goes wrong and what to
 do. This section is about how it works.
 
-`--source` compiles the program (rewriting `EXEC CICS` and adding the CICS
+`--source` compiles the program (rewriting `EXEC CICS` and `EXEC SQL`, and adding the CICS
 driver when the source has it); a program already compiled is given as
 `--program NAME [--cics] -- COMMAND`.
 
@@ -952,7 +979,7 @@ writing and replaying tapes).
 ## Tests
 
 ```
-cd cobul/tests && pytest -q        # about ten minutes, 1175 tests
+cd cobul/tests && pytest -q        # about eleven minutes, 1194 tests
 python3 memcheck.py                # macOS: the runtime under Guard Malloc
 python3 bench.py                   # speed
 ```
@@ -971,6 +998,7 @@ python3 bench.py                   # speed
 | `test_parafuzz.py` | the paragraph fuzzer and the field-use lists, named operands and collected events it uses; copied and joined values, many-part conditions, function values, pieces of an item, texts compared for order, threads |
 | `test_witgen.py` | the witness generator, with 1 and with 4 threads: 29 of the 30 outcomes of `programs/WITDEMO.cbl` from nothing, its `READ` through three edits that pass in one run, and the one outcome only a paragraph reaches; from the source alone, for a CICS program as they are usually written (`WITCOMM.cbl`) and one that is not CICS; what it says when it cannot; with the solver, without Z3, and with a model that strays |
 | `test_witgen_corpus.py` | the 138 tapes found for `COACTUPC`: each plays back with the outcomes recorded, 736 of 774 together; the solver's model retraces each, and finds the other 38 impossible; the 21 paragraph-only findings tried again |
+| `test_sql.py` | `EXEC SQL`: what each statement becomes; `WHENEVER`, SQL in copybooks, a missing `SQLCA`; all 36 outcomes of `programs/SQLDEMO.cbl`; a tape of rows written by hand; CardDemo's three CICS programs with SQL, each outcome covered or impossible |
 | `test_solve.py` | the solver, on `programs/SOLVE.cbl`: with known inputs its model makes the real program's decisions in the same order (150 runs), with unknown ones its conditions give the outcomes of any run; every outcome is found, and works, or is impossible; its formulas against the runtime and against Z3 |
 | `test_witness_corpus.py` | Specter's witnesses from the corpus: stock against cobul on 511 inputs |
 | `test_stage5_cics.py` | stage 5: the 17 CardDemo CICS programs compile; `COSGN00C` under a controller playing CICS |

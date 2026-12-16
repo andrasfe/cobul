@@ -6,7 +6,7 @@ decision outcomes  736 of 774 in whole runs
 witnesses          610 found, 138 needed for the same coverage
 seconds            133
 counts             {"plays": 118021, "trials": 46000, "jobs": 115, "recipes": 2241, "lifted": 156, "lift_failed": 1318, "real_runs": 610, "real_mismatch": 0, "taint_plays": 28330, "combine_plays": 86676, "by_lift": 384, "by_combine": 149, "by_vary": 51, "by_solver": 152, "steps": 245, "solver_asked": 103, "solver_wrong": 0, "trials_an_arrival": 400}
-replay a tape      cd /private/tmp/claude-501/s/808628636126/scratchpad/vol/f_COACTUPC/build && COB_LIBRARY_PATH=/private/tmp/claude-501/s/808628636126/scratchpad/vol/f_COACTUPC/build COBUL_TAPE=/private/tmp/claude-501/s/808628636126/scratchpad/vol/f_COACTUPC/w0000.tape.jsonl COBUL_TAPE_CALLS='!COACTUPC' /private/tmp/claude-501/s/808628636126/scratchpad/vol/f_COACTUPC/build/CICSRUN COACTUPC
+replay a tape      cd found/build && COB_LIBRARY_PATH=found/build COBUL_TAPE=found/w0000.tape.jsonl COBUL_TAPE_CALLS='!COACTUPC' found/build/CICSRUN COACTUPC
 
 paragraph: own outcomes in whole runs + only inside the paragraph / possible
    0000-MAIN                           18 +  0 /  18

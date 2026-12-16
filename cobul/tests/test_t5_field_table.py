@@ -12,9 +12,9 @@ import pytest
 from common import (BASE_FLAGS, FORK_COBC, PROGRAMS_DIR, STOCK_COBC,
                     all_programs, is_subprogram, prog_id, run)
 
-# (CICSDEMO has EXEC CICS, which stock cobc cannot list)
+# (those with EXEC CICS or EXEC SQL stock cobc cannot list)
 OWN = [(p, []) for p in sorted(PROGRAMS_DIR.glob("*.cbl"))
-       if "EXEC CICS" not in p.read_text()]
+       if not re.search("EXEC (CICS|SQL)", p.read_text())]
 
 # SIZE  TYPE  LVL  NAME  PICTURE...
 ITEM = re.compile(r"^(\d{5}|\?{5}) (\S+)\s+(\d\d)\s+([^\s,]+)")

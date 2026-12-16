@@ -1,0 +1,142 @@
+program            COTRTLIC
+paragraphs reached 59 of 63
+decision outcomes  317 of 328 in whole runs
+                   8 more only inside a paragraph, with values set at its start
+                   11 can be reached by no input; 0 left open
+witnesses          174 found, 66 needed for the same coverage
+seconds            196
+counts             {"plays": 18979, "trials": 64400, "jobs": 161, "recipes": 1297, "lifted": 61, "lift_failed": 950, "real_runs": 174, "real_mismatch": 0, "taint_plays": 10361, "combine_plays": 7020, "by_lift": 211, "by_combine": 40, "by_vary": 44, "by_solver": 22, "steps": 32, "solver_asked": 31, "solver_wrong": 0, "trials_an_arrival": 400}
+replay a tape      cd found/build && COB_LIBRARY_PATH=found/build COBUL_TAPE=found/w0000.tape.jsonl COBUL_TAPE_CALLS='!COTRTLIC' found/build/CICSRUN COTRTLIC
+
+paragraph: own outcomes in whole runs + only inside the paragraph / possible
+   0000-MAIN                           56 +  0 /  58
+   COMMON-RETURN                        0 +  0 /   0
+ ! 0000-MAIN-EXIT                       0 +  0 /   0
+   1000-RECEIVE-MAP                     0 +  0 /   0
+   1000-RECEIVE-MAP-EXIT                0 +  0 /   0
+   1100-RECEIVE-SCREEN                  4 +  0 /   4
+   1100-RECEIVE-SCREEN-EXIT             0 +  0 /   0
+   1200-EDIT-INPUTS                     0 +  0 /   0
+   1200-EDIT-INPUTS-EXIT                0 +  0 /   0
+   1210-EDIT-ARRAY                     15 +  1 /  16
+   1210-EDIT-ARRAY-EXIT                 0 +  0 /   0
+   1211-EDIT-ARRAY-DESC                 2 +  0 /   2
+   1211-EDIT-ARRAY-DESC-EXIT            0 +  0 /   0
+   1220-EDIT-TYPECD                     4 +  0 /   4
+   1220-EDIT-TYPECD-EXIT                2 +  0 /   2
+   1230-EDIT-DESC                       3 +  0 /   4
+   1230-EDIT-DESC-EXIT                  2 +  0 /   2
+   1240-EDIT-ALPHANUM-REQD              8 +  0 /   8
+   1240-EDIT-ALPHANUM-REQD-EXIT         0 +  0 /   0
+   1290-CROSS-EDITS                     8 +  0 /   8
+   1290-CROSS-EDITS-EXIT                0 +  0 /   0
+   2000-SEND-MAP                        0 +  0 /   0
+   2000-SEND-MAP-EXIT                   0 +  0 /   0
+   2100-SCREEN-INIT                     0 +  0 /   0
+   2100-SCREEN-INIT-EXIT                0 +  0 /   0
+   2200-SETUP-ARRAY-ATTRIBS            14 +  0 /  14
+   2200-SETUP-ARRAY-ATTRIBS-EXIT        0 +  0 /   0
+   2300-SCREEN-ARRAY-INIT              16 +  0 /  16
+   2300-SCREEN-ARRAY-INIT-EXIT          0 +  0 /   0
+   2400-SETUP-SCREEN-ATTRS             19 +  1 /  20
+   2400-SETUP-SCREEN-ATTRS-EXIT         0 +  0 /   0
+   2500-SETUP-MESSAGE                  26 +  2 /  28
+   2500-SETUP-MESSAGE-EXIT              0 +  0 /   0
+   2600-SEND-SCREEN                     0 +  0 /   0
+   2600-SEND-SCREEN-EXIT                0 +  0 /   0
+   8000-READ-FORWARD                   28 +  0 /  28
+   8000-READ-FORWARD-EXIT               0 +  0 /   0
+   8100-READ-BACKWARDS                  8 +  0 /   8
+   8100-READ-BACKWARDS-EXIT             0 +  0 /   0
+   9100-CHECK-FILTERS                   4 +  0 /   4
+   9100-CHECK-FILTERS-EXIT              0 +  0 /   0
+   9200-UPDATE-RECORD                  15 +  1 /  16
+   9200-UPDATE-RECORD-EXIT              0 +  0 /   0
+   9300-DELETE-RECORD                   7 +  3 /  10
+   9300-DELETE-RECORD-EXIT              0 +  0 /   0
+   9400-OPEN-FORWARD-CURSOR             4 +  0 /   4
+   9400-OPEN-FORWARD-CURSOR-EXIT        0 +  0 /   0
+   9450-CLOSE-FORWARD-CURSOR            4 +  0 /   4
+   9450-CLOSE-FORWARD-CURSOR-EXIT       0 +  0 /   0
+   9500-OPEN-BACKWARD-CURSOR            4 +  0 /   4
+   9500-OPEN-BACKWARD-CURSOR-EXIT       0 +  0 /   0
+   9550-CLOSE-BACK-CURSOR               4 +  0 /   4
+   9550-CLOSE-BACK-CURSOR-EXIT          0 +  0 /   0
+   9998-PRIMING-QUERY                   2 +  0 /   2
+   9998-PRIMING-QUERY-EXIT              0 +  0 /   0
+   9999-FORMAT-DB2-MESSAGE              2 +  0 /   2
+   9999-FORMAT-DB2-MESSAGE-EXIT         0 +  0 /   0
+   YYYY-STORE-PFKEY                    56 +  0 /  56
+   YYYY-STORE-PFKEY-EXIT                0 +  0 /   0
+ ! SEND-PLAIN-TEXT                      0 +  0 /   0
+ ! SEND-PLAIN-TEXT-EXIT                 0 +  0 /   0
+   SEND-LONG-TEXT                       0 +  0 /   0
+ ! SEND-LONG-TEXT-EXIT                  0 +  0 /   0
+
+witnesses needed:
+  w0135  123 outcomes, 16 call results  (worked out: WHEN at line 1861 false)
+  w0086   80 outcomes, 5 call results  (w0082 with 2400-SETUP-SCREEN-ATTRS@1282: decision 74 part 1: WS-EDIT-DESC-FLAG (another value))
+  w0080   80 outcomes, 14 call results  (w0077 with 2027:SQL CLOSE C-TR-TYPE-BACKWARD SQLCA (SQLCODE '100'))
+  w0064   63 outcomes, 6 call results  (w0010 with YYYY-STORE-PFKEY@538: decision 147 part 1: EIBAID)
+  w0133  108 outcomes, 14 call results  (w0132 with 1211-EDIT-ARRAY-DESC@1029#1: value of WS-ROW-TR-DESC-IN(1))
+  w0173   94 outcomes, 6 call results  (worked out: IF at line 1394 true)
+  w0104   90 outcomes, 5 call results  (w0090 with 1210-EDIT-ARRAY@965: decision 36 part 2: WS-EDIT-SELECT(1))
+  w0126  107 outcomes, 15 call results  (w0112 with 1220-EDIT-TYPECD@971: decision 42 part 1: WS-CA-TYPE-CD)
+  w0155   99 outcomes, 16 call results  (w0153 with YYYY-STORE-PFKEY@538: decision 149 part 1: EIBAID)
+  w0030   88 outcomes, 7 call results  (w0012 with 0000-MAIN@0: decision 134 part 1: SQLCODE)
+  w0037   15 outcomes, 2 call results  (YYYY-STORE-PFKEY@538: decision 142 part 1: EIBAID)
+  w0078   72 outcomes, 8 call results  (w0071 with 1753:SQL FETCH C-TR-TYPE-BACKWARD SQLCA (SQLCODE '100'))
+  w0159   87 outcomes, 6 call results  (w0156 with 1900:SQL DELETE CARDDEMO.TRANSACTION_TYPE SQLCA (SQLCODE '-532'))
+  w0171   74 outcomes, 7 call results  (8000-READ-FORWARD@771: external 1 (SQL))
+  w0016   40 outcomes, 4 call results  (w0001 with 57:DSNTIAC (return_code 4))
+  w0067   61 outcomes, 13 call results  (w0013 with YYYY-STORE-PFKEY@538: decision 146 part 1: EIBAID)
+  w0088   79 outcomes, 5 call results  (w0087 with 2400-SETUP-SCREEN-ATTRS@1282: decision 70 part 1: WS-ACTIONS-REQUESTED)
+  w0137  121 outcomes, 16 call results  (w0135 with 1846:SQL UPDATE CARDDEMO.TRANSACTION_TYPE SQLCA (SQLCODE '-911'))
+  w0015   88 outcomes, 14 call results  (w0000 with 1971:SQL CLOSE C-TR-TYPE-FORWARD SQLCA (SQLCODE '100'))
+  w0036   13 outcomes, 1 call results  (YYYY-STORE-PFKEY@538: decision 141 part 1: EIBAID)
+  w0098  110 outcomes, 14 call results  (w0024 with 1210-EDIT-ARRAY@965: decision 33 part 2: WS-EDIT-SELECT(7))
+  w0105   87 outcomes, 6 call results  (w0090 with 1210-EDIT-ARRAY@965: decision 36 part 2: WS-EDIT-SELECT(1) (another value))
+  w0120  105 outcomes, 14 call results  (w0118 with 1210-EDIT-ARRAY@965: decision 36 part 2: WS-EDIT-SELECT(1))
+  w0123   79 outcomes, 5 call results  (1220-EDIT-TYPECD@971: decision 42 part 1: WS-CA-TYPE-CD)
+  w0136  121 outcomes, 16 call results  (w0135 with 1846:SQL UPDATE CARDDEMO.TRANSACTION_TYPE SQLCA (SQLCODE '100'))
+  w0145  103 outcomes, 14 call results  (w0143 with 1210-EDIT-ARRAY@965: decision 33 part 2: WS-EDIT-SELECT(1) (another value))
+  w0164   77 outcomes, 6 call results  (9300-DELETE-RECORD@814: external 0 (SQL))
+  w0014   89 outcomes, 14 call results  (w0000 with 1661:SQL FETCH C-TR-TYPE-FORWARD SQLCA (SQLCODE '-911'))
+  w0018   79 outcomes, 6 call results  (w0010 with 1971:SQL CLOSE C-TR-TYPE-FORWARD SQLCA (SQLCODE '100'))
+  w0019   40 outcomes, 4 call results  (0000-MAIN@0: decision 0 part 1: EIBCALEN)
+  w0020   13 outcomes, 4 call results  (0000-MAIN@0: decision 136 part 1: EIBAID)
+  w0021   14 outcomes, 4 call results  (0000-MAIN@0: decision 137 part 1: EIBAID)
+  w0033   15 outcomes, 4 call results  (YYYY-STORE-PFKEY@538: decision 138 part 1: EIBAID)
+  w0034   16 outcomes, 4 call results  (YYYY-STORE-PFKEY@538: decision 139 part 1: EIBAID)
+  w0035   17 outcomes, 4 call results  (YYYY-STORE-PFKEY@538: decision 140 part 1: EIBAID)
+  w0038   20 outcomes, 4 call results  (YYYY-STORE-PFKEY@538: decision 143 part 1: EIBAID)
+  w0039   21 outcomes, 4 call results  (YYYY-STORE-PFKEY@538: decision 144 part 1: EIBAID)
+  w0040   22 outcomes, 4 call results  (YYYY-STORE-PFKEY@538: decision 145 part 1: EIBAID)
+  w0043   25 outcomes, 4 call results  (YYYY-STORE-PFKEY@538: decision 148 part 1: EIBAID)
+  w0045   27 outcomes, 4 call results  (YYYY-STORE-PFKEY@538: decision 150 part 1: EIBAID)
+  w0046   28 outcomes, 4 call results  (YYYY-STORE-PFKEY@538: decision 151 part 1: EIBAID)
+  w0047   29 outcomes, 4 call results  (YYYY-STORE-PFKEY@538: decision 152 part 1: EIBAID)
+  w0048   25 outcomes, 1 call results  (YYYY-STORE-PFKEY@538: decision 153 part 1: EIBAID)
+  w0049   27 outcomes, 2 call results  (YYYY-STORE-PFKEY@538: decision 154 part 1: EIBAID)
+  w0050   32 outcomes, 4 call results  (YYYY-STORE-PFKEY@538: decision 155 part 1: EIBAID)
+  w0051   33 outcomes, 4 call results  (YYYY-STORE-PFKEY@538: decision 156 part 1: EIBAID)
+  w0052   34 outcomes, 4 call results  (YYYY-STORE-PFKEY@538: decision 157 part 1: EIBAID)
+  w0053   35 outcomes, 4 call results  (YYYY-STORE-PFKEY@538: decision 158 part 1: EIBAID)
+  w0055   37 outcomes, 4 call results  (YYYY-STORE-PFKEY@538: decision 160 part 1: EIBAID)
+  w0057   39 outcomes, 4 call results  (YYYY-STORE-PFKEY@538: decision 162 part 1: EIBAID)
+  w0058   40 outcomes, 4 call results  (YYYY-STORE-PFKEY@538: decision 163 part 1: EIBAID)
+  w0068   73 outcomes, 13 call results  (w0013 with YYYY-STORE-PFKEY@538: decision 147 part 1: EIBAID)
+  w0074   15 outcomes, 2 call results  (w0026 with YYYY-STORE-PFKEY@538: decision 142 part 1: EIBAID)
+  w0079   79 outcomes, 14 call results  (w0071 with 2027:SQL CLOSE C-TR-TYPE-BACKWARD SQLCA (SQLCODE '100'))
+  w0087   82 outcomes, 6 call results  (w0083 with 1803:SQL SELECT CARDDEMO.TRANSACTION_TYPE SQLCA (SQLCODE '100'))
+  w0091   87 outcomes, 7 call results  (8000-READ-FORWARD@715: external 1 (SQL))
+  w0092   64 outcomes, 5 call results  (w0090 with YYYY-STORE-PFKEY@538: decision 147 part 1: EIBAID)
+  w0100   79 outcomes, 13 call results  (w0077 with 1210-EDIT-ARRAY@965: decision 33 part 2: WS-EDIT-SELECT(7))
+  w0101   72 outcomes, 7 call results  (w0078 with 1210-EDIT-ARRAY@965: decision 33 part 2: WS-EDIT-SELECT(7))
+  w0115  104 outcomes, 14 call results  (1211-EDIT-ARRAY-DESC@1029#1: decision 47 part 1: WS-RETURN-MSG)
+  w0128   33 outcomes, 3 call results  (0000-MAIN@0: decision 1 part 4: CDEMO-FROM-TRANID)
+  w0143  121 outcomes, 15 call results  (w0135 with 1846:SQL UPDATE CARDDEMO.TRANSACTION_TYPE SQLCA (SQLCODE '1'))
+  w0167   85 outcomes, 6 call results  (worked out: IF at line 882 true)
+  w0168   87 outcomes, 6 call results  (9200-UPDATE-RECORD@858: external 0 (SQL))
+  w0169   85 outcomes, 6 call results  (9200-UPDATE-RECORD@858: external 0 (SQL))
+  w0172   67 outcomes, 5 call results  (2500-SETUP-MESSAGE@1284: decision 87 part 3: WS-CA-LAST-PAGE-DISPLAYED)

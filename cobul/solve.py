@@ -48,7 +48,13 @@ READS = {"FROM", "DATASET", "FILE", "KEYLENGTH", "LENGTH", "MAP", "MAPSET",
          "TRANSID", "COMMAREA", "PROGRAM", "CURSOR", "ABCODE", "LABEL",
          "QUEUE", "TEXT", "RESOURCE", "NAME", "SYSID", "FORMATTIME",
          "DATESEP", "TIMESEP", "REQID", "TERMID", "INTERVAL"}
+COMMANDS = ("CICS", "SQL")      # what cicspp.py calls; the command is the text
+# programs that only write a message, and the argument it goes to
+FORMATTERS = {"DSNTIAC": 3, "DSNTIAR": 1}
+# SQLCODEs a statement usually gives, for want of a reason for another
+SQLCODES = (0, 100, -305, -501, -530, -532, -803, -805, -811, -904, -911, -913)
 LOOPS = 16              # times a loop is run whose end depends on inputs
+ASK = 8                 # ... and after this many Z3 is asked if it can go on
 ROUNDS = 4000           # times any loop is run
 DEPTH = 60              # PERFORMs inside each other
 LONGEST = 4096          # bytes looked at of an item whose length is an input
@@ -218,12 +224,19 @@ class Program:
                 r = self.fields[r["redefines"]]
             self.root[f["id"]] = r["id"]
             self.tables[f["id"]] = tables
+        self.return_code = self.by_name.get("RETURN-CODE")
         self.sizes = {}
         for f in self.fields:
             if f["parent"] is None:
                 n = f["size"] * f.get("occurs", {}).get("max", 1)
                 r = self.root[f["id"]]
                 self.sizes[r] = max(self.sizes.get(r, 0), n)
+
+
+    def below(self, f):
+        for g in self.children.get(f["id"], ()):
+            yield g
+            yield from self.below(g)
 
 
 class Machine:
@@ -294,7 +307,9 @@ class Machine:
                 if x["label"] in jumps:
                     for t in jumps.pop(x["label"]):
                         s = join(s, t)
-                    if s is not None and visits.get(pos, 0) > 2 \
+                    if s is not None and visits.get(pos, 0) > 1:
+                        self.settle(s)
+                    if s is not None and visits.get(pos, 0) > ASK \
                             and self.feasible and not self.feasible(s.guard):
                         s = None
                     if s is not None and visits.get(pos, 0) > (
@@ -437,6 +452,27 @@ class Machine:
             no = self.body(x["else"], no, jumps)
         return join(yes, no)
 
+    def settle(self, s):
+        """Storage with the choices made that the path has settled.  What a
+        loop counts is known again when it goes round."""
+        facts, done, pick = self.facts(s.guard), {}, T.pick
+
+        def one(n):
+            if type(n) is not N or n.op != "pick":
+                return n
+            r = done.get(n.id)
+            if r is None:
+                c, a, b = n.a
+                v = settled(c, facts)
+                r = done[n.id] = one(a) if v is True else \
+                    one(b) if v is False else pick(c, one(a), one(b))
+            return r
+        for base, m in s.mem.items():
+            new = [x if type(x) is int else one(x) for x in m]
+            if any(x is not y for x, y in zip(new, m)):
+                s.mem[base] = new
+                s.mine.add(base)
+
     def once(self, x, s, jumps):
         if "from" in x:
             return self.frame(self.p.at[x["from"]], x["thru"], s)
@@ -500,7 +536,9 @@ class Machine:
             if s is None:
                 break
             n += 1
-            if n > 2 and yes is not None and self.feasible \
+            if yes is not None:
+                self.settle(s)
+            if n > ASK and yes is not None and self.feasible \
                     and not self.feasible(s.guard):
                 s = None        # no input makes it go round once more
                 break
@@ -1452,7 +1490,7 @@ def call_text(x):
     in the code: ("CICS", "READ FILE() INTO() .", [(option, argument)])"""
     name = x["call"].get("s", "") if x["call"] else ""
     words, args = [], list(x["args"])
-    if name == "CICS":
+    if name in COMMANDS:
         while args and "s" in args[0]["v"]:
             words.append(args.pop(0)["v"]["s"])
             if words[-1].rstrip().endswith("."):
@@ -1463,15 +1501,22 @@ def call_text(x):
     return name, text, list(zip(names, args))
 
 
-def returned_items(program, x):
-    """Items an outbound CALL can change: [(option, field)]"""
+def returned_items(program, x, called=None):
+    """Items an outbound CALL can change: [(option, field)].  called: the
+    name of the program, when the code has an item there."""
     name, text, args = call_text(x)
+    name = called or name
     out = []
     verb = text.split(" ")[0].rstrip("()") if text else ""
     for opt, a in args:
         v = a["v"]
         if a["by"] != "reference" or "f" not in v or "off" in v or "subs" in v:
             continue
+        if name in FORMATTERS and len(out_ := args) > FORMATTERS[name] \
+                and a is not out_[FORMATTERS[name]][1]:
+            continue
+        if program.fields[v["f"]]["name"] in ("DFHEIBLK", "DFHCOMMAREA"):
+            continue            # passed on, as CICS has it
         if name == "CICS" and (opt in READS or verb in (
                 "HANDLE", "SEND", "RETURN", "XCTL", "ABEND", "WRITE",
                 "REWRITE") and opt not in ("RESP", "RESP2")):
@@ -1494,6 +1539,7 @@ def well_formed(roots, leave=()):
     others characters one can read, or zero.  leave: numbers of those that
     have conditions already."""
     digits, packed, signs, other = set(), set(), set(), set()
+    asked = {}                  # byte -> values the program compares it with
     for n in T.cone(roots):
         x = n.a[0] if n.a else None
         if n.op == "var":
@@ -1505,6 +1551,8 @@ def well_formed(roots, leave=()):
         if n.op == "eq" and type(x) is N and x.op == "digit" \
                 and known(n.a[1]) and n.a[1] == 13:
             signs.add(x.a[0])           # the half byte with the sign
+        if n.op == "eq" and type(x) is N and x.op == "var" and known(n.a[1]):
+            asked.setdefault(x, {0, *range(32, 127)}).add(n.a[1])
         if type(x) is not N or x.op != "var":
             continue
         if n.op == "digit":
@@ -1524,7 +1572,8 @@ def well_formed(roots, leave=()):
                                 else ((48, 57),)))
     for x in sorted(other - digits - packed, key=lambda x: x.id):
         if x.a[0] not in leave:
-            out.append(T.within(x, ((0, 0), (32, 126))))
+            out.append(T.within(x, T.ranges_of(asked[x]) if x in asked
+                                else ((0, 0), (32, 126))))
     return out
 
 
@@ -1565,6 +1614,7 @@ class Solver:
         self.p, self.log = program, log
         self.vars = []              # what each input byte is
         self.limits = {}            # input byte -> conditions on it
+        self.prefers = {}           # ... that are dropped when they cannot be
         self.records = []           # (guard, line, name, {field: node list})
         self.samples = {}
         self.unknown = list(unknown)
@@ -1602,10 +1652,15 @@ class Solver:
 
     def outside(self, m, s, x):
         name, text, _ = call_text(x)
+        if not name and x["call"]:          # CALL of the name in an item
+            o = m.operand(x["call"], s)
+            name = bytes(o.bytes).decode("latin-1").strip(" \0") \
+                if o.concrete else ""
         given = {}
         k = len(self.records)
-        for opt, f in returned_items(self.p, x):
+        for opt, f in returned_items(self.p, x, name):
             bs = self.fresh((k, f["id"]), f["size"])
+            self.sensible(opt, f, bs)
             if opt == "RESP" and f["size"] == 4:
                 self.limit(bs, T.both(T.every(T.eq(b, 0) for b in bs[:3]),
                                       T.inv(T.lt(128, bs[3]))))
@@ -1637,8 +1692,49 @@ class Solver:
             if f is self.handle:
                 continue
             s.write(self.p.root[fid], f["offset"], bs)
+        rc = self.p.return_code
+        if rc is not None:
+            # every CALL sets RETURN-CODE; for a command it is 0
+            bs = [0] * rc["size"]
+            if name not in COMMANDS:
+                low = self.fresh((k, "return_code"), 1)
+                bs[-1 if self.p.attrs[rc["id"]][3] & SWAP else 0] = low[0]
+                given["return_code"] = low
+            s.write(self.p.root[rc["id"]], rc["offset"], bs)
         self.records.append((s.guard, m.line, name, text, given))
         return s
+
+    def sensible(self, opt, f, bs):
+        """What a returned item is like: hard limits, and what is asked
+        for first (self.prefer)"""
+        def number(g):
+            part = bs[g["offset"] - f["offset"]:][:g["size"]]
+            if not self.p.attrs[g["id"]][3] & SWAP and sys.byteorder == "little":
+                part = part[::-1]
+            return part, T.binary(True, tuple(part))
+        for g in (f, *self.p.below(f)):
+            if g.get("occurs"):
+                continue
+            if opt in ("SQLCA", "SQLCODE") and g["name"] == "SQLCODE" \
+                    and g["size"] == 4:
+                part, n = number(g)
+                self.limit(part, T.both(T.less(-100000, n), T.less(n, 1000)))
+                self.prefer(part, T.some(T.equal(n, c) for c in SQLCODES))
+            elif opt == "IND" and g["size"] == 2:
+                part, n = number(g)
+                self.prefer(part, T.either(T.equal(n, 0), T.equal(n, -1)))
+            elif opt == "INTO" and g["level"] == 49 and g["size"] == 2 \
+                    and self.p.attrs[g["id"]][0] in (BINARY, COMP5):
+                # VARCHAR: the length, and the text after it
+                part, n = number(g)
+                text = [h["size"] for h in self.p.fields
+                        if h["parent"] == g["parent"] and h["id"] != g["id"]]
+                self.limit(part, T.both(T.inv(T.less(n, 0)), T.inv(
+                    T.less(sum(text), n))))
+
+    def prefer(self, bs, cond):
+        for b in bs:
+            self.prefers.setdefault(b.a[0], []).append(cond)
 
     @property
     def labels(self):
@@ -1739,15 +1835,18 @@ class Solver:
         if known(goal):
             return (self.proposal({}), None) if goal else (None, "nothing")
         deadline = time.time() + seconds
-        ctx = z3.Context()
-        conv = T.ToZ3(z3, ctx)
+        # what was converted for another question is still there
+        if self._conv is None:
+            self._conv = T.ToZ3(z3, z3.Context())
+        conv = self._conv
+        ctx = conv.ctx
         roots = [goal]
         seen = {n.a[0] for n in T.cone(roots) if n.op == "var"}
         for i in seen:
             roots += self.limits.get(i, [])
         zs = conv.add(roots)
         facts = list(zs)
-        ops = sorted(conv.opaque)
+        ops = sorted({n.a[0] for n in T.cone(roots) if n.op == "opaque"})
 
         def told(i, data):
             """what computation i gives for these bytes, for the solver"""
@@ -1778,7 +1877,9 @@ class Solver:
                     for data in texts]))
         # and with numbers made of digits: what the runtime makes of other
         # bytes in a number depends on which of its ways it takes
-        proper = [z for z in conv.add(well_formed(roots, self.limits))]
+        proper = [z for z in conv.add(
+            well_formed(roots, self.limits)
+            + [c for i in sorted(seen) for c in self.prefers.get(i, ())])]
         ways = [usual + proper]
         bare = False                # has it been asked without either?
         self.tries = 0
@@ -1809,8 +1910,8 @@ class Solver:
                 continue
             model = hard.model()
             got = {}
-            for i, z in conv.vars.items():
-                v = model[z]
+            for i in seen:
+                v = model[conv.vars[i]]
                 if v is not None:
                     got[i] = v.as_long()
             v = T.value(roots, got)
@@ -1835,6 +1936,24 @@ class Solver:
                     for x in o.inputs)))
         return None, "computations"
 
+    def items(self, fid, bs, got):
+        """What a call has to return in an item: {field number: value} of
+        the elementary items in it that matter, as a tape has them; of the
+        whole when one that matters has no number of its own (a table)."""
+        f, out = self.p.fields[fid], {}
+        need = {i for i, b in enumerate(bs) if b.a[0] in got}
+        data = bytes(got.get(b.a[0], 0) for b in bs)
+        for g in (f, *self.p.below(f)):
+            if self.p.children.get(g["id"]) or self.p.tables[g["id"]] \
+                    or "redefines" in g:
+                continue
+            at = g["offset"] - f["offset"]
+            span = set(range(at, at + g["size"]))
+            if span & need:
+                need -= span
+                out[g["id"]] = value_text(self.p, g, data[at:at + g["size"]])
+        return {fid: {"hex": data.hex()}} if need else out
+
     def proposal(self, got):
         guards = [r[0] for r in self.records if type(r[0]) is N]
         v = T.value(guards, got)
@@ -1843,7 +1962,8 @@ class Solver:
             if not (v[guard.id] if type(guard) is N else guard):
                 continue
             calls.append((line, name, text, {
-                fid: bytes(got.get(b.a[0], 0) for b in bs)
+                fid: bytes(got.get(b.a[0], 0) for b in bs) if fid == "return_code"
+                else self.items(fid, bs, got)
                 for fid, bs in given.items()
                 if any(b.a[0] in got for b in bs)}))
         entry = {}
@@ -1884,6 +2004,25 @@ def bytes_of(program, f, v):
     return str(v).encode("latin-1", "replace").ljust(n, b" ")[:n]
 
 
+def value_text(program, f, data):
+    """The bytes of an item as a tape gives them: a text or a number where
+    that gives these bytes back, else {"hex": ...}"""
+    text = data.decode("latin-1")
+    if f["type"] == "numeric":
+        a = program.attrs[f["id"]]
+        try:
+            m = Machine.__new__(Machine)
+            v, scale = m.value(Operand(data, a))
+        except Unsupported:
+            return {"hex": data.hex()}
+        sign, t = "-" if v < 0 else "", str(abs(v))
+        if scale > 0:
+            t = t.rjust(scale + 1, "0")
+            t = t[:-scale] + "." + t[-scale:]
+        text = sign + t
+    return text if bytes_of(program, f, text) == data else {"hex": data.hex()}
+
+
 def retrace(program, start, entry, results, *, buffer=None, bufsize=2000):
     """The decisions of a run with known inputs, [(number, outcome)], as
     the model sees it.  entry: field number -> value, or "buffer" -> text
@@ -1904,7 +2043,13 @@ def retrace(program, start, entry, results, *, buffer=None, bufsize=2000):
     left = iter(results)
 
     def outside(m, s, x):
-        for name, v in next(left, {HANDLE: "0"}).items():
+        given = dict(next(left, {HANDLE: "0"}))
+        rc = given.pop("return_code", 0)
+        f = program.return_code
+        if f is not None:
+            s.write(program.root[f["id"]], f["offset"],
+                    bytes_of(program, f, str(rc)))
+        for name, v in given.items():
             f = program.fields[int(name[1:])] if name[:1] == "#" \
                 else program.by_name.get(name)
             if f:
@@ -1962,7 +2107,7 @@ def work_solve(goal, seconds):
     try:
         p, why = deep(lambda: s.solve(s.ways.get(tuple(goal), []), seconds))
     except Exception as e:      # noqa: BLE001
-        return None, f"error: {type(e).__name__}: {e}"
+        return None, f"error: {type(e).__name__}: {e}"[:200]
     return (p.entry, p.calls) if p else None, why
 
 

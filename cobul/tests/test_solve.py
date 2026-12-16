@@ -196,6 +196,16 @@ def test_the_solver_and_python_agree_on_every_operation():
                     == val[r.id], (r.op, r.a, given)
 
 
+def test_a_choice_of_bytes_is_not_one_of_numbers():
+    T.reset()
+    c = T.eq(T.var(0), 65)
+    b, n = T.pick(c, 40, 0), T.pick_i(c, 40, 0)
+    assert (b.kind, n.kind) == ("b", "i")
+    z3 = sys.modules["z3"]
+    T.ToZ3(z3, z3.Context()).add([T.less(T.math("-", 40, n), T.math(
+        "+", n, T.number((T.digit(T.var(1)),)))), T.lt(b, T.var(2))])
+
+
 def test_module_names_with_a_dot_in_the_path(tmp_path):
     """cobc gives a module no suffix when there is a dot anywhere in its
     path: the program was then not found, and nothing reached."""
