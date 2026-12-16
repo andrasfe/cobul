@@ -3,6 +3,7 @@
 #
 #   cobul/build.sh            configure if needed, then build and install
 #   cobul/build.sh --clean    remove the build and install trees first
+#   cobul/build.sh --no-z3    do not fetch the Z3 solver (see the end)
 #
 # The source tree carries GnuCOBOL's generated files (configure,
 # Makefile.in, the parser, man pages), so no autotools, bison or help2man
@@ -19,9 +20,14 @@ build="$top/build"
 prefix="$top/_inst"
 jobs=$( (sysctl -n hw.ncpu || nproc) 2>/dev/null || echo 4)
 
-if [ "$1" = "--clean" ]; then
-    rm -rf "$build" "$prefix"
-fi
+z3=yes
+for arg in "$@"; do
+    case "$arg" in
+    --clean) rm -rf "$build" "$prefix" ;;
+    --no-z3) z3=no ;;
+    *) echo "usage: cobul/build.sh [--clean] [--no-z3]" >&2; exit 2 ;;
+    esac
+done
 
 # Generated files must look newer than what they are generated from.
 cd "$top"
@@ -76,3 +82,17 @@ make install-includeHEADERS > install_top.log 2>&1 \
 
 echo "built: $prefix/bin/cobc"
 "$prefix/bin/cobc" --version | head -1
+
+# Z3, for witgen.py: with it the inputs for a branch are worked out from
+# the code (solve.py); without it they are only searched for.  It is a
+# Python module from PyPI, put into _inst/python and nowhere else.
+if [ "$z3" = yes ] && ! PYTHONPATH="$prefix/python" python3 -c 'import z3' \
+        > /dev/null 2>&1; then
+    if python3 -m pip install --quiet --target "$prefix/python" z3-solver \
+            > "$build/install_z3.log" 2>&1; then
+        echo "installed: $prefix/python/z3"
+    else
+        echo "Z3 could not be installed (see $build/install_z3.log);" \
+             "witgen.py works without it, but finds less"
+    fi
+fi

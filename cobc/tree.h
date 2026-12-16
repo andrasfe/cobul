@@ -526,6 +526,18 @@ struct cb_tree_common {
 	const char		*source_file;	/* Source file */
 	int			source_line;	/* Line */
 	int			source_column;	/* Column */
+	struct cobul_note	*cobul_note;	/* what the source said, see below */
+	int			cobul_id;	/* number of its decision, from 1 */
+};
+
+/* cobul (-fcobul-code): what a statement was before it was turned into
+   the calls that do it: a MOVE, an ADD, a COMPUTE */
+struct cobul_note {
+	const char		*op;
+	struct cb_tree_common	*from;		/* source, or the expression */
+	struct cb_tree_common	*to;		/* target, or a list of them */
+	struct cb_tree_common	*opt;		/* ROUNDED and the like */
+	int			arith;		/* '+' ..., 0: just the value */
 };
 
 /* Define common cb_tree/CB_TREE for following defines */

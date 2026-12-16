@@ -4882,3 +4882,26 @@ cob_cobul_decision (cob_cobul_prog *p, const int id, const unsigned int stmt,
 	sb_free (&b);
 	return outcome;
 }
+
+/* Makes the functions of the runtime (cob_move, cob_cmp, the intrinsic
+   functions) usable by a process that runs no COBOL program: they look
+   at the module that is running.  cobul/solve.py computes with them, so
+   that a value it works out is the one the program would have. */
+void
+cob_cobul_calc (const int binary_truncate)
+{
+	static cob_module	*module = NULL;
+	cob_global		*global = NULL;
+
+	if (!module) {
+		(void)cob_module_global_enter (&module, &global, 1, 0, NULL);
+		module->module_name = "cobul-calc";
+		module->module_formatted_date = "";
+		module->module_source = "";
+		module->decimal_point = '.';
+		module->currency_symbol = '$';
+		module->numeric_separator = ',';
+		module->flag_pretty_display = 1;
+	}
+	module->flag_binary_truncate = (unsigned char)binary_truncate;
+}

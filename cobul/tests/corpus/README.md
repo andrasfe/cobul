@@ -59,17 +59,18 @@ GnuCOBOL, by cobul and by cobul with decisions. The inputs were captured with
 Specter. It holds what `cobul/witgen.py` found for CardDemo's `COACTUPC`
 starting from nothing (the main README has the numbers):
 
-- **`tapes.tar.gz`**: 181 tapes. Each is a whole run: a first line with the
+- **`tapes.tar.gz`**: 142 tapes. Each is a whole run: a first line with the
   entry values (EIB fields and the communication area), then the result of
-  every `CALL` the program makes, in order. `COBUL_TAPE` plays one. 178 of
-  them keep all the coverage; the other 3 are runs a paragraph-only finding
+  every `CALL` the program makes, in order. `COBUL_TAPE` plays one. 138 of
+  them keep all the coverage; the other 4 are runs a paragraph-only finding
   was made in.
-- **`expected.json.gz`**: for each of the 178, the decision outcomes its run
+- **`expected.json.gz`**: for each of the 138, the decision outcomes its run
   takes (decision id and outcome, as in `COACTUPC.cobul.json`), and how it
-  was found; and `paragraph_only`, the 37 outcomes reached only inside a
+  was found; and `paragraph_only`, the 21 outcomes reached only inside a
   paragraph, each with the run, the arrival, the values set and the results
   supplied.
 - **`report.txt`**: the search's own report, coverage per paragraph.
 
-`test_witgen_corpus.py` plays every tape and compares, and tries every
+`test_witgen_corpus.py` plays every tape and compares, has the solver's model
+retrace them, has it rule out the 38 outcomes no tape takes, and tries every
 paragraph-only finding again.

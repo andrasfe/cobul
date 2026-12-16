@@ -1,11 +1,12 @@
 program            COACTUPC
 paragraphs reached 95 of 101
-decision outcomes  718 of 774 in whole runs
-                   37 more only inside a paragraph, with values set at its start
-witnesses          910 found, 178 needed for the same coverage
-seconds            420
-counts             {"plays": 199608, "trials": 506800, "jobs": 527, "recipes": 8171, "lifted": 201, "lift_failed": 6993, "real_runs": 910, "real_mismatch": 0, "taint_plays": 35920, "combine_plays": 154439, "by_lift": 458, "by_combine": 172, "by_vary": 88, "steps": 461, "trials_an_arrival": 2000}
-replay a tape      cd /private/tmp/claude-501/s/808628636126/scratchpad/up8/build && COB_LIBRARY_PATH=/private/tmp/claude-501/s/808628636126/scratchpad/up8/build COBUL_TAPE=/private/tmp/claude-501/s/808628636126/scratchpad/up8/w0000.tape.jsonl COBUL_TAPE_CALLS='!COACTUPC' /private/tmp/claude-501/s/808628636126/scratchpad/up8/build/CICSRUN COACTUPC
+decision outcomes  736 of 774 in whole runs
+                   21 more only inside a paragraph, with values set at its start
+                   38 can be reached by no input; 0 left open
+witnesses          610 found, 138 needed for the same coverage
+seconds            133
+counts             {"plays": 118021, "trials": 46000, "jobs": 115, "recipes": 2241, "lifted": 156, "lift_failed": 1318, "real_runs": 610, "real_mismatch": 0, "taint_plays": 28330, "combine_plays": 86676, "by_lift": 384, "by_combine": 149, "by_vary": 51, "by_solver": 152, "steps": 245, "solver_asked": 103, "solver_wrong": 0, "trials_an_arrival": 400}
+replay a tape      cd /private/tmp/claude-501/s/808628636126/scratchpad/vol/f_COACTUPC/build && COB_LIBRARY_PATH=/private/tmp/claude-501/s/808628636126/scratchpad/vol/f_COACTUPC/build COBUL_TAPE=/private/tmp/claude-501/s/808628636126/scratchpad/vol/f_COACTUPC/w0000.tape.jsonl COBUL_TAPE_CALLS='!COACTUPC' /private/tmp/claude-501/s/808628636126/scratchpad/vol/f_COACTUPC/build/CICSRUN COACTUPC
 
 paragraph: own outcomes in whole runs + only inside the paragraph / possible
    0000-MAIN                           18 +  0 /  18
@@ -15,7 +16,7 @@ paragraph: own outcomes in whole runs + only inside the paragraph / possible
    1000-PROCESS-INPUTS-EXIT             0 +  0 /   0
    1100-RECEIVE-MAP                   100 +  0 / 100
    1100-RECEIVE-MAP-EXIT                0 +  0 /   0
-   1200-EDIT-MAP-INPUTS                15 +  0 /  16
+   1200-EDIT-MAP-INPUTS                16 +  0 /  16
    1200-EDIT-MAP-INPUTS-EXIT            0 +  0 /   0
    1205-COMPARE-OLD-NEW                 4 +  0 /   4
    1205-COMPARE-OLD-NEW-EXIT            0 +  0 /   0
@@ -49,9 +50,9 @@ paragraph: own outcomes in whole runs + only inside the paragraph / possible
    1270-EDIT-US-STATE-CD-EXIT           0 +  0 /   0
    1275-EDIT-FICO-SCORE                 4 +  0 /   4
    1275-EDIT-FICO-SCORE-EXIT            0 +  0 /   0
-   1280-EDIT-US-STATE-ZIP-CD            3 +  1 /   4
+   1280-EDIT-US-STATE-ZIP-CD            4 +  0 /   4
    1280-EDIT-US-STATE-ZIP-CD-EXIT       0 +  0 /   0
-   2000-DECIDE-ACTION                  21 +  5 /  26
+   2000-DECIDE-ACTION                  22 +  4 /  26
    2000-DECIDE-ACTION-EXIT              0 +  0 /   0
    3000-SEND-MAP                        0 +  0 /   0
    3000-SEND-MAP-EXIT                   0 +  0 /   0
@@ -67,7 +68,7 @@ paragraph: own outcomes in whole runs + only inside the paragraph / possible
    3203-SHOW-UPDATED-VALUES-EXIT        0 +  0 /   0
    3250-SETUP-INFOMSG                  15 +  3 /  18
    3250-SETUP-INFOMSG-EXIT              0 +  0 /   0
-   3300-SETUP-SCREEN-ATTRS            235 + 15 / 250
+   3300-SETUP-SCREEN-ATTRS            245 +  3 / 250
    3300-SETUP-SCREEN-ATTRS-EXIT         0 +  0 /   0
    3310-PROTECT-ALL-ATTRS               0 +  0 /   0
    3310-PROTECT-ALL-ATTRS-EXIT          0 +  0 /   0
@@ -87,7 +88,7 @@ paragraph: own outcomes in whole runs + only inside the paragraph / possible
    9400-GETCUSTDATA-BYCUST-EXIT         0 +  0 /   0
    9500-STORE-FETCHED-DATA              0 +  0 /   0
    9500-STORE-FETCHED-DATA-EXIT         0 +  0 /   0
-   9600-WRITE-PROCESSING               21 +  3 /  24
+   9600-WRITE-PROCESSING               23 +  1 /  24
    9600-WRITE-PROCESSING-EXIT           0 +  0 /   0
    9700-CHECK-CHANGE-IN-REC             4 +  0 /   4
    9700-CHECK-CHANGE-IN-REC-EXIT        0 +  0 /   0
@@ -107,69 +108,72 @@ paragraph: own outcomes in whole runs + only inside the paragraph / possible
    EDIT-DATE-LE                         6 +  0 /   6
    EDIT-DATE-LE-EXIT                    0 +  0 /   0
    EDIT-DATE-CCYYMMDD-EXIT              0 +  0 /   0
-   EDIT-DATE-OF-BIRTH                   1 +  0 /   4
+   EDIT-DATE-OF-BIRTH                   4 +  0 /   4
    EDIT-DATE-OF-BIRTH-EXIT              0 +  0 /   0
 
 witnesses needed:
-  w0833  227 outcomes, 8 call results  (EDIT-US-PHONE-LINENUM@2367: decision 120 part 1: WS-EDIT-US-PHONE-NUMC)
-  w0868  224 outcomes, 4 call results  (w0866 with 3300-SETUP-SCREEN-ATTRS@2656: decision 212 part 2: CDEMO-PGM-CONTEXT)
-  w0243  192 outcomes, 8 call results  (w0242 with YYYY-STORE-PFKEY@898: decision 333 part 1: EIBAID)
-  w0245  199 outcomes, 7 call results  (w0244 with 1245-EDIT-NUM-REQD@2442: decision 93 part 3: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0238   60 outcomes, 4 call results  (1210-EDIT-ACCOUNT@1435: decision 69 part 1: CC-ACCT-ID)
-  w0842  225 outcomes, 4 call results  (w0839 with 3300-SETUP-SCREEN-ATTRS@2656: decision 212 part 2: CDEMO-PGM-CONTEXT)
-  w0560   97 outcomes, 6 call results  (ABEND-ROUTINE@2639: external 0 (CICS))
+  w0414  259 outcomes, 10 call results  (w0406 with EDIT-DAY-MONTH-YEAR@206#1: decision 378 part 1: WS-EDIT-DATE-YY-N (another value))
+  w0378  245 outcomes, 4 call results  (w0376 with EDIT-DAY-MONTH-YEAR@206: decision 376 part 1: WS-RETURN-MSG (another value))
+  w0186  224 outcomes, 4 call results  (w0145 with EDIT-US-PHONE-LINENUM@2367: value of WS-EDIT-VARIABLE-NAME (another value))
+  w0345  214 outcomes, 4 call results  (w0343 with 3300-SETUP-SCREEN-ATTRS@2656: decision 167 part 2: ACUP-CHANGE-ACTION)
   w0079  187 outcomes, 9 call results  (w0070 with 4085:CICS REWRITE FILE (WS-RESP-CD '13'))
-  w0090  217 outcomes, 4 call results  (w0006 with EDIT-DAY-MONTH-YEAR@206: decision 376 part 1: WS-RETURN-MSG (another value))
-  w0016   14 outcomes, 3 call results  (YYYY-STORE-PFKEY@898: decision 331 part 1: EIBAID)
+  w0232  247 outcomes, 8 call results  (w0210 with EDIT-AREA-CODE@2243: decision 104 part 1: WS-EDIT-US-PHONE-NUMA)
   w0054  134 outcomes, 7 call results  (w0039 with 3703:CICS READ DATASET (WS-RESP-CD '13'))
-  w0346  195 outcomes, 5 call results  (w0339 with 1235-EDIT-ALPHA-OPT@1571: decision 87 part 3: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0659  196 outcomes, 4 call results  (w0301 with 1260-EDIT-US-PHONE-NUM@1635: decision 114 part 1: WS-EDIT-US-PHONE-NUMB)
-  w0241  214 outcomes, 4 call results  (w0239 with 3300-SETUP-SCREEN-ATTRS@2656: decision 167 part 2: ACUP-CHANGE-ACTION)
-  w0367  202 outcomes, 5 call results  (w0363 with 1245-EDIT-NUM-REQD@2442: decision 93 part 1: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0374  202 outcomes, 5 call results  (w0358 with 1245-EDIT-NUM-REQD@2442: decision 95 part 1: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0384  205 outcomes, 5 call results  (w0378 with 1245-EDIT-NUM-REQD@1549: decision 93 part 3: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0695  197 outcomes, 4 call results  (w0321 with 1260-EDIT-US-PHONE-NUM@1635: decision 106 part 1: WS-EDIT-US-PHONE-NUMA)
-  w0889  191 outcomes, 4 call results  (w0332 with 1265-EDIT-US-SSN@1530: decision 125 part 3: WS-EDIT-US-SSN-PART1-N through ACUP-NEW-CUST-SSN-1)
   w0005   59 outcomes, 4 call results  (3300-SETUP-SCREEN-ATTRS@2656: decision 212 part 2: CDEMO-PGM-CONTEXT)
+  w0571   17 outcomes, 6 call results  (ABEND-ROUTINE@953: external 0 (CICS))
+  w0554  134 outcomes, 6 call results  (worked out: IF at line 3938 false)
+  w0325  229 outcomes, 8 call results  (w0313 with EDIT-AREA-CODE@2243#1: decision 108 part 1: WS-EDIT-US-PHONE-NUMA-N)
+  w0118  197 outcomes, 4 call results  (w0114 with 2000-DECIDE-ACTION@999: decision 139 part 1: ACUP-CHANGE-ACTION)
+  w0477  206 outcomes, 5 call results  (worked out: IF at line 305 false)
+  w0457  108 outcomes, 7 call results  (worked out: IF at line 2577 false)
+  w0524  235 outcomes, 10 call results  (worked out: IF at line 2454 true)
   w0042  126 outcomes, 5 call results  (w0039 with 3654:CICS READ DATASET (WS-RESP-CD '13'))
   w0071  176 outcomes, 5 call results  (w0070 with 3894:CICS READ FILE (WS-RESP-CD '13'))
-  w0394  203 outcomes, 6 call results  (w0376 with 1225-EDIT-ALPHA-REQD@1563: decision 79 part 3: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0404  205 outcomes, 6 call results  (w0393 with 1225-EDIT-ALPHA-REQD@1595: decision 79 part 1: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0069  190 outcomes, 4 call results  (w0005 with 2000-DECIDE-ACTION@999: decision 139 part 1: ACUP-CHANGE-ACTION)
-  w0098  212 outcomes, 4 call results  (w0006 with EDIT-DAY-MONTH-YEAR@206#1: decision 373 part 8: WS-EDIT-DATE-DD-N)
-  w0170  187 outcomes, 4 call results  (w0149 with EDIT-DAY-MONTH-YEAR@206#3: decision 378 part 1: WS-EDIT-DATE-YY-N)
-  w0253  210 outcomes, 4 call results  (w0006 with 1250-EDIT-SIGNED-9V2@1486: decision 99 part 1: WS-EDIT-SIGNED-NUMBER-9V2-X)
-  w0412  203 outcomes, 6 call results  (w0402 with EDIT-MONTH@89#2: decision 361 part 2: WS-EDIT-DATE-MM)
-  w0503  201 outcomes, 8 call results  (w0500 with 1245-EDIT-NUM-REQD@2442: decision 93 part 1: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0877  143 outcomes, 4 call results  (2000-DECIDE-ACTION@999: decision 136 part 1: ACUP-CHANGE-ACTION)
-  w0905  209 outcomes, 7 call results  (EDIT-DAY@146#3: decision 367 part 2: WS-EDIT-DATE-DD)
+  w0165  199 outcomes, 4 call results  (w0154 with EDIT-DAY-MONTH-YEAR@206: decision 375 part 2: WS-EDIT-DATE-DD-N)
+  w0273  239 outcomes, 8 call results  (w0190 with 1245-EDIT-NUM-REQD@2472: decision 93 part 3: the value compared through WS-EDIT-ALPHANUM-ONLY)
+  w0288  239 outcomes, 8 call results  (w0190 with 1245-EDIT-NUM-REQD@2484: decision 95 part 1: the value compared through WS-EDIT-ALPHANUM-ONLY)
+  w0404  215 outcomes, 9 call results  (w0354 with EDIT-MONTH@89#1: decision 361 part 2: WS-EDIT-DATE-MM)
+  w0567  188 outcomes, 7 call results  (worked out: WHEN at line 3067 true)
+  w0430  216 outcomes, 11 call results  (worked out: IF at line 360 true)
+  w0472  227 outcomes, 8 call results  (w0190 with 1250-EDIT-SIGNED-9V2@1486: decision 99 part 2: WS-EDIT-SIGNED-NUMBER-9V2-X)
+  w0512  232 outcomes, 7 call results  (EDIT-YEAR-CCYY@19#1: decision 355 part 2: WS-EDIT-DATE-CCYY)
+  w0514  207 outcomes, 8 call results  (worked out: IF at line 2520 true)
+  w0521  256 outcomes, 11 call results  (worked out: IF at line 2500 true)
+  w0597  209 outcomes, 7 call results  (worked out: IF at line 158 true)
   w0001   48 outcomes, 5 call results  (w0000 with 3594:CICS SEND MAP (COBUL-HANDLE '1'))
-  w0055  132 outcomes, 7 call results  (w0039 with 3703:CICS READ DATASET (WS-RESP-CD '20'))
+  w0028   26 outcomes, 3 call results  (YYYY-STORE-PFKEY@898: decision 343 part 1: EIBAID)
+  w0070  185 outcomes, 8 call results  (w0069 with YYYY-STORE-PFKEY@898: decision 333 part 1: EIBAID)
   w0073  175 outcomes, 6 call results  (w0070 with 3894:CICS READ FILE (ACCT-OPEN-DATE '\x00\x00'))
-  w0074  179 outcomes, 6 call results  (w0070 with 3921:CICS READ FILE (WS-RESP-CD '13'))
-  w0089  217 outcomes, 4 call results  (w0006 with EDIT-DAY-MONTH-YEAR@206: decision 378 part 1: WS-EDIT-DATE-YY-N (another value))
-  w0105  212 outcomes, 4 call results  (w0006 with EDIT-DAY-MONTH-YEAR@206#2: decision 373 part 8: WS-EDIT-DATE-DD-N)
-  w0112  212 outcomes, 4 call results  (w0006 with EDIT-DAY-MONTH-YEAR@206#3: decision 373 part 8: WS-EDIT-DATE-DD-N)
-  w0291  209 outcomes, 4 call results  (w0006 with 1220-EDIT-YESNO@1660: decision 75 part 1: WS-EDIT-YES-NO)
-  w0296  210 outcomes, 4 call results  (w0006 with 1235-EDIT-ALPHA-OPT@1571: decision 87 part 3: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0442  205 outcomes, 7 call results  (w0426 with 1250-EDIT-SIGNED-9V2@1511: decision 99 part 1: WS-EDIT-SIGNED-NUMBER-9V2-X)
-  w0472  211 outcomes, 7 call results  (w0465 with 1245-EDIT-NUM-REQD@2472: decision 93 part 3: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0486  211 outcomes, 7 call results  (w0479 with EDIT-YEAR-CCYY@19#3: decision 357 part 1: WS-EDIT-DATE-CCYY)
-  w0487  210 outcomes, 7 call results  (w0479 with EDIT-YEAR-CCYY@19#3: decision 359 part 2: WS-EDIT-DATE-CC-N)
-  w0505  209 outcomes, 8 call results  (w0500 with 1245-EDIT-NUM-REQD@1549: decision 95 part 1: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0513   21 outcomes, 3 call results  (0000-MAIN@0: decision 8 part 3: ACUP-CHANGE-ACTION)
-  w0607  210 outcomes, 8 call results  (1275-EDIT-FICO-SCORE@1554: decision 129 part 1: ACUP-NEW-CUST-FICO-SCORE)
-  w0610  214 outcomes, 8 call results  (w0608 with 1225-EDIT-ALPHA-REQD@1579: decision 79 part 1: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0611  215 outcomes, 8 call results  (w0608 with 1225-EDIT-ALPHA-REQD@1579: decision 79 part 3: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0612  214 outcomes, 8 call results  (w0608 with 1235-EDIT-ALPHA-OPT@1571: decision 87 part 3: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0704  197 outcomes, 4 call results  (w0322 with 1260-EDIT-US-PHONE-NUM@1635: decision 120 part 1: WS-EDIT-US-PHONE-NUMC)
-  w0906  203 outcomes, 6 call results  (EDIT-DAY@146#2: decision 367 part 2: WS-EDIT-DATE-DD)
+  w0130  196 outcomes, 4 call results  (worked out: IF at line 76 true)
+  w0190  252 outcomes, 8 call results  (worked out: WHEN at line 3149 true)
+  w0191  225 outcomes, 7 call results  (w0190 with EDIT-DAY-MONTH-YEAR@206: decision 375 part 2: WS-EDIT-DATE-DD-N)
+  w0198  234 outcomes, 7 call results  (w0190 with EDIT-DAY-MONTH-YEAR@206#2: decision 375 part 2: WS-EDIT-DATE-DD-N (another value))
+  w0211  250 outcomes, 8 call results  (w0190 with EDIT-AREA-CODE@2243#1: decision 110 part 1: WS-US-PHONE-AREA-CODE-TO-EDIT through WS-EDIT-US-PHONE-NUMA)
+  w0212  253 outcomes, 8 call results  (w0190 with EDIT-US-PHONE-LINENUM@2367: decision 118 part 2: WS-EDIT-US-PHONE-NUMC)
+  w0214  254 outcomes, 8 call results  (w0190 with EDIT-US-PHONE-LINENUM@2367: value of WS-EDIT-VARIABLE-NAME (another value))
+  w0245  200 outcomes, 6 call results  (w0235 with EDIT-DAY-MONTH-YEAR@206#2: decision 375 part 2: WS-EDIT-DATE-DD-N)
+  w0275  239 outcomes, 8 call results  (w0190 with 1245-EDIT-NUM-REQD@2472: decision 93 part 1: the value compared through WS-EDIT-ALPHANUM-ONLY)
+  w0342   60 outcomes, 4 call results  (1210-EDIT-ACCOUNT@1435: decision 69 part 1: CC-ACCT-ID)
+  w0354  215 outcomes, 9 call results  (worked out: WHEN at line 3046 true)
+  w0395  226 outcomes, 7 call results  (w0190 with EDIT-DAY@146: decision 367 part 2: WS-EDIT-DATE-DD)
+  w0407  207 outcomes, 8 call results  (w0406 with YYYY-STORE-PFKEY@898: decision 325 part 1: EIBAID)
+  w0454  229 outcomes, 8 call results  (w0451 with EDIT-US-PHONE-LINENUM@2367#1: decision 122 part 1: WS-EDIT-US-PHONE-NUMC-N (another value))
+  w0463  206 outcomes, 7 call results  (EDIT-MONTH@89#3: decision 361 part 1: WS-EDIT-DATE-MM)
+  w0468  147 outcomes, 4 call results  (worked out: IF at line 1129 true)
+  w0476  231 outcomes, 8 call results  (w0190 with 1250-EDIT-SIGNED-9V2@1499: decision 99 part 2: WS-EDIT-SIGNED-NUMBER-9V2-X)
+  w0480  150 outcomes, 4 call results  (worked out: IF at line 1181 true)
+  w0488  236 outcomes, 8 call results  (w0190 with 1250-EDIT-SIGNED-9V2@1518: decision 99 part 2: WS-EDIT-SIGNED-NUMBER-9V2-X)
+  w0489  143 outcomes, 4 call results  (worked out: IF at line 2586 true)
+  w0490   96 outcomes, 5 call results  (w0489 with 3300-SETUP-SCREEN-ATTRS@2656: decision 167 part 2: ACUP-CHANGE-ACTION)
+  w0491  247 outcomes, 11 call results  (worked out: WHEN at line 3163 true)
+  w0515  244 outcomes, 8 call results  (1225-EDIT-ALPHA-REQD@1563: decision 79 part 3: the value compared through WS-EDIT-ALPHANUM-ONLY)
+  w0519  246 outcomes, 8 call results  (1225-EDIT-ALPHA-REQD@1579: decision 79 part 1: the value compared through WS-EDIT-ALPHANUM-ONLY)
+  w0549  237 outcomes, 11 call results  (worked out: IF at line 1838 true)
+  w0599  216 outcomes, 6 call results  (EDIT-DAY@146#2: decision 367 part 2: WS-EDIT-DATE-DD)
   w0004   46 outcomes, 3 call results  (3300-SETUP-SCREEN-ATTRS@2656: decision 210 part 1: CDEMO-LAST-MAPSET)
   w0008   37 outcomes, 5 call results  (w0003 with 1040:CICS RECEIVE MAP (COBUL-HANDLE '1'))
-  w0010   19 outcomes, 3 call results  (YYYY-STORE-PFKEY@898: decision 325 part 1: EIBAID)
-  w0012   21 outcomes, 3 call results  (YYYY-STORE-PFKEY@898: decision 327 part 1: EIBAID)
+  w0011   20 outcomes, 3 call results  (YYYY-STORE-PFKEY@898: decision 326 part 1: EIBAID)
   w0013   22 outcomes, 3 call results  (YYYY-STORE-PFKEY@898: decision 328 part 1: EIBAID)
-  w0014   23 outcomes, 3 call results  (YYYY-STORE-PFKEY@898: decision 329 part 1: EIBAID)
   w0015   24 outcomes, 3 call results  (YYYY-STORE-PFKEY@898: decision 330 part 1: EIBAID)
   w0017   26 outcomes, 3 call results  (YYYY-STORE-PFKEY@898: decision 332 part 1: EIBAID)
   w0019   28 outcomes, 3 call results  (YYYY-STORE-PFKEY@898: decision 334 part 1: EIBAID)
@@ -180,112 +184,69 @@ witnesses needed:
   w0024   33 outcomes, 3 call results  (YYYY-STORE-PFKEY@898: decision 339 part 1: EIBAID)
   w0026   35 outcomes, 3 call results  (YYYY-STORE-PFKEY@898: decision 341 part 1: EIBAID)
   w0027   36 outcomes, 3 call results  (YYYY-STORE-PFKEY@898: decision 342 part 1: EIBAID)
-  w0028   26 outcomes, 3 call results  (YYYY-STORE-PFKEY@898: decision 343 part 1: EIBAID)
   w0029   38 outcomes, 3 call results  (YYYY-STORE-PFKEY@898: decision 344 part 1: EIBAID)
-  w0030   39 outcomes, 3 call results  (YYYY-STORE-PFKEY@898: decision 345 part 1: EIBAID)
   w0031   40 outcomes, 3 call results  (YYYY-STORE-PFKEY@898: decision 346 part 1: EIBAID)
   w0032   41 outcomes, 3 call results  (YYYY-STORE-PFKEY@898: decision 347 part 1: EIBAID)
   w0033   42 outcomes, 3 call results  (YYYY-STORE-PFKEY@898: decision 348 part 1: EIBAID)
   w0034   43 outcomes, 3 call results  (YYYY-STORE-PFKEY@898: decision 349 part 1: EIBAID)
-  w0035   44 outcomes, 3 call results  (YYYY-STORE-PFKEY@898: decision 350 part 1: EIBAID)
   w0036   45 outcomes, 3 call results  (YYYY-STORE-PFKEY@898: decision 351 part 1: EIBAID)
-  w0037   46 outcomes, 3 call results  (YYYY-STORE-PFKEY@898: decision 352 part 1: EIBAID)
-  w0041   16 outcomes, 5 call results  (w0016 with 952:CICS SYNCPOINT . (COBUL-HANDLE '1'))
   w0043  125 outcomes, 5 call results  (w0039 with 3654:CICS READ DATASET (WS-RESP-CD '20'))
   w0053  109 outcomes, 6 call results  (w0039 with 3654:CICS READ DATASET (COBUL-HANDLE '1'))
+  w0055  132 outcomes, 7 call results  (w0039 with 3703:CICS READ DATASET (WS-RESP-CD '20'))
   w0065  112 outcomes, 7 call results  (w0039 with 3703:CICS READ DATASET (COBUL-HANDLE '1'))
-  w0066  172 outcomes, 7 call results  (w0039 with 3753:CICS READ DATASET (WS-RESP-CD '13'))
   w0067  115 outcomes, 8 call results  (w0039 with 3753:CICS READ DATASET (COBUL-HANDLE '1'))
   w0072   75 outcomes, 6 call results  (w0070 with 3894:CICS READ FILE (COBUL-HANDLE '1'))
+  w0074  179 outcomes, 6 call results  (w0070 with 3921:CICS READ FILE (WS-RESP-CD '13'))
   w0075   77 outcomes, 7 call results  (w0070 with 3921:CICS READ FILE (COBUL-HANDLE '1'))
   w0076  176 outcomes, 6 call results  (w0070 with 3921:CICS READ FILE (CUST-DOB-YYYY-MM-DD '\x00\x00'))
   w0077  184 outcomes, 7 call results  (w0070 with 4065:CICS REWRITE FILE (WS-RESP-CD '13'))
   w0078   82 outcomes, 8 call results  (w0070 with 4065:CICS REWRITE FILE (COBUL-HANDLE '1'))
   w0080   84 outcomes, 9 call results  (w0070 with 4085:CICS REWRITE FILE (COBUL-HANDLE '1'))
   w0081   86 outcomes, 10 call results  (w0079 with 4099:CICS SYNCPOINT ROLLBACK . (COBUL-HANDLE '1'))
-  w0099  217 outcomes, 4 call results  (w0006 with EDIT-DAY-MONTH-YEAR@206#1: decision 378 part 1: WS-EDIT-DATE-YY-N (another value))
-  w0106  217 outcomes, 4 call results  (w0006 with EDIT-DAY-MONTH-YEAR@206#2: decision 378 part 1: WS-EDIT-DATE-YY-N (another value))
-  w0113  217 outcomes, 4 call results  (w0006 with EDIT-DAY-MONTH-YEAR@206#3: decision 378 part 1: WS-EDIT-DATE-YY-N (another value))
-  w0119  210 outcomes, 4 call results  (w0006 with 1245-EDIT-NUM-REQD@2442: decision 93 part 1: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0127  214 outcomes, 4 call results  (w0120 with 1245-EDIT-NUM-REQD@2472: decision 93 part 1: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0132  214 outcomes, 4 call results  (w0120 with 1245-EDIT-NUM-REQD@2484: decision 93 part 1: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0137  210 outcomes, 4 call results  (w0006 with 1245-EDIT-NUM-REQD@1549: decision 93 part 1: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0143  210 outcomes, 4 call results  (w0006 with 1245-EDIT-NUM-REQD@1608: decision 93 part 1: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0148  210 outcomes, 4 call results  (w0006 with 1245-EDIT-NUM-REQD@1652: decision 93 part 1: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0179  179 outcomes, 4 call results  (EDIT-MONTH@89#3: decision 361 part 2: WS-EDIT-DATE-MM)
-  w0180  182 outcomes, 4 call results  (EDIT-MONTH@89#3: decision 365 part 1: the value compared through WS-EDIT-DATE-MM)
-  w0184  176 outcomes, 4 call results  (EDIT-DAY@146#3: decision 367 part 2: WS-EDIT-DATE-DD)
-  w0185  177 outcomes, 4 call results  (EDIT-DAY@146#3: decision 371 part 2: WS-EDIT-DATE-DD-N)
-  w0239  151 outcomes, 7 call results  (1210-EDIT-ACCOUNT@1435: decision 71 part 2: CC-ACCT-ID-N)
-  w0252  175 outcomes, 4 call results  (w0003 with 1250-EDIT-SIGNED-9V2@1486: decision 101 part 1: the value compared through WS-EDIT-SIGNED-NUMBER-9V2-X (another value))
-  w0258  210 outcomes, 4 call results  (w0006 with 1250-EDIT-SIGNED-9V2@1499: decision 99 part 1: WS-EDIT-SIGNED-NUMBER-9V2-X)
-  w0262  210 outcomes, 4 call results  (w0006 with 1250-EDIT-SIGNED-9V2@1511: decision 99 part 1: WS-EDIT-SIGNED-NUMBER-9V2-X)
-  w0266  210 outcomes, 4 call results  (w0006 with 1250-EDIT-SIGNED-9V2@1518: decision 99 part 1: WS-EDIT-SIGNED-NUMBER-9V2-X)
-  w0270  210 outcomes, 4 call results  (w0006 with 1250-EDIT-SIGNED-9V2@1525: decision 99 part 1: WS-EDIT-SIGNED-NUMBER-9V2-X)
-  w0274  210 outcomes, 4 call results  (w0006 with 1225-EDIT-ALPHA-REQD@1563: decision 79 part 3: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0277  210 outcomes, 4 call results  (w0006 with 1225-EDIT-ALPHA-REQD@1579: decision 79 part 3: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0280  211 outcomes, 4 call results  (w0006 with 1225-EDIT-ALPHA-REQD@1595: decision 79 part 1: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0284  210 outcomes, 4 call results  (w0006 with 1225-EDIT-ALPHA-REQD@1618: decision 79 part 3: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0287  210 outcomes, 4 call results  (w0006 with 1225-EDIT-ALPHA-REQD@1627: decision 79 part 3: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0292  174 outcomes, 4 call results  (1235-EDIT-ALPHA-OPT@1571: decision 87 part 1: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0297  189 outcomes, 5 call results  (EDIT-DATE-LE@281: external 0 (CSUTLDTC))
-  w0443  205 outcomes, 7 call results  (w0426 with 1250-EDIT-SIGNED-9V2@1511: decision 101 part 1: the value compared through WS-EDIT-SIGNED-NUMBER-9V2-X)
-  w0451  205 outcomes, 7 call results  (w0443 with 1250-EDIT-SIGNED-9V2@1518: decision 101 part 1: the value compared through WS-EDIT-SIGNED-NUMBER-9V2-X)
-  w0506  209 outcomes, 8 call results  (w0500 with 1245-EDIT-NUM-REQD@1549: decision 93 part 3: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0514  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACCTSIDI ' '))
-  w0515  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (OPNYEARI ' '))
-  w0516  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (OPNMONI ' '))
-  w0517  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (OPNDAYI ' '))
-  w0518  172 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACRDLIMI ' '))
-  w0519  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (EXPYEARI ' '))
-  w0520  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (EXPMONI ' '))
-  w0521  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (EXPDAYI ' '))
-  w0522  172 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACSHLIMI ' '))
-  w0523  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (RISYEARI ' '))
-  w0524  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (RISMONI ' '))
-  w0526  172 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACURBALI ' '))
-  w0527  172 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACRCYCRI ' '))
-  w0528  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (AADDGRPI ' '))
-  w0529  172 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACRCYDBI ' '))
-  w0530  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACSTNUMI ' '))
-  w0531  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACTSSN1I ' '))
-  w0532  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACTSSN2I ' '))
-  w0533  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACTSSN3I ' '))
-  w0534  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (DOBYEARI ' '))
-  w0535  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (DOBMONI ' '))
-  w0537  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACSTFCOI ' '))
-  w0538  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACSFNAMI ' '))
-  w0539  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACSMNAMI ' '))
-  w0540  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACSLNAMI ' '))
-  w0541  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACSADL1I ' '))
-  w0542  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACSSTTEI ' '))
-  w0543  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACSADL2I ' '))
-  w0545  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACSCITYI ' '))
-  w0546  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACSCTRYI ' '))
-  w0547  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACSPH1AI ' '))
-  w0548  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACSPH1BI ' '))
-  w0549  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACSPH1CI ' '))
-  w0550  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACSGOVTI ' '))
-  w0551  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACSPH2AI ' '))
-  w0552  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACSPH2BI ' '))
-  w0554  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACSEFTCI ' '))
-  w0555  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACSPFLGI ' '))
-  w0556  174 outcomes, 4 call results  (1205-COMPARE-OLD-NEW@1460: decision 67 part 10: ACUP-OLD-CURR-CYC-DEBIT)
-  w0614  216 outcomes, 8 call results  (w0613 with 1225-EDIT-ALPHA-REQD@1595: decision 79 part 1: the value compared through WS-EDIT-ALPHANUM-ONLY)
-  w0616  217 outcomes, 8 call results  (w0614 with 1270-EDIT-US-STATE-CD@1600: decision 127 part 1: US-STATE-CODE-TO-EDIT through ACUP-NEW-CUST-ADDR-STATE-CD)
-  w0628  211 outcomes, 8 call results  (w0626 with 1220-EDIT-YESNO@1660: decision 77 part 2: WS-EDIT-YES-NO)
-  w0637  182 outcomes, 4 call results  (1260-EDIT-US-PHONE-NUM@1635: decision 122 part 1: WS-EDIT-US-PHONE-NUMC-N)
-  w0640  218 outcomes, 4 call results  (w0006 with 1260-EDIT-US-PHONE-NUM@1635: decision 103 part 1: WS-EDIT-US-PHONE-NUMA)
-  w0803  223 outcomes, 8 call results  (w0622 with 1260-EDIT-US-PHONE-NUM@1635: decision 103 part 6: WS-EDIT-US-PHONE-NUMC)
-  w0804  223 outcomes, 8 call results  (w0622 with 1260-EDIT-US-PHONE-NUM@1635: decision 103 part 1: WS-EDIT-US-PHONE-NUMA)
-  w0805  225 outcomes, 8 call results  (w0622 with 1260-EDIT-US-PHONE-NUM@1635: decision 106 part 1: WS-EDIT-US-PHONE-NUMA)
-  w0806  226 outcomes, 8 call results  (w0622 with 1260-EDIT-US-PHONE-NUM@1635: decision 108 part 1: WS-EDIT-US-PHONE-NUMA-N)
-  w0807  224 outcomes, 8 call results  (w0622 with 1260-EDIT-US-PHONE-NUM@1635: decision 110 part 410: WS-US-PHONE-AREA-CODE-TO-EDIT through WS-EDIT-US-PHONE-NUMA)
-  w0825  225 outcomes, 8 call results  (w0807 with 1260-EDIT-US-PHONE-NUM@1635: decision 103 part 3: WS-EDIT-US-PHONE-NUMB)
-  w0826  226 outcomes, 8 call results  (w0807 with 1260-EDIT-US-PHONE-NUM@1635: decision 114 part 1: WS-EDIT-US-PHONE-NUMB)
-  w0827  225 outcomes, 8 call results  (w0807 with 1260-EDIT-US-PHONE-NUM@1635: decision 116 part 1: WS-EDIT-US-PHONE-NUMB-N)
-  w0828  226 outcomes, 8 call results  (w0827 with 1260-EDIT-US-PHONE-NUM@1635: decision 103 part 6: WS-EDIT-US-PHONE-NUMC)
-  w0835  218 outcomes, 4 call results  (w0006 with 1260-EDIT-US-PHONE-NUM@1643: decision 103 part 6: WS-EDIT-US-PHONE-NUMC)
-  w0902  209 outcomes, 7 call results  (w0459 with 1265-EDIT-US-SSN@1530: decision 125 part 3: WS-EDIT-US-SSN-PART1-N through ACUP-NEW-CUST-SSN-1)
-  w0903   14 outcomes, 3 call results  (0000-MAIN@0: decision 4 part 1: CDEMO-FROM-TRANID)
-  w0904   14 outcomes, 3 call results  (0000-MAIN@0: decision 5 part 1: CDEMO-FROM-PROGRAM)
+  w0113  202 outcomes, 4 call results  (worked out: IF at line 2234 true)
+  w0115   14 outcomes, 3 call results  (w0113 with YYYY-STORE-PFKEY@898: decision 331 part 1: EIBAID)
+  w0156  173 outcomes, 4 call results  (worked out: IF at line 1158 true)
+  w0173  210 outcomes, 4 call results  (worked out: IF at line 2036 true)
+  w0178  236 outcomes, 4 call results  (w0176 with 3300-SETUP-SCREEN-ATTRS@2656: decision 212 part 2: CDEMO-PGM-CONTEXT)
+  w0203  250 outcomes, 8 call results  (w0190 with EDIT-AREA-CODE@2243: decision 104 part 2: WS-EDIT-US-PHONE-NUMA)
+  w0284  221 outcomes, 4 call results  (1245-EDIT-NUM-REQD@2484: decision 93 part 1: the value compared through WS-EDIT-ALPHANUM-ONLY)
+  w0297  245 outcomes, 8 call results  (w0296 with 3300-SETUP-SCREEN-ATTRS@2656: decision 212 part 2: CDEMO-PGM-CONTEXT)
+  w0355  173 outcomes, 4 call results  (worked out: IF at line 1256 true)
+  w0374  234 outcomes, 7 call results  (w0190 with EDIT-MONTH@89#2: decision 365 part 1: the value compared through WS-EDIT-DATE-MM)
+  w0376  240 outcomes, 4 call results  (worked out: IF at line 23 false)
+  w0442  217 outcomes, 11 call results  (w0430 with 1245-EDIT-NUM-REQD@2472: decision 93 part 3: the value compared through WS-EDIT-ALPHANUM-ONLY)
+  w0451  227 outcomes, 8 call results  (worked out: WHEN at line 3159 true)
+  w0452  173 outcomes, 4 call results  (worked out: IF at line 1329 true)
+  w0455  215 outcomes, 10 call results  (worked out: WHEN at line 3075 true)
+  w0458  173 outcomes, 4 call results  (worked out: IF at line 1224 true)
+  w0461  186 outcomes, 4 call results  (worked out: IF at line 2500 false)
+  w0467  174 outcomes, 4 call results  (worked out: IF at line 1684 true)
+  w0479  173 outcomes, 4 call results  (worked out: IF at line 1336 true)
+  w0481  173 outcomes, 4 call results  (worked out: IF at line 1322 true)
+  w0483  210 outcomes, 4 call results  (w0006 with 1250-EDIT-SIGNED-9V2@1511: decision 99 part 2: WS-EDIT-SIGNED-NUMBER-9V2-X)
+  w0493  254 outcomes, 8 call results  (w0190 with EDIT-DATE-LE@281#3: external 0 (CSUTLDTC))
+  w0499  244 outcomes, 11 call results  (1220-EDIT-YESNO@1660: decision 77 part 2: WS-EDIT-YES-NO)
+  w0506  170 outcomes, 7 call results  (worked out: IF at line 1279 true)
+  w0507   47 outcomes, 3 call results  (worked out: WHEN at line 980 true)
+  w0508  173 outcomes, 4 call results  (worked out: IF at line 1263 true)
+  w0517  173 outcomes, 4 call results  (w0003 with 1225-EDIT-ALPHA-REQD@1563: decision 79 part 2: the value compared through WS-EDIT-ALPHANUM-ONLY (another value))
+  w0520  173 outcomes, 4 call results  (w0003 with 1225-EDIT-ALPHA-REQD@1579: decision 79 part 2: the value compared through WS-EDIT-ALPHANUM-ONLY (another value))
+  w0525  250 outcomes, 8 call results  (1225-EDIT-ALPHA-REQD@1618: decision 79 part 3: the value compared through WS-EDIT-ALPHANUM-ONLY)
+  w0550  251 outcomes, 8 call results  (1225-EDIT-ALPHA-REQD@1627: decision 79 part 3: the value compared through WS-EDIT-ALPHANUM-ONLY)
+  w0552  173 outcomes, 4 call results  (w0003 with 1225-EDIT-ALPHA-REQD@1627: decision 79 part 2: the value compared through WS-EDIT-ALPHANUM-ONLY (another value))
+  w0553  225 outcomes, 11 call results  (worked out: WHEN at line 3127 true)
+  w0555  173 outcomes, 4 call results  (worked out: IF at line 1144 true)
+  w0566  173 outcomes, 4 call results  (worked out: IF at line 1190 true)
+  w0568  173 outcomes, 4 call results  (worked out: IF at line 1233 true)
+  w0569  173 outcomes, 4 call results  (worked out: IF at line 1350 true)
+  w0579  172 outcomes, 4 call results  (worked out: IF at line 1115 true)
+  w0580  173 outcomes, 4 call results  (worked out: IF at line 1270 true)
+  w0584  172 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACRDLIMI ' '))
+  w0585  172 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACSHLIMI ' '))
+  w0586  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (AADDGRPI ' '))
+  w0588  173 outcomes, 4 call results  (w0003 with 1040:CICS RECEIVE MAP (ACSGOVTI ' '))
+  w0592  248 outcomes, 8 call results  (EDIT-US-PHONE-PREFIX@2314: decision 112 part 2: WS-EDIT-US-PHONE-NUMB)
+  w0594  250 outcomes, 8 call results  (w0593 with EDIT-US-PHONE-LINENUM@2348: decision 118 part 1: WS-EDIT-US-PHONE-NUMC)
+  w0596  232 outcomes, 11 call results  (worked out: IF at line 2548 true)
+  w0598  144 outcomes, 5 call results  (worked out: IF at line 3911 false)
+  w0603   14 outcomes, 3 call results  (worked out: IF at line 930 false)

@@ -36,6 +36,12 @@ What counts as new while searching:
 
 The result is reported as plain decision outcomes, and at the end the
 smallest set of witnesses that keeps them is chosen.
+
+Beside the search, in processes of their own, solve.py works out inputs
+for outcomes that are not covered yet, from what the statements do.  Its
+answers are treated like any other candidate: the program is run with
+them, and only what that run shows counts.  It can also tell that no
+input reaches an outcome, which ends the search sooner.
 """
 from __future__ import annotations
 
@@ -49,13 +55,15 @@ import sys
 import threading
 import time
 import multiprocessing
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import (FIRST_COMPLETED, ProcessPoolExecutor,
+                                ThreadPoolExecutor, wait as wait_for)
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from cobulctl import CobulError, Controller        # noqa: E402
 from parafuzz import Explorer, Table, typed_values  # noqa: E402
+import solve                                        # noqa: E402
 
 COLLECT = ["decision", "boundary", "prog_enter", "prog_exit", "external"]
 FIRST_BOUNDARY = "@first-boundary"
@@ -69,6 +77,7 @@ MORE_TRIALS = 5              # the trials an arrival gets are raised by this,
 MOST_TRIALS = 25             # ... up to this many times the number asked for
 VALUES = 24                  # compared values kept per operand of a decision
 ARGS = 256                   # longest argument value a run reports
+SOLVE_SECONDS = (30, 120)    # time for a question, and when asked again
 
 
 class Witness:
@@ -87,6 +96,7 @@ class Witness:
         self.varied = False         # its calls have been given other results
         self.parents = []
         self.combined = False
+        self.trail = []             # its decisions in order
 
     def clone(self, origin=""):
         w = Witness(self.entry, self.results, origin)
@@ -147,11 +157,201 @@ def _worker_values(task):
     return _WORKER.values_at(Witness(entry, results), para, tuple(site), refs)
 
 
+def _processes(n, init, args):
+    """Worker processes.  A worker begins by loading the main program
+    again from its file; when there is no such file (the caller is a
+    script read from standard input, or an interactive session) it must
+    not try: they are started within hidden()."""
+    return ProcessPoolExecutor(
+        n, mp_context=multiprocessing.get_context("spawn"),
+        initializer=init, initargs=args)
+
+
+class hidden:
+    def __enter__(self):
+        self.main = sys.modules.get("__main__")
+        self.path = getattr(self.main, "__file__", None)
+        self.hide = self.path is not None and not os.path.exists(self.path)
+        if self.hide:
+            del self.main.__file__
+
+    def __exit__(self, *exc):
+        if self.hide:
+            self.main.__file__ = self.path
+
+
+class Solving:
+    """Questions to solve.py: which inputs take this decision this way?
+    They are answered by processes that each have explored the program."""
+
+    def __init__(self, gen, processes):
+        self.gen, self.n = gen, processes
+        self.program = solve.Program(gen.cwd, gen.program)
+        p = self.program
+        solve.calc(p.truncate)      # in the main thread, see there
+        own = gen.driver.program == gen.program
+        self.entry = {}             # name of an entry value -> field number
+        for name in gen.entry_scalars:
+            f = p.by_name.get(name)
+            if not f or not (own or f["storage"] == "LINKAGE"):
+                raise ValueError(f"entry value {name} is not an item of "
+                                 f"{gen.program}")
+            self.entry[name] = f["id"]
+        self.buffer = None
+        if gen.buffer:
+            f = p.by_name.get("DFHCOMMAREA")
+            if not f or f["storage"] != "LINKAGE":
+                raise ValueError(f"where {gen.buffer} is in {gen.program} "
+                                 f"is not known")
+            self.buffer = f["id"]
+
+        # storage as a run with nothing set finds it (gen.scratch has had
+        # things put in it)
+        c, _ = gen.play(Witness(), until=(FIRST_BOUNDARY, (0, 0)))
+        if c is None:
+            raise ValueError("the program does not start")
+
+        def get(fid):
+            got = c.get(f"#{fid}", raw=True, prog=gen.program)
+            return bytes.fromhex(got[0].get("hex") or "")
+        try:
+            self.start = solve.start_of(p, get)
+        finally:
+            gen.shut(c)
+        self.pool = _processes(processes, solve.work_init, (
+            gen.cwd, gen.program, self.start, list(self.entry.values()),
+            self.buffer, gen.bufsize))
+        with hidden():
+            self.about = [self.pool.submit(solve.work_about)
+                          for _ in range(processes)]
+        self.asked = {}             # outcome -> how often
+        self.running = {}           # future -> outcome
+        self.answers = {}           # outcome -> "found", "impossible", ...
+        self.order = [(d["id"], o) for d in p.decisions for o in (True, False)]
+        gen.rng_solve.shuffle(self.order)
+
+    def open_goals(self, again=False):
+        g = self.gen
+        return [x for x in self.order if x not in g.covered
+                and x not in self.running.values()
+                and (x not in self.answers or again
+                     and self.answers[x] == "time" and self.asked[x] < 2)]
+
+    def step(self, wait=0.0, again=False):
+        """Take what was answered, ask more.  True while something is
+        being worked out."""
+        g = self.gen
+        if self.about and self.about[0].done():
+            first = self.about[0].result()
+            self.about = []
+            if "error" in first:
+                g.log(f"solver: not used: {first['error']}")
+                self.order, self.running = [], {}
+                return False
+            g.log(f"solver: {first['statements']} statements run on "
+                  f"{first['inputs']} unknown input bytes, "
+                  f"{first['ways']} outcomes have a path")
+            for why, n in sorted(first["unknown"].items(),
+                                 key=lambda x: -x[1])[:6]:
+                g.log(f"solver:    not followed: {why} ({n})")
+        for x in self.open_goals(again)[:max(2 * self.n - len(self.running), 0)]:
+            k = self.asked[x] = self.asked.get(x, 0) + 1
+            left = max(g.deadline - time.time(), 1)
+            self.running[self.pool.submit(
+                solve.work_solve, x, min(SOLVE_SECONDS[k - 1], left))] = x
+        if wait and self.running:
+            wait_for(list(self.running), timeout=wait,
+                     return_when=FIRST_COMPLETED)
+        for f in [f for f in self.running if f.done()]:
+            x = self.running.pop(f)
+            found, why = f.result()
+            self.take(x, found, why)
+        return bool(self.running)
+
+    def take(self, x, found, why):
+        g = self.gen
+        g.stats["solver_asked"] += 1
+        if not found:
+            self.answers[x] = why
+            return
+        wit = self.witness(*found)
+        run, = g.plays([wit]) if g.procs is None else \
+            list(g.procs.map(_worker_play, [(wit.entry, wit.results, [])]))
+        self.answers[x] = "found" if x in run["cov"] else "wrong"
+        d = self.program.decisions[x[0]]
+        if x not in run["cov"]:
+            g.stats["solver_wrong"] += 1
+            g.log(f"solver: its inputs for {d['stmt']} at line {d['line']} "
+                  f"{'true' if x[1] else 'false'} did not work")
+            return
+        g.consider(wit, run, f"worked out: {d['stmt']} at line {d['line']} "
+                   f"{'true' if x[1] else 'false'}", "solver")
+
+    def witness(self, entry, calls):
+        g, w = self.gen, Witness()
+        for (kind, fid), data in entry.items():
+            f = self.program.fields[fid]
+            if kind == "buffer":
+                w.entry[g.buffer] = data.decode("latin-1")
+            else:
+                name = next(n for n, i in self.entry.items() if i == fid)
+                w.entry[name] = str(int.from_bytes(
+                    data, "big", signed=bool(f.get("signed")))) \
+                    if f["type"] == "numeric" and "COMP" in \
+                    f.get("usage", "").upper() and "-" not in f["usage"] \
+                    else {"hex": data.hex()} if f["type"] == "numeric" \
+                    else data.decode("latin-1")
+        for line, name, text, fields in calls:
+            w.results.append({
+                "_cmd": f"{line}:{name} {text}", "_name": name,
+                "fields": {HANDLE if self.program.fields[fid]["name"] == HANDLE
+                           else f"#{fid}":
+                           str(int.from_bytes(data, "big"))
+                           if self.program.fields[fid]["name"] == HANDLE
+                           else {"hex": data.hex()}
+                           for fid, data in fields.items()}})
+        return w
+
+    def decided(self):
+        """Is every outcome covered, or known to be out of reach?"""
+        return bool(self.order) and not self.about and all(
+            x in self.gen.covered or self.answers.get(x) == "impossible"
+            for x in self.order)
+
+    def check(self):
+        """Has the model made every witness's decisions as the program
+        did?  Then what it calls impossible can be believed."""
+        g, p = self.gen, self.program
+        bad = 0
+        for w in g.witnesses:
+            entry = {("buffer" if n == g.buffer else self.entry[n]): v
+                     for n, v in w.entry.items()}
+            try:
+                got = solve.deep(lambda: solve.retrace(
+                    p, self.start, entry,
+                    [r.get("fields", {}) for r in g.answers(w)],
+                    buffer=self.buffer, bufsize=g.bufsize))
+            except Exception:       # noqa: BLE001
+                got = None
+            if got != w.trail:
+                bad += 1
+                self.strayed = getattr(self, "strayed", None) or w.id
+        return bad
+
+    def close(self):
+        procs = list((getattr(self.pool, "_processes", None) or {}).values())
+        for f in self.running:
+            f.cancel()
+        for x in procs:             # one may be in the middle of a question
+            x.kill()
+        self.pool.shutdown(wait=True, cancel_futures=True)
+
+
 class Gen:
     def __init__(self, argv, cwd, env, program, outdir, *,
                  buffer=None, bufsize=2000, buflen=None, entry_scalars=(),
                  budget=300, seed=1, timeout=5.0, max_events=50000,
-                 jobs_per_para=4, threads=1):
+                 jobs_per_para=4, threads=1, solvers=0):
         self.args = dict(argv=[str(a) for a in argv], cwd=str(cwd), env=env,
                          program=program, outdir=str(outdir), buffer=buffer,
                          bufsize=bufsize, buflen=buflen,
@@ -182,6 +382,9 @@ class Gen:
         self.pool = ThreadPoolExecutor(self.threads) if self.threads > 1 else None
         self.lock = threading.Lock()
         self.rng = random.Random(seed)
+        self.rng_solve = random.Random(seed)
+        self.solvers, self.solving = solvers, None
+        self.model_strays = None    # witnesses the model does not retrace
         self.witnesses = []
         self.covered = set()
         self.ctx_covered = set()
@@ -205,7 +408,8 @@ class Gen:
         self.stats = dict(plays=0, trials=0, jobs=0, recipes=0, lifted=0,
                           lift_failed=0, real_runs=0, real_mismatch=0,
                           taint_plays=0, combine_plays=0,
-                          by_lift=0, by_combine=0, by_vary=0, steps=0)
+                          by_lift=0, by_combine=0, by_vary=0, by_solver=0,
+                          steps=0, solver_asked=0, solver_wrong=0)
         self.history = []
         self.local = {}             # outcome -> how a paragraph reached it
         self.t0 = time.time()
@@ -231,31 +435,42 @@ class Gen:
         if light:
             return
         if self.threads > 1:
-            self.procs = ProcessPoolExecutor(
-                self.threads, mp_context=multiprocessing.get_context("spawn"),
-                initializer=_worker_init, initargs=(self.args,))
-            # Start them all now.  A worker begins by loading the main
-            # program again from its file; when there is no such file
-            # (the caller is a script read from standard input, or an
-            # interactive session) it must not try.
-            main = sys.modules.get("__main__")
-            path = getattr(main, "__file__", None)
-            hide = path is not None and not os.path.exists(path)
-            if hide:
-                del main.__file__
-            try:
+            self.procs = _processes(self.threads, _worker_init, (self.args,))
+            with hidden():          # start them all now
                 list(self.procs.map(_worker_ready, range(self.threads)))
-            finally:
-                if hide:
-                    main.__file__ = path
         if self.buffer:
             self.discover_buffer()
         if self.scratch is None:
             # a copy stopped inside the program, to ask what bytes a
             # value makes in a field
             self.scratch, _ = self.play(Witness(), until=(FIRST_BOUNDARY, (0, 0)))
+        if self.solvers:
+            self.open_solver()
+
+    def open_solver(self):
+        try:
+            import z3                               # noqa: F401
+        except ImportError:
+            try:
+                sys.path.append(str(solve.Z3_HERE))
+                import z3                           # noqa: F401
+            except ImportError:
+                self.log("solver: not used: Python has no module z3 "
+                         "(pip install z3-solver)")
+                return
+        if not (Path(self.cwd) / f"{self.program}.cobul.code.json").exists():
+            self.log(f"solver: not used: {self.program} was not compiled "
+                     f"with -fcobul-code")
+            return
+        try:
+            self.solving = Solving(self, self.solvers)
+        except (ValueError, KeyError, RuntimeError, OSError,
+                CobulError) as e:
+            self.log(f"solver: not used: {e}")
 
     def close(self):
+        if self.solving is not None:
+            self.solving.close()
         if self.pool is not None:
             self.pool.shutdown(wait=True)
         if self.procs is not None:
@@ -383,7 +598,8 @@ class Gen:
                 stops["paras"] = [until[0]]
         otherwise = {"fields": {HANDLE: "0"}} if self.table.field(HANDLE) else {}
         then = [stops,
-                *({"cmd": "set", "name": n, "value": v}
+                *({"cmd": "set", "name": n,
+                   **(v if isinstance(v, dict) else {"value": v})}
                   for n, v in wit.entry.items()),
                 {"cmd": "answers", "results": self.answers(wit),
                  "calls": "!" + self.program, "otherwise": otherwise},
@@ -747,6 +963,8 @@ class Gen:
                      for x in dg["externals"]]
         wit.id = len(self.witnesses)
         wit.cov, wit.ctx = real, ctx
+        wit.trail = [(e["id"], e["outcome"]) for e in events
+                     if e["ev"] == "decision" and e.get("prog") == self.program]
         wit.paras = self.paragraphs(events)
         wit.sites = [(p, site) for p, site, _ in self.arrivals(events)]
         wit.origin = why
@@ -855,7 +1073,7 @@ class Gen:
                 # keep them from it
                 try:
                     told = int(w.entry.get(self.buflen) or 0)
-                except ValueError:
+                except (TypeError, ValueError):
                     told = 0
                 off, size = self.bufmap[src[1]]
                 if told < off + size:
@@ -1371,6 +1589,11 @@ class Gen:
                 f"({r.error or 'more than %d events' % self.max_events}).")
         self.consider(zero, r, "nothing set")
         while time.time() - self.t0 < seconds:
+            if self.solving:
+                self.solving.step()
+                if self.solving.decided():
+                    self.log("every outcome is covered or out of reach")
+                    break
             # each call of a run that went somewhere new, failing
             plain = next((w for w in self.witnesses
                           if not w.varied and not w.step), None)
@@ -1418,6 +1641,11 @@ class Gen:
                 # within 2,000 trials and not within 800.)  That is done
                 # once whatever happens, and again only when it found
                 # something; then that is the end.
+                # Before that: what the solver is at, and what it could
+                # not answer in the time it had.
+                if self.solving and self.solving.step(wait=1.0, again=True):
+                    self.queue = ready
+                    continue
                 now = (len(self.covered), len(self.ctx_covered))
                 gained, self.at_dry = now != self.at_dry, now
                 if self.parked and gained:
@@ -1496,7 +1724,7 @@ class Gen:
                     "inputs": self.describe(w),
                     "entry": w.entry, "results": w.results,
                     "outcomes": sorted(w.cov), "paragraphs": w.paras}) + "\n")
-        only = self.paragraph_only()
+        only, never = self.paragraph_only(), self.impossible()
         names = [p["name"] for p in self.table.paragraphs]
         with open(self.out / "not_reached.jsonl", "w") as f:
             for dec in self.table.decisions:
@@ -1506,6 +1734,8 @@ class Gen:
                     para = dec.get("para")
                     f.write(json.dumps({
                         "decision": dec["id"], "outcome": o,
+                        "impossible": (dec["id"], o) in never,
+                        **self.solver_said((dec["id"], o)),
                         "stmt": dec["stmt"], "line": dec["line"],
                         **({"source": dec["source"]} if "source" in dec else {}),
                         "paragraph": names[para] if para is not None else None,
@@ -1515,7 +1745,9 @@ class Gen:
             for (d, o), how in sorted(self.paragraph_only().items()):
                 dec = self.table.decisions[d]
                 f.write(json.dumps({
-                    "decision": d, "outcome": o, "stmt": dec["stmt"],
+                    "decision": d, "outcome": o,
+                    "impossible": (d, o) in never,
+                    **self.solver_said((d, o)), "stmt": dec["stmt"],
                     "line": dec["line"],
                     **({"source": dec["source"]} if "source" in dec else {}),
                     **how,
@@ -1559,6 +1791,36 @@ class Gen:
         at its start, and that no whole run reaches."""
         return {x: how for x, how in self.local.items()
                 if x not in self.covered}
+
+    def check_model(self):
+        """Every witness retraced by the solver's model of the program,
+        decision by decision: "impossible" is only as good as that."""
+        if self.solving is None or not self.witnesses:
+            return
+        self.model_strays = self.solving.check()
+        n = len(self.witnesses)
+        self.log(f"solver: its model makes the decisions of "
+                 f"{n - self.model_strays} of {n} witnesses exactly"
+                 + (f" (not w{self.solving.strayed:04d})"
+                    if self.model_strays else ""))
+        wrong = [x for x, a in self.solving.answers.items()
+                 if a == "impossible" and x in self.covered]
+        if wrong:
+            self.log(f"solver: WRONG: reached although impossible: {wrong}")
+            self.model_strays += len(wrong)
+
+    def impossible(self):
+        """Outcomes that no input reaches, worked out by solve.py; none
+        when its model did not hold for every witness."""
+        if self.solving is None or self.model_strays != 0:
+            return set()
+        return {x for x, a in self.solving.answers.items()
+                if a == "impossible" and x not in self.covered}
+
+    def solver_said(self, x):
+        """Why the solver has no input for an outcome, for the records"""
+        a = self.solving.answers.get(x) if self.solving else None
+        return {} if a is None else {"solver": a}
 
     def minimal(self):
         """Greedy set cover: the fewest witnesses with all the coverage."""
@@ -1707,12 +1969,27 @@ def report(g: Gen, path):
     named = [p["name"] for p in t.paragraphs if p["name"]]
     chosen = g.minimal()
     local = g.paragraph_only()
+    never = g.impossible()
+    solved = []
+    if g.solving is not None:
+        left = possible - len(g.covered) - len(never)
+        loops = [x for x, a in g.solving.answers.items()
+                 if a == "loops" and x not in g.covered]
+        solved = [f"                   {len(never)} can be reached by no input; "
+                  f"{left} left open" + (
+                      f" ({len(loops)} of them: by none in {solve.LOOPS} "
+                      f"rounds of a loop)" if loops else "")]
+        if g.model_strays:
+            solved = [f"                   what no input reaches is not said: "
+                      f"the solver's model strayed from {g.model_strays} "
+                      f"witnesses"]
     lines = [
         f"program            {g.program}",
         f"paragraphs reached {len(g.paras_covered & set(named))} of {len(named)}",
         f"decision outcomes  {len(g.covered)} of {possible} in whole runs",
         f"                   {len(local)} more only inside a paragraph, with "
         f"values set at its start",
+        *solved,
         f"witnesses          {len(g.witnesses)} found, {len(chosen)} needed "
         f"for the same coverage",
         f"seconds            {time.time() - g.t0:.0f}",
@@ -1746,6 +2023,8 @@ def report(g: Gen, path):
         "paragraphs_reached": len(g.paras_covered & set(named)),
         "outcomes_possible": possible, "outcomes_covered": len(g.covered),
         "outcomes_paragraph_only": len(local),
+        "outcomes_impossible": len(never) if g.solving else None,
+        "model_strays": g.model_strays,
         "witnesses": len(g.witnesses), "witnesses_needed": [w.id for w in chosen],
         "stats": g.stats, "history": g.history,
         "not_reached": [p for p in named if p not in g.paras_covered],
@@ -1813,14 +2092,15 @@ def build(source, includes, where, *, cobc=None, flags=(), program=None):
         text, _ = preprocess(text)
     src = where / f"{program}.cbl"
     src.write_text(text, encoding="latin-1")
+    # (-o without the directory: cobc leaves the suffix of a module away
+    # when there is a dot anywhere in the path it is given)
+    traced = ["-fcobul", "-fcobul-decisions", "-fcobul-code"]
     if cics:
-        compile_(["-m", "-fcobul", "-fcobul-decisions", "-o",
-                  str(where / program), str(src)], program)
-        compile_(["-x", "-fcobul", "-o", str(where / "CICSRUN"),
+        compile_(["-m", *traced, "-o", program, str(src)], program)
+        compile_(["-x", "-fcobul", "-o", "CICSRUN",
                   str(here / "cics" / "CICSRUN.cbl")], "CICSRUN")
         return [str(where / "CICSRUN"), program], program, True
-    compile_(["-x", "-fcobul", "-fcobul-decisions", "-o",
-              str(where / program), str(src)], program)
+    compile_(["-x", *traced, "-o", program, str(src)], program)
     return [str(where / program)], program, False
 
 
@@ -1876,6 +2156,10 @@ def main(argv=None) -> int:
     ap.add_argument("--threads", type=int, default=0,
                     help="runs of the program made at the same time "
                     "(default: the processors less two, at most 8)")
+    ap.add_argument("--solvers", type=int, default=-1,
+                    help="processes that work out inputs from the code "
+                    "beside the search (solve.py; needs the Python module "
+                    "z3-solver); 0: none (default: half of --threads)")
     ap.add_argument("command", nargs=argparse.REMAINDER)
     a = ap.parse_args(argv)
     command = [x for x in a.command if x != "--"]
@@ -1895,6 +2179,8 @@ def main(argv=None) -> int:
         a.buflen = a.buflen or "EIBCALEN"
     if a.threads <= 0:
         a.threads = max(1, min(8, (os.cpu_count() or 2) - 2))
+    if a.solvers < 0:
+        a.solvers = max(1, a.threads // 2)
     where = str(Path(a.dir or Path(command[0]).parent).resolve())
     env = {k: v for k, v in os.environ.items() if not k.startswith("COBUL_")}
     env["COB_LIBRARY_PATH"] = where + (
@@ -1903,7 +2189,8 @@ def main(argv=None) -> int:
     g = Gen(command, where, env, a.program, out, buffer=a.buffer,
             bufsize=a.bufsize, buflen=a.buflen, entry_scalars=a.entry,
             budget=a.budget, seed=a.seed, jobs_per_para=a.jobs,
-            threads=a.threads)
+            threads=a.threads, solvers=a.solvers)
+
     def stop(signum, frame):
         raise KeyboardInterrupt
 
@@ -1923,6 +2210,7 @@ def main(argv=None) -> int:
             g.log("interrupted: writing what was found so far")
         for sig in before:
             signal.signal(sig, signal.SIG_IGN)
+        g.check_model()
         for line in report(g, out / "report.txt"):
             print(line)
         g.save()

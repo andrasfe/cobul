@@ -8,6 +8,7 @@ have to be put together.  READ-PARA also tests a copy it makes of a field
 of the record it reads, and an item that nothing ever sets: that branch
 can be taken inside the paragraph, with the item set, and by no whole run.
 """
+import importlib.util
 import json
 import sys
 
@@ -238,7 +239,8 @@ def test_more_trials_when_nothing_is_left_to_try(tmp_path, capsys, monkeypatch):
     def search(out):
         rc = witgen.main(["--source", str(own_program("WITDEMO")),
                           "--out", str(out), "--bufsize", "9", "--budget", "80",
-                          "--seconds", "120", "--threads", "1"])
+                          "--seconds", "120", "--threads", "1",
+                          "--solvers", "0"])
         assert rc == 0
         return json.loads((out / "report.txt.json").read_text())
 
@@ -261,7 +263,7 @@ def test_checks_in_a_row_that_each_end_the_run(tmp_path):
     a month and a code; then the WRITE can fail.  A run that got past
     the subprogram is fuzzed with the subprogram's answer it had, and
     each call is also simply given other results."""
-    out, rep = from_source(tmp_path, "WITCHAIN")
+    out, rep = from_source(tmp_path, "WITCHAIN", "--solvers", "0")
     assert rep["outcomes_covered"] == rep["outcomes_possible"] == 12
     assert rep["stats"]["by_vary"] > 0
     assert rep["stats"]["real_mismatch"] == 0
@@ -272,3 +274,63 @@ def test_checks_in_a_row_that_each_end_the_run(tmp_path):
     fields = through[0]["inputs"]["calls"][0]["fields"]
     assert fields["WITMI.AMTI"][0] in "+-" and fields["WITMI.AMTI"][1:].isdigit()
     assert through[0]["inputs"]["calls"][1]["fields"]["CHK-RESULT.CHK-SEV"] == "0000"
+
+
+# ------------------------------------------------------- with the solver
+
+z3 = pytest.mark.skipif(
+    importlib.util.find_spec("z3") is None
+    and not (REPO / "_inst" / "python" / "z3").exists(),
+    reason="needs z3-solver")
+
+
+@z3
+def test_the_solver_ends_the_search(tmp_path, capsys):
+    """WITDEMO again: the one outcome no run reaches is worked out to be
+    out of reach, and as all others are covered the search is over."""
+    out, rep = from_source(tmp_path, "WITDEMO", "--bufsize", "9")
+    log = capsys.readouterr().out
+    assert rep["outcomes_covered"] == 29
+    assert rep["outcomes_impossible"] == 1
+    assert rep["model_strays"] == 0
+    assert rep["stats"]["solver_wrong"] == 0
+    assert rep["stats"]["real_mismatch"] == 0
+    assert "every outcome is covered or out of reach" in log
+    assert "1 can be reached by no input; 0 left open" in \
+        (out / "report.txt").read_text()
+    left = [json.loads(line) for n in ("not_reached", "paragraph_only")
+            for line in (out / f"{n}.jsonl").read_text().splitlines()]
+    assert [(x["line"], x["outcome"], x["impossible"], x["solver"])
+            for x in left] == [(117, True, True, "impossible")]
+
+
+@z3
+def test_several_findings_at_once_are_worked_out(tmp_path, monkeypatch):
+    """WITCHAIN: every check has to pass for the WRITE to be reached.
+    With the fuzzing left out altogether, the solver's answers alone
+    cover it, and each of them is a run of the program."""
+    monkeypatch.setattr(witgen.Gen, "job", lambda self, *a: None)
+    monkeypatch.setattr(witgen.Gen, "vary_calls", lambda self, w: None)
+    out, rep = from_source(tmp_path, "WITCHAIN")
+    assert rep["outcomes_covered"] == rep["outcomes_possible"] == 12
+    assert rep["stats"]["by_solver"] > 0
+    assert rep["stats"]["solver_wrong"] == 0
+
+
+@z3
+def test_impossible_is_not_said_when_the_model_strays(tmp_path, monkeypatch):
+    """A witness the model does not retrace means the model is not to be
+    believed about what cannot happen."""
+    monkeypatch.setattr(witgen.solve, "retrace", lambda *a, **k: [])
+    out, rep = from_source(tmp_path, "WITDEMO", "--bufsize", "9")
+    assert rep["model_strays"] > 0
+    assert rep["outcomes_impossible"] == 0
+    assert "strayed" in (out / "report.txt").read_text()
+
+
+def test_without_z3_the_search_is_as_before(tmp_path, capsys, monkeypatch):
+    monkeypatch.setitem(sys.modules, "z3", None)        # import z3 fails
+    out, rep = from_source(tmp_path, "WITCOMM", "--bufsize", "20")
+    assert "pip install z3-solver" in capsys.readouterr().out
+    assert rep["outcomes_covered"] == 6
+    assert rep["outcomes_impossible"] is None

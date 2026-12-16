@@ -8,7 +8,8 @@ rest of the documentation.
 runs of the program that together take as many of its branches as it can
 reach. Each witness is a small file (a **tape**) that replays the run
 exactly, with no CICS, no database and no called programs present. It
-starts from nothing: no seed inputs, no stored tests.
+starts from nothing: no seed inputs, no stored tests. And for branches no
+input reaches it says so, so that you need not look for a test.
 
 ```
 cobul/witgen.py --source app/cbl/COSGN00C.cbl -I app/cpy -I app/cpy-bms --out found
@@ -23,13 +24,14 @@ cobul/witgen.py --source cobul/tests/corpus/carddemo/cbl/COSGN00C.cbl \
     --out /tmp/found
 ```
 
-For that program, CardDemo's sign-on, it prints after three seconds:
+For that program, CardDemo's sign-on, it prints after a second:
 
 ```
 program            COSGN00C
 paragraphs reached 6 of 6
 decision outcomes  20 of 20 in whole runs
                    0 more only inside a paragraph, with values set at its start
+                   0 can be reached by no input; 0 left open
 witnesses          11 found, 10 needed for the same coverage
 ```
 
@@ -44,7 +46,8 @@ The steps, in short:
 4. Use the tapes: `found/wNNNN.tape.jsonl` replays one run each (section 5);
    `found/witnesses.jsonl` says what each one's inputs are.
 5. For what was not covered, read `found/not_reached.jsonl` and
-   `found/paragraph_only.jsonl` (section 6).
+   `found/paragraph_only.jsonl` (section 6). Lines with `"impossible": true`
+   need no test: no input takes that branch.
 
 Contents: [what you need](#1-what-you-need) ·
 [which programs](#2-which-programs-it-works-for) ·
@@ -63,7 +66,7 @@ Contents: [what you need](#1-what-you-need) ·
 | The program's source | one `.cbl` file, fixed format |
 | Its copybooks | the directories they are in, one `-I` each. For a CICS program that includes the BMS map copybooks. The source's own directory is searched without being named |
 | The cobul compiler | `_inst/bin/cobc` of this repository. If it is not there, run `cobul/build.sh` once from the repository's top (a few minutes; needs a C compiler, make, GMP, Berkeley DB, json-c, libxml2, ncurses). A compiler elsewhere: `--cobc PATH` or `COBUL_COBC` |
-| Python | 3.11 or later (run with 3.11 and 3.14). Only the standard library is used |
+| Python | 3.11 or later (run with 3.11 and 3.14). Only the standard library is used, and the module `z3-solver` for what section 8 calls the solver. `cobul/build.sh` puts it into `_inst/python`; or `pip install z3-solver`. Without it witgen says so and works, but covers less and cannot tell what is impossible |
 
 Nothing else: no CICS region, no files, no database. The stock GnuCOBOL
 compiler will not do; the program has to be compiled by this fork, which
@@ -102,6 +105,7 @@ and a small driver, `CICSRUN`, is compiled to enter it the way CICS would.
 | `--out DIR` | | where everything is written |
 | `--seconds N` | 600 | when to stop. The search stops earlier by itself when it has nothing left to try |
 | `--threads N` | processors less two, at most 8 | runs made at the same time |
+| `--solvers N` | half of `--threads` | processes that work out inputs from the code, beside the search. 0: none |
 | `--entry NAME` | for CICS: `EIBCALEN`, `EIBAID` | an item of the main program that is an input. Not needed for CICS programs |
 | `--bufsize N` | 2000 | CICS: how many bytes of the communication area are an input. Make it at least the length of the program's `DFHCOMMAREA` |
 | `--program NAME` | the `PROGRAM-ID` in the source | |
@@ -114,7 +118,8 @@ The compiler flags used are `-std=ibm -Wno-dialect -frelax-syntax-checks -A
 A program that is already compiled can be given instead of `--source`:
 `witgen.py --program NAME --out DIR [--cics] -- COMMAND [ARGS]`, where
 COMMAND runs it and `NAME.cobul.json` is next to COMMAND. It must have been
-compiled with `cobc -fcobul -fcobul-decisions`.
+compiled with `cobc -fcobul -fcobul-decisions -fcobul-code` (without the
+last flag there is no solver).
 
 While it runs it prints one line for each witness that reaches something
 new, and at the end the report (also in `DIR/report.txt`).
@@ -145,7 +150,7 @@ found/
                     "COBUL_TRACE": "<optional: a file for the events>"}},
  "paragraphs": 6, "paragraphs_reached": 6,
  "outcomes_possible": 20, "outcomes_covered": 20,
- "outcomes_paragraph_only": 0,
+ "outcomes_paragraph_only": 0, "outcomes_impossible": 0, "model_strays": 0,
  "witnesses": 11,
  "witnesses_needed": [9, 1, 2, 6, 0, 3, 4, 5, 7, 10],
  "not_reached": [],
@@ -155,6 +160,10 @@ found/
 
 - **`outcomes_possible`** is twice the number of decisions: each `IF`,
   `WHEN`, `UNTIL`, `AT END` and the like can be true or false.
+- **`outcomes_impossible`**: how many outcomes no input reaches (section
+  6). `null` when there was no solver. **`model_strays`**: 0 when the
+  solver's model of the program made the decisions of every witness exactly
+  as the program did; otherwise nothing is called impossible.
 - **`witnesses_needed`** is the smallest set of witnesses (their ids) that
   keeps all the coverage, best first. These are the ones to use as tests;
   the others were kept only as stepping stones.
@@ -207,7 +216,8 @@ One line per witness:
   the run takes. **`paragraphs`**: the paragraphs it enters, in order.
 - **`origin`** says how it was found: the paragraph and calling line that
   was fuzzed, and the comparison that led to it; `w0005 with ...` means an
-  earlier witness with one more change of inputs. **`parents`**: the
+  earlier witness with one more change of inputs; `worked out: IF at line
+  2454 false` came from the solver. **`parents`**: the
   witnesses it was built from.
 - Values are strings with one character for each byte: `"\u0000"` is a
   zero byte. A number is written as COBOL would move it (`"13"`,
@@ -239,14 +249,16 @@ return code. A tape can be edited by hand or written from scratch; see
 ### `not_reached.jsonl` and `paragraph_only.jsonl`
 
 ```json
-{"decision": 8, "outcome": true, "stmt": "WHEN", "line": 171,
- "paragraph": "PROCESS-ENTER-KEY", "paragraph_reached": true}
+{"decision": 83, "outcome": true, "impossible": true, "solver": "impossible",
+ "stmt": "IF", "line": 1960, "paragraph": "1230-EDIT-ALPHANUM-REQD",
+ "paragraph_reached": false}
 ```
 
 One line for each outcome no witness takes. `line` is the line in the
 source (`"source": N` is added when the line is in a copybook: the N-th
 entry of `sources` in `PROG.cobul.json`). `paragraph_reached: false` means
-no run gets to the paragraph at all.
+no run gets to the paragraph at all. `impossible` and `solver` are in both
+files and are explained in section 6.
 
 `paragraph_only.jsonl` is described in section 6.
 
@@ -359,8 +371,8 @@ line numbers.
 *outcomes taken in whole runs + outcomes reached only inside the paragraph
 / outcomes the paragraph has*. `!` marks a paragraph no witness enters.
 
-**Three kinds of result.** Every outcome of every decision ends in one of
-them:
+**What an outcome can be.** Every outcome of every decision ends in one of
+three places:
 
 1. **Taken by a witness** (`outcomes_covered`). A whole run of the real
    program takes it, and the tape replays that run. This is coverage.
@@ -396,11 +408,29 @@ them:
    thing to check in the source is whether anything performs it: dead code
    shows up here.
 
-**What to do with what is not reached.** Give it more time and threads
-only if `history` shows coverage was still growing near the end; the search
-stops by itself when it has run out of things to try. Otherwise read the
-source at `line`: the condition usually depends on something that is not an
-input (section 11).
+**Impossible.** For outcomes of the second and third kind the solver says
+what it found out, in `solver`:
+
+| `solver` | `impossible` | Meaning |
+|---|---|---|
+| `impossible` | `true` | no entry values and no call results make the program do this. It needs no test. Typical: a paragraph nothing performs; a test for a value that an earlier check has already ruled out |
+| `loops` | `false` | none do within 16 rounds of a loop that can go on for any number of them. As good as impossible, usually; not proved |
+| `not followed` | `false` | none do as far as the program could be followed. The log names the statements that could not |
+| `time`, `computations` | `false` | not decided: the question was too hard |
+| `wrong` | `false` | an answer was found and did not work in the program |
+| absent | `false` | not asked: the time was up, or there is no solver |
+
+Take `impossible` with these conditions, which are the solver's picture of
+the world: a command's RESP is between 0 and 128; the communication area is
+not longer than `--bufsize`; a command changes the items it delivers into
+(`INTO`, `RESP` and so on) and no others; a HANDLE label is taken once in a
+run; today's date is today's. Every witness is checked against the model
+(`model_strays`), and if one differs nothing is called impossible.
+
+**What to do with what is not reached.** Nothing, where it is impossible.
+For the rest, give it more time and threads if `history` shows coverage was
+still growing near the end. Otherwise read the source at `line`: the
+condition usually depends on something that is not an input (section 11).
 
 ## 7. CICS programs
 
@@ -444,57 +474,73 @@ map copybooks included. What witgen does with it:
   number.
 
 Coverage of the 17 CardDemo CICS programs, each from its source with the
-command at the top of this page and `--seconds 60`:
+command at the top of this page and `--seconds 60`
+(`COACTUPC`: 300):
 
-| Program | Lines | Paragraphs reached | Outcomes in whole runs | Only inside a paragraph | Tapes needed | Seconds |
-|---|---|---|---|---|---|---|
-| `COACTUPC` | 4,236 | 90 of 101 | 584 of 774 | 49 | 109 | 60 |
-| `COACTVWC` | 941 | 32 of 37 | 135 of 148 | 7 | 42 | 60 |
-| `COADM01C` | 288 | 8 of 8 | 34 of 44 | 9 | 7 | 60 |
-| `COBIL00C` | 572 | 16 of 16 | 57 of 58 | 1 | 17 | 12 |
-| `COCRDLIC` | 1,459 | 36 of 41 | 210 of 228 | 12 | 44 | 60 |
-| `COCRDSLC` | 887 | 30 of 36 | 140 of 156 | 5 | 41 | 52 |
-| `COCRDUPC` | 1,560 | 45 of 47 | 273 of 288 | 14 | 66 | 60 |
-| `COMEN01C` | 308 | 7 of 7 | 45 of 50 | 5 | 8 | 60 |
-| `CORPT00C` | 649 | 10 of 10 | 62 of 70 | 5 | 23 | 60 |
-| `COSGN00C` | 260 | 6 of 6 | 20 of 20 | 0 | 10 | 2 |
-| `COTRN00C` | 699 | 16 of 16 | 134 of 142 | 5 | 24 | 60 |
-| `COTRN01C` | 330 | 9 of 9 | 27 of 28 | 1 | 11 | 8 |
-| `COTRN02C` | 783 | 18 of 18 | 93 of 96 | 3 | 40 | 38 |
-| `COUSR00C` | 695 | 16 of 16 | 132 of 142 | 5 | 24 | 60 |
-| `COUSR01C` | 299 | 9 of 9 | 27 of 28 | 1 | 13 | 3 |
-| `COUSR02C` | 414 | 11 of 11 | 54 of 56 | 1 | 19 | 34 |
-| `COUSR03C` | 359 | 11 of 11 | 37 of 38 | 1 | 13 | 9 |
-| all 17 | | 370 of 399 | 2,064 of 2,366 (87%) | 124 | | |
+| Program | Lines | Paragraphs reached | Outcomes in whole runs | Impossible | Left open | Tapes needed | Seconds |
+|---|---|---|---|---|---|---|---|
+| `COACTUPC` | 4,236 | 95 of 101 | 736 of 774 | 38 | 0 | 138 | 135 |
+| `COACTVWC` | 941 | 32 of 37 | 136 of 148 | 12 | 0 | 41 | 2 |
+| `COADM01C` | 288 | 8 of 8 | 34 of 44 | 10 | 0 | 7 | 1 |
+| `COBIL00C` | 572 | 16 of 16 | 57 of 58 | 1 | 0 | 18 | 2 |
+| `COCRDLIC` | 1,459 | 36 of 41 | 224 of 228 | 0 | 4 | 38 | 60 |
+| `COCRDSLC` | 887 | 30 of 36 | 140 of 156 | 16 | 0 | 41 | 2 |
+| `COCRDUPC` | 1,560 | 45 of 47 | 273 of 288 | 15 | 0 | 60 | 4 |
+| `COMEN01C` | 308 | 7 of 7 | 45 of 50 | 5 | 0 | 8 | 1 |
+| `CORPT00C` | 649 | 10 of 10 | 62 of 70 | 8 | 0 | 23 | 2 |
+| `COSGN00C` | 260 | 6 of 6 | 20 of 20 | 0 | 0 | 10 | 1 |
+| `COTRN00C` | 699 | 16 of 16 | 137 of 142 | 5 | 0 | 26 | 2 |
+| `COTRN01C` | 330 | 9 of 9 | 27 of 28 | 1 | 0 | 11 | 1 |
+| `COTRN02C` | 783 | 18 of 18 | 93 of 96 | 3 | 0 | 40 | 2 |
+| `COUSR00C` | 695 | 16 of 16 | 137 of 142 | 5 | 0 | 27 | 2 |
+| `COUSR01C` | 299 | 9 of 9 | 27 of 28 | 1 | 0 | 13 | 1 |
+| `COUSR02C` | 414 | 11 of 11 | 55 of 56 | 1 | 0 | 18 | 2 |
+| `COUSR03C` | 359 | 11 of 11 | 37 of 38 | 1 | 0 | 15 | 1 |
+| all 17 | | 375 of 399 | 2,240 of 2,366 | 122 | 4 | | 223 |
 
-A search ends before its 60 seconds when it has nothing left to try. No replay
-differed from the run it was found in. `COACTUPC`, the largest, is still
-finding things at 60 seconds: section 8 has it with more time.
+For 16 of them that is everything: each outcome is either covered by a run
+or impossible, and the search ended there by itself. The 4 left open, in
+`COCRDLIC`, are reached by no input within 16 rounds of its loops over
+records. No replay differed from the run it was found in, and none of the
+546 answers of the solver failed in the program.
 
-## 8. How long it takes
+## 8. How it works, and how long it takes
 
-The search works outward from the run with nothing set, so most of the
-coverage comes early and the last few outcomes take most of the time.
+Two things go on at the same time:
+
+- **The search.** Each paragraph is fuzzed where a run enters it; what is
+  found there is traced back to the program's inputs and combined with what
+  was found elsewhere.
+- **The solver.** It has the program's statements as the compiler wrote
+  them down (`PROG.cobul.code.json`), follows all paths at once with the
+  inputs unknown, and so has, for each branch, the condition on the inputs
+  under which it is taken. For branches not covered yet it asks the Z3
+  solver for inputs that meet the condition, or for a proof that there are
+  none. This is what gets "all 25 fields valid but the last".
+
+Whatever either comes up with is run in the real program, and only what
+that run shows counts. When every outcome is covered or impossible, the
+search is over.
 
 | Program | Size | Time | Result |
 |---|---|---|---|
-| `tests/programs/WITDEMO.cbl` | 5 paragraphs, 15 decisions | 4 s | 29 of 30 outcomes |
-| CardDemo `COSGN00C` | 6 paragraphs, 10 decisions | 3 s | 20 of 20 |
-| CardDemo `COACTUPC` | 101 paragraphs, 387 decisions, 4,236 lines | 3 min with 8 threads | 718 of 774; 600 after 1 min |
+| `tests/programs/WITDEMO.cbl` | 5 paragraphs, 15 decisions | 1 s | 29 of 30 outcomes; 1 impossible |
+| CardDemo `COSGN00C` | 6 paragraphs, 10 decisions | 1 s | 20 of 20 |
+| CardDemo `COCRDUPC` | 47 paragraphs, 144 decisions, 1,560 lines | 4 s | 273 of 288; 15 impossible |
+| CardDemo `COACTUPC` | 101 paragraphs, 387 decisions, 4,236 lines | 2 min 15 s | 736 of 774; 38 impossible. 700 after 78 s |
 
-With one thread `COACTUPC` takes about three times as long.
+With `--solvers 0` most of these take the whole time they are given:
+`COACTUPC` then stays at 718, and the menu programs spend a minute looking
+for what is not there.
 
-The search ends before `--seconds` when it has nothing left to try. It gets
-there in two stages. First every place a paragraph is entered is fuzzed
-with 400 trials from up to six runs. When that is used up and time is left,
-it goes again with 2,000 trials (a value that opens a branch may just not
-have come up: a valid menu option in CardDemo's menus comes up within
-2,000 trials and not within 800), and with 10,000 if the 2,000 found
-anything. A small program is through all of it in seconds to a minute; a
-large one uses the time it is given. `--seconds` is never exceeded by more
-than a moment.
+When something is left that the solver cannot decide, the search goes on
+until it has nothing left to try or `--seconds` is up. It gets to the end in
+stages: every place a paragraph is entered is fuzzed with 400 trials from up
+to six runs; then, with time left, with 2,000 trials, and with 10,000 if the
+2,000 found anything. More trials than that have not helped: ten times the
+trials found nothing more in three CardDemo programs.
 
-Each run of the program costs 2 to 3 ms, and a search makes hundreds of
+Each run of the program costs 2 to 3 ms, and a search can make hundreds of
 thousands. `--threads` spreads them over processors.
 
 ## 9. When something goes wrong
@@ -508,6 +554,10 @@ thousands. `--threads` spreads them over processors.
 | `witgen: PROG does a file operation (line N ...)` | the program reads or writes a file | not a program witgen can work on (section 2) |
 | `witgen: the run with nothing set does not end` | the program loops when entered with nothing, or needs more than 50,000 events | check the loop at the paragraph the trace ends in; a program that waits for input it never gets is the usual cause |
 | `real run of wNNNN differs from its copy` in the log, `real_mismatch` above 0 | a replay did not take the outcomes the search saw | should not happen; the witness is still recorded with what the replay took. Report it |
+| `solver: not used: ...` | there is no solver, and why: `z3-solver` is not installed, the program was not compiled with `-fcobul-code`, or the place of an input in it is not known | install it as the line says, or use `--source`. The search itself is not affected |
+| `solver: not followed: line N: ...` | a statement the solver has no model for; what comes after it on that path is left out | nothing. What it says is `impossible` takes that into account |
+| `solver: its model makes the decisions of 91 of 92 witnesses exactly (not wNNNN)` | the model differs from the program somewhere | coverage is not affected, but nothing is called impossible. Report it with the witness |
+| A tape that takes another branch on a later day | the program compares something with today's date | replay it with `COB_CURRENT_DATE="2026/12/16 10:00:00"` set, the day it was made |
 | Coverage far below what the source suggests | inputs the search cannot see | read `not_reached.jsonl` and `paragraph_only.jsonl`; section 11 lists the usual causes. For CICS check `--bufsize` |
 | `the program did not connect; was it compiled with -fcobul?` | only with a COMMAND of your own: it was not compiled by the fork or not with `-fcobul` | compile with `cobc -fcobul -fcobul-decisions`, or use `--source` |
 
@@ -573,14 +623,13 @@ returns `(None, run)` with `run.events`, every event of the run.
 - **Called programs are not run.** A `CALL` is answered with what the
   witness says it returns. What the real subprogram would return for those
   arguments is not checked.
-- **A value has to arrive unchanged to be traced.** The search finds which
-  input a paragraph's value comes from by putting recognisable text in the
-  inputs and looking for it. A value that is computed from an input
-  (multiplied, looked up in a table) is not traced back, and branches on it
-  are found only by chance.
-- **Many conditions at once are hard.** "Every one of 25 fields valid" is
-  approached one field at a time and may not be completed in the time
-  given.
-- **A paragraph no run reaches is not fuzzed.**
+- **The solver has to understand the statement.** `MOVE`, `SET`,
+  `INITIALIZE`, arithmetic, conditions, `STRING`, `INSPECT`, tables,
+  partial fields and the usual functions (`TRIM`, `UPPER-CASE`, `NUMVAL`,
+  `NUMVAL-C`, `INTEGER-OF-DATE` and more) are. `SEARCH`, `UNSTRING` with
+  unknown text, pointers and others are not: the path behind one is left to
+  the search, which finds where a value comes from only when it arrives
+  unchanged.
+- **Loops are followed for 16 rounds** when their end depends on inputs.
 - **One transaction, one program.** `XCTL` and `LINK` are calls like any
   other; the program transferred to is not entered.

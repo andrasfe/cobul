@@ -1933,6 +1933,7 @@ COB_EXPIMP void	cob_cobul_save_status	(cob_file *, cob_field *, const int);
 COB_EXPIMP void	cob_cobul_call_post	(cob_cobul_prog *, const int);
 /* called by the runtime itself */
 COB_EXPIMP void	cob_cobul_terminate	(const int);
+COB_EXPIMP void	cob_cobul_calc		(const int);
 
 COB_EXPIMP void			*cob_external_addr	(const char *, const int);
 COB_EXPIMP unsigned char	*cob_get_pointer	(const void *);

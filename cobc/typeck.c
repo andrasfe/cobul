@@ -6070,6 +6070,9 @@ enum_explain_storage (const enum cb_storage storage)
 
 /* Numerical operation */
 
+static cb_tree	cobul_note_op (cb_tree, const char *, cb_tree, cb_tree,
+				       cb_tree, const int);
+
 static cb_tree
 build_store_option (cb_tree x, cb_tree round_opt)
 {
@@ -6462,8 +6465,17 @@ decimal_assign (cb_tree x, cb_tree d, cb_tree round_opt)
 				   build_store_option (x, round_opt)));
 }
 
+static cb_tree	build_mul_tree (cb_tree, cb_tree, cb_tree);
+
 static cb_tree
 cb_build_mul (cb_tree v, cb_tree n, cb_tree round_opt)
+{
+	return cobul_note_op (build_mul_tree (v, n, round_opt),
+			      "arith", n, v, round_opt, '*');
+}
+
+static cb_tree
+build_mul_tree (cb_tree v, cb_tree n, cb_tree round_opt)
 {
 	cb_tree		opt;
 	struct cb_field	*f;
@@ -6484,8 +6496,17 @@ cb_build_mul (cb_tree v, cb_tree n, cb_tree round_opt)
 	return CB_BUILD_FUNCALL_3 ("cob_mul", v, n, opt);
 }
 
+static cb_tree	build_div_tree (cb_tree, cb_tree, cb_tree);
+
 static cb_tree
 cb_build_div (cb_tree v, cb_tree n, cb_tree round_opt)
+{
+	return cobul_note_op (build_div_tree (v, n, round_opt),
+			      "arith", n, v, round_opt, '/');
+}
+
+static cb_tree
+build_div_tree (cb_tree v, cb_tree n, cb_tree round_opt)
 {
 	cb_tree		opt;
 	struct cb_field	*f;
@@ -6642,7 +6663,17 @@ cb_emit_arithmetic (cb_tree vars, const int op, cb_tree val)
 		}
 		cb_emit_list (vars);
 	} else {
-		cb_emit_list (build_decimal_assign (vars, op, x));
+		cb_tree l = build_decimal_assign (vars, op, x);
+
+		/* cobul: the first call stands for them all */
+		if (l) {
+			cb_tree m;
+			cobul_note_op (CB_VALUE (l), "compute", x, vars, NULL, op);
+			for (m = CB_CHAIN (l); m; m = CB_CHAIN (m)) {
+				cobul_note_op (CB_VALUE (m), "part", NULL, NULL, NULL, 0);
+			}
+		}
+		cb_emit_list (l);
 	}
 }
 
@@ -7585,8 +7616,17 @@ cb_build_optim_sub (cb_tree v, cb_tree n)
 				   cb_build_cast_int (n), cb_int0);
 }
 
+static cb_tree	build_add_tree (cb_tree, cb_tree, cb_tree);
+
 cb_tree
 cb_build_add (cb_tree v, cb_tree n, cb_tree round_opt)
+{
+	return cobul_note_op (build_add_tree (v, n, round_opt),
+			      "arith", n, v, round_opt, '+');
+}
+
+static cb_tree
+build_add_tree (cb_tree v, cb_tree n, cb_tree round_opt)
 {
 	cb_tree		opt;
 	struct cb_field	*f;
@@ -7628,8 +7668,17 @@ cb_build_add (cb_tree v, cb_tree n, cb_tree round_opt)
 	return CB_BUILD_FUNCALL_3 ("cob_add", v, n, opt);
 }
 
+static cb_tree	build_sub_tree (cb_tree, cb_tree, cb_tree);
+
 cb_tree
 cb_build_sub (cb_tree v, cb_tree n, cb_tree round_opt)
+{
+	return cobul_note_op (build_sub_tree (v, n, round_opt),
+			      "arith", n, v, round_opt, '-');
+}
+
+static cb_tree
+build_sub_tree (cb_tree v, cb_tree n, cb_tree round_opt)
 {
 	cb_tree		opt;
 	struct cb_field	*f;
@@ -12425,8 +12474,36 @@ cb_build_move_field (cb_tree src, cb_tree dst)
 	return CB_BUILD_FUNCALL_2 ("cob_move", src, dst);
 }
 
+/* cobul: remember what the source said on the tree that does it */
+static cb_tree
+cobul_note_op (cb_tree x, const char *op, cb_tree from, cb_tree to,
+	       cb_tree opt, const int arith)
+{
+	struct cobul_note	*n;
+
+	if (cb_flag_cobul_code && x && x != cb_error_node && !CB_CONST_P (x)) {
+		n = cobc_parse_malloc (sizeof (struct cobul_note));
+		n->op = op;
+		n->from = from;
+		n->to = to;
+		n->opt = opt;
+		n->arith = arith;
+		CB_TREE (x)->cobul_note = n;
+	}
+	return x;
+}
+
+static cb_tree	build_move_tree (cb_tree, cb_tree);
+
 cb_tree
 cb_build_move (cb_tree src, cb_tree dst)
+{
+	return cobul_note_op (build_move_tree (src, dst),
+			      "move", src, dst, NULL, 0);
+}
+
+static cb_tree
+build_move_tree (cb_tree src, cb_tree dst)
 {
 	struct cb_reference	*src_ref, *dst_ref, *x;
 	cb_tree	chks = NULL;

@@ -870,6 +870,16 @@ static void	output_decision_cond (cb_tree, const int, cb_tree, const char *);
 static void	output_cobul_after_funcall (const struct cb_funcall *);
 static void	output_cobul_before_funcall (const struct cb_funcall *);
 
+/* the decision just added is the one of this tree */
+static void
+cobul_number (cb_tree x, const cb_tree cond)
+{
+	if (cb_flag_cobul && cb_flag_cobul_decisions
+	 && CB_TREE_TAG (cond) != CB_TAG_CONST) {
+		x->cobul_id = cobul_ndecs;
+	}
+}
+
 static void
 output_cobul_c_string (const char *s)
 {
@@ -7883,6 +7893,7 @@ output_perform_until (struct cb_perform *p, cb_tree l)
 	output_prefix ();
 	output ("if (");
 	output_decision_cond (v->until, 0, v->until, "UNTIL");
+	cobul_number (CB_TREE (v), v->until);
 	output (")");
 	output_newline ();
 	output_line ("  break;");
@@ -8367,6 +8378,7 @@ output_if (const struct cb_if *ip)
 		output ("if (");
 		output_decision_cond (ip->test, 0, ip->test,
 				      ip->statement == STMT_IF ? "IF" : "WHEN");
+		cobul_number (CB_TREE (ip), ip->test);
 		output (")");
 		output_newline ();
 		output_block_open ();
@@ -11890,6 +11902,7 @@ output_cobul_handler_decision (const struct cb_statement *stmt)
 	}
 	ref = cobul_ref (CB_TREE (stmt));
 	id = cobul_add_decision (ref, kind);
+	CB_TREE (stmt)->cobul_id = id + 1;
 	output_prefix ();
 	output ("if (cob_cobul_decision (&cobul_p, %d, 0x%08X, \"%s\", ",
 		id, ref, kind);
@@ -12411,6 +12424,662 @@ cobul_json_uses (FILE *fp, const int para)
 	}
 }
 
+/* <program>.cobul.code.json (-fcobul-code): what the statements do, as
+   the source has it and not as the calls that do it, for a tool that
+   has to work out which inputs take a path (cobul/solve.py).  Anything
+   that has no form of its own here is written as the runtime call it
+   is, and the tool decides what to make of it. */
+
+static FILE	*cobul_cf = NULL;
+
+static void	cobul_code_expr (cb_tree);
+static void	cobul_code_stmt (cb_tree);
+
+static void
+cobul_code_list (cb_tree l, const char *key)
+{
+	int	n = 0;
+
+	fprintf (cobul_cf, ",\"%s\":[", key);
+	for (; l && CB_LIST_P (l); l = CB_CHAIN (l)) {
+		if (n++) {
+			fputc (',', cobul_cf);
+		}
+		cobul_code_expr (CB_VALUE (l));
+	}
+	if (l && !CB_LIST_P (l)) {
+		cobul_code_expr (l);
+	}
+	fputc (']', cobul_cf);
+}
+
+static void
+cobul_code_field (const struct cb_field *f)
+{
+	const int	idx = cobul_field_index (f);
+
+	if (idx >= 0) {
+		fprintf (cobul_cf, "{\"f\":%d", idx);
+	} else {
+		/* a temporary of the compiler, or a register */
+		fprintf (cobul_cf, "{\"x\":%d,\"name\":", f->id);
+		cobul_json_text (cobul_cf, f->name);
+		fprintf (cobul_cf, ",\"size\":%d", f->size);
+	}
+}
+
+static void
+cobul_code_expr (cb_tree x)
+{
+	struct cb_literal	*lit;
+
+	if (!x) {
+		fputs ("null", cobul_cf);
+		return;
+	}
+	if (x == cb_space || x == cb_zero || x == cb_high || x == cb_low
+	 || x == cb_quote || x == cb_null || x == cb_true || x == cb_false) {
+		fprintf (cobul_cf, "{\"c\":\"%s\"}",
+			 x == cb_space ? "space" : x == cb_zero ? "zero"
+			 : x == cb_high ? "high" : x == cb_low ? "low"
+			 : x == cb_quote ? "quote" : x == cb_null ? "null"
+			 : x == cb_true ? "true" : "false");
+		return;
+	}
+	switch (CB_TREE_TAG (x)) {
+	case CB_TAG_INTEGER:
+		fprintf (cobul_cf, "{\"i\":%d}", CB_INTEGER (x)->val);
+		break;
+	case CB_TAG_STRING:
+		fputs ("{\"str\":", cobul_cf);
+		cobul_json_string (cobul_cf, CB_STRING (x)->data,
+				   (int)CB_STRING (x)->size);
+		fputc ('}', cobul_cf);
+		break;
+	case CB_TAG_LITERAL:
+		lit = CB_LITERAL (x);
+		if (CB_TREE_CLASS (x) == CB_CLASS_NUMERIC) {
+			fputs ("{\"n\":", cobul_cf);
+			cobul_json_string (cobul_cf, lit->data, (int)lit->size);
+			fprintf (cobul_cf, ",\"scale\":%d,\"sign\":%d%s}",
+				 lit->scale, lit->sign, lit->all ? ",\"all\":1" : "");
+		} else {
+			fputs ("{\"s\":", cobul_cf);
+			cobul_json_string (cobul_cf, lit->data, (int)lit->size);
+			fprintf (cobul_cf, "%s}", lit->all ? ",\"all\":1" : "");
+		}
+		break;
+	case CB_TAG_FIELD:
+		cobul_code_field (CB_FIELD (x));
+		fputc ('}', cobul_cf);
+		break;
+	case CB_TAG_REFERENCE: {
+		const struct cb_reference	*r = CB_REFERENCE (x);
+
+		if (!r->value || !CB_FIELD_P (r->value)) {
+			if (r->value) {
+				cobul_code_expr (r->value);
+			} else {
+				fputs ("null", cobul_cf);
+			}
+			break;
+		}
+		cobul_code_field (CB_FIELD (r->value));
+		if (r->subs) {
+			/* the innermost table first */
+			cobul_code_list (r->subs, "subs");
+		}
+		if (r->offset) {
+			fputs (",\"off\":", cobul_cf);
+			cobul_code_expr (r->offset);
+		}
+		if (r->length) {
+			fputs (",\"len\":", cobul_cf);
+			cobul_code_expr (r->length);
+		}
+		if (r->flag_all) {
+			fputs (",\"all\":1", cobul_cf);
+		}
+		fputc ('}', cobul_cf);
+		break;
+	}
+	case CB_TAG_CAST:
+		fprintf (cobul_cf, "{\"cast\":%d,\"v\":", (int)CB_CAST (x)->cast_type);
+		cobul_code_expr (CB_CAST (x)->val);
+		fputc ('}', cobul_cf);
+		break;
+	case CB_TAG_BINARY_OP:
+		fprintf (cobul_cf, "{\"b\":\"%c\",\"l\":", (int)CB_BINARY_OP (x)->op);
+		cobul_code_expr (CB_BINARY_OP (x)->x);
+		fputs (",\"r\":", cobul_cf);
+		cobul_code_expr (CB_BINARY_OP (x)->y);
+		fputc ('}', cobul_cf);
+		break;
+	case CB_TAG_INTRINSIC: {
+		const struct cb_intrinsic	*ip = CB_INTRINSIC (x);
+
+		fputs ("{\"fn\":", cobul_cf);
+		cobul_json_text (cobul_cf, ip->intr_tab ? ip->intr_tab->name : "?");
+		cobul_code_list (ip->args, "args");
+		if (ip->offset) {
+			fputs (",\"off\":", cobul_cf);
+			cobul_code_expr (ip->offset);
+		}
+		if (ip->length) {
+			fputs (",\"len\":", cobul_cf);
+			cobul_code_expr (ip->length);
+		}
+		fputc ('}', cobul_cf);
+		break;
+	}
+	case CB_TAG_FUNCALL: {
+		const struct cb_funcall	*p = CB_FUNCALL (x);
+		int	i;
+
+		fputs ("{\"do\":", cobul_cf);
+		cobul_json_text (cobul_cf, p->name);
+		fputs (",\"args\":[", cobul_cf);
+		for (i = 0; i < p->argc; i++) {
+			if (i) {
+				fputc (',', cobul_cf);
+			}
+			cobul_code_expr (p->argv[i]);
+		}
+		fputs ("]}", cobul_cf);
+		break;
+	}
+	case CB_TAG_LIST:
+		fputs ("{\"list\":1", cobul_cf);
+		cobul_code_list (x, "v");
+		fputc ('}', cobul_cf);
+		break;
+	default:
+		fprintf (cobul_cf, "{\"tag\":%d}", (int)CB_TREE_TAG (x));
+		break;
+	}
+}
+
+/* A condition.  The parts are numbered as output_cond_cobul does. */
+static void
+cobul_code_cond (cb_tree x)
+{
+	if (!x) {
+		fputs ("null", cobul_cf);
+		return;
+	}
+	if (CB_TREE_TAG (x) == CB_TAG_BINARY_OP) {
+		const struct cb_binary_op	*p = CB_BINARY_OP (x);
+		cb_tree				left;
+
+		switch (p->op) {
+		case '!':
+			fputs ("{\"not\":", cobul_cf);
+			cobul_code_cond (p->x);
+			fputc ('}', cobul_cf);
+			return;
+		case '&':
+		case '|':
+			fprintf (cobul_cf, "{\"%s\":[", p->op == '&' ? "and" : "or");
+			cobul_code_cond (p->x);
+			fputc (',', cobul_cf);
+			cobul_code_cond (p->y);
+			fputs ("]}", cobul_cf);
+			return;
+		default:
+			left = cb_cobul_cond_left (x);
+			fprintf (cobul_cf, "{\"cmp\":\"%s\",\"l\":", cobul_op_name (p->op));
+			cobul_code_expr (left ? left : p->x);
+			fputs (",\"r\":", cobul_cf);
+			cobul_code_expr (p->y);
+			if (CB_TREE_TAG (p->x) == CB_TAG_FUNCALL) {
+				/* what compares them: not all of them see
+				   the same in a number that is no number */
+				fputs (",\"via\":", cobul_cf);
+				cobul_json_text (cobul_cf, CB_FUNCALL (p->x)->name);
+			}
+			fputc ('}', cobul_cf);
+			return;
+		}
+	}
+	if (CB_TREE_TAG (x) == CB_TAG_CONST) {
+		fputs (x == cb_false ? "false" : "true", cobul_cf);
+		return;
+	}
+	fputs ("{\"test\":", cobul_cf);
+	cobul_code_expr (x);
+	fputc ('}', cobul_cf);
+}
+
+/* the statements of x, as an array */
+static int	cobul_code_n = 0;
+
+static void
+cobul_code_next (void)
+{
+	if (cobul_code_n++) {
+		fputc (',', cobul_cf);
+	}
+	fputc ('\n', cobul_cf);
+}
+
+static void
+cobul_code_body (cb_tree x)
+{
+	const int	n = cobul_code_n;
+
+	fputc ('[', cobul_cf);
+	cobul_code_n = 0;
+	if (x) {
+		cobul_code_stmt (x);
+	}
+	cobul_code_n = n;
+	fputc (']', cobul_cf);
+}
+
+static void
+cobul_code_label (cb_tree x)
+{
+	x = x ? cb_try_ref (x) : NULL;
+	if (x && x != cb_error_node && CB_LABEL_P (x)) {
+		fprintf (cobul_cf, "%d", CB_LABEL (x)->id);
+	} else {
+		fputs ("null", cobul_cf);
+	}
+}
+
+static void
+cobul_code_perform (const struct cb_perform *p)
+{
+	cb_tree	l;
+	int	n = 0;
+
+	if (p->perform_type == CB_PERFORM_EXIT) {
+		fprintf (cobul_cf, "{\"ret\":%d}", CB_LABEL (p->data)->id);
+		return;
+	}
+	fprintf (cobul_cf, "{\"perform\":\"%s\"",
+		 p->perform_type == CB_PERFORM_ONCE ? "once"
+		 : p->perform_type == CB_PERFORM_TIMES ? "times"
+		 : p->perform_type == CB_PERFORM_UNTIL ? "until" : "forever");
+	if (p->body && CB_PAIR_P (p->body)) {
+		const cb_tree	from = cb_ref (CB_PAIR_X (p->body));
+		const cb_tree	thru = cb_ref (CB_PAIR_Y (p->body));
+
+		fprintf (cobul_cf, ",\"from\":%d,\"thru\":%d", CB_LABEL (from)->id,
+			 thru && CB_LABEL_P (thru) ? CB_LABEL (thru)->id
+			 : CB_LABEL (from)->id);
+	} else {
+		fputs (",\"body\":", cobul_cf);
+		cobul_code_body (p->body);
+	}
+	if (p->perform_type == CB_PERFORM_TIMES) {
+		fputs (",\"times\":", cobul_cf);
+		cobul_code_expr (p->data);
+	}
+	if (p->perform_type == CB_PERFORM_UNTIL) {
+		fprintf (cobul_cf, ",\"after\":%s,\"varying\":[",
+			 p->test == CB_AFTER ? "true" : "false");
+		for (l = p->varying; l; l = CB_CHAIN (l)) {
+			const struct cb_perform_varying *v
+				= CB_PERFORM_VARYING (CB_VALUE (l));
+
+			fprintf (cobul_cf, "%s{\"id\":%d", n++ ? "," : "",
+				 v->common.cobul_id - 1);
+			if (v->name) {
+				fputs (",\"name\":", cobul_cf);
+				cobul_code_expr (v->name);
+				fputs (",\"init\":", cobul_cf);
+				cobul_code_expr (v->from);
+			}
+			fputs (",\"until\":", cobul_cf);
+			cobul_code_cond (v->until);
+			if (v->step) {
+				fputs (",\"step\":", cobul_cf);
+				cobul_code_body (v->step);
+			}
+			fputc ('}', cobul_cf);
+		}
+		fputc (']', cobul_cf);
+	}
+	if (p->cycle_label) {
+		fputs (",\"cycle\":", cobul_cf);
+		cobul_code_label (p->cycle_label);
+	}
+	if (p->exit_label) {
+		fputs (",\"exit\":", cobul_cf);
+		cobul_code_label (p->exit_label);
+	}
+	fputc ('}', cobul_cf);
+}
+
+static void
+cobul_code_call (const struct cb_call *p)
+{
+	cb_tree	l;
+	int	n = 0;
+
+	fputs ("{\"call\":", cobul_cf);
+	cobul_code_expr (p->name);
+	fputs (",\"args\":[", cobul_cf);
+	for (l = p->args; l; l = CB_CHAIN (l)) {
+		fprintf (cobul_cf, "%s{\"by\":\"%s\",\"v\":", n++ ? "," : "",
+			 CB_PURPOSE_INT (l) == CB_CALL_BY_REFERENCE ? "reference"
+			 : CB_PURPOSE_INT (l) == CB_CALL_BY_CONTENT ? "content"
+			 : "value");
+		cobul_code_expr (CB_VALUE (l));
+		fputc ('}', cobul_cf);
+	}
+	fputc (']', cobul_cf);
+	if (p->call_returning) {
+		fputs (",\"returning\":", cobul_cf);
+		cobul_code_expr (p->call_returning);
+	}
+	if (p->stmt1) {
+		fputs (",\"on\":", cobul_cf);
+		cobul_code_body (p->stmt1);
+	}
+	if (p->stmt2) {
+		fputs (",\"not_on\":", cobul_cf);
+		cobul_code_body (p->stmt2);
+	}
+	fputc ('}', cobul_cf);
+}
+
+static void
+cobul_code_stmt (cb_tree x)
+{
+	const struct cobul_note	*note = x->cobul_note;
+	cb_tree			l;
+
+	if (note) {
+		if (!strcmp (note->op, "part")) {
+			return;			/* of a COMPUTE already written */
+		}
+		cobul_code_next ();
+		fprintf (cobul_cf, "{\"op\":\"%s\",\"from\":", note->op);
+		cobul_code_expr (note->from);
+		if (note->to && CB_LIST_P (note->to)) {
+			cobul_code_list (note->to, "to");
+			fputs (",\"opts\":[", cobul_cf);
+			for (l = note->to; l; l = CB_CHAIN (l)) {
+				if (l != note->to) {
+					fputc (',', cobul_cf);
+				}
+				cobul_code_expr (CB_PURPOSE (l));
+			}
+			fputc (']', cobul_cf);
+		} else {
+			fputs (",\"to\":[", cobul_cf);
+			cobul_code_expr (note->to);
+			fputs ("],\"opts\":[", cobul_cf);
+			cobul_code_expr (note->opt == cb_high ? NULL : note->opt);
+			fputc (']', cobul_cf);
+		}
+		if (note->arith) {
+			fprintf (cobul_cf, ",\"arith\":\"%c\"", note->arith);
+		}
+		fputc ('}', cobul_cf);
+		return;
+	}
+	switch (CB_TREE_TAG (x)) {
+	case CB_TAG_LIST:
+		for (; x; x = CB_CHAIN (x)) {
+			if (CB_VALUE (x)) {
+				cobul_code_stmt (CB_VALUE (x));
+			}
+		}
+		break;
+	case CB_TAG_STATEMENT: {
+		const struct cb_statement	*p = CB_STATEMENT (x);
+
+		cobul_code_next ();
+		fprintf (cobul_cf, "{\"line\":%d", x->source_line);
+		if (cobul_source (x->source_file)) {
+			fprintf (cobul_cf, ",\"source\":%d",
+				 cobul_source (x->source_file));
+		}
+		fputs (",\"stmt\":", cobul_cf);
+		cobul_json_text (cobul_cf, cb_statement_name[p->statement]);
+		if (p->file) {
+			fputs (",\"file\":1", cobul_cf);
+		}
+		fputs (",\"body\":", cobul_cf);
+		cobul_code_body (p->body);
+		if (p->ex_handler || p->not_ex_handler) {
+			fprintf (cobul_cf, ",\"id\":%d,\"handler\":%d,\"on\":",
+				 x->cobul_id - 1, (int)p->handler_type);
+			cobul_code_body (p->ex_handler);
+			fputs (",\"not_on\":", cobul_cf);
+			cobul_code_body (p->not_ex_handler);
+		}
+		fputc ('}', cobul_cf);
+		break;
+	}
+	case CB_TAG_LABEL: {
+		const struct cb_label	*lp = CB_LABEL (x);
+
+		if (lp->flag_skip_label) {
+			break;
+		}
+		cobul_code_next ();
+		fprintf (cobul_cf, "{\"label\":%d,\"para\":%d", lp->id,
+			 cobul_para_of (lp));
+		if (lp->flag_entry) {
+			fputs (",\"entry\":true", cobul_cf);
+		}
+		if (lp->flag_declaratives) {
+			fputs (",\"declarative\":true", cobul_cf);
+		}
+		fputc ('}', cobul_cf);
+		break;
+	}
+	case CB_TAG_IF: {
+		const struct cb_if	*p = CB_IF (x);
+
+		if (!p->stmt1 && !p->stmt2) {
+			break;
+		}
+		cobul_code_next ();
+		fprintf (cobul_cf, "{\"if\":");
+		cobul_code_cond (p->test);
+		fprintf (cobul_cf, ",\"id\":%d,\"then\":", x->cobul_id - 1);
+		cobul_code_body (p->stmt1);
+		fputs (",\"else\":", cobul_cf);
+		cobul_code_body (p->stmt2);
+		fputc ('}', cobul_cf);
+		break;
+	}
+	case CB_TAG_PERFORM:
+		cobul_code_next ();
+		cobul_code_perform (CB_PERFORM (x));
+		break;
+	case CB_TAG_GOTO: {
+		const struct cb_goto	*p = CB_GOTO (x);
+
+		cobul_code_next ();
+		if (p->depending) {
+			fputs ("{\"goto\":[", cobul_cf);
+			for (l = p->target; l; l = CB_CHAIN (l)) {
+				if (l != p->target) {
+					fputc (',', cobul_cf);
+				}
+				cobul_code_label (CB_VALUE (l));
+			}
+			fputs ("],\"on\":", cobul_cf);
+			cobul_code_expr (p->depending);
+			fputc ('}', cobul_cf);
+		} else if (!p->target || p->target == cb_int1) {
+			fprintf (cobul_cf, "{\"leave\":\"%s\"}",
+				 p->target ? "goback" : "exit program");
+		} else {
+			fputs ("{\"goto\":[", cobul_cf);
+			cobul_code_label (p->target);
+			fputs ("]}", cobul_cf);
+		}
+		break;
+	}
+	case CB_TAG_CALL:
+		cobul_code_next ();
+		cobul_code_call (CB_CALL (x));
+		break;
+	case CB_TAG_INITIALIZE: {
+		const struct cb_initialize	*p = CB_INITIALIZE (x);
+
+		cobul_code_next ();
+		fputs ("{\"init\":", cobul_cf);
+		cobul_code_expr (p->var);
+		fputs (",\"value\":", cobul_cf);
+		cobul_code_expr (p->val);
+		fputs (",\"rep\":", cobul_cf);
+		cobul_code_expr (p->rep);
+		fprintf (cobul_cf, ",\"default\":%d,\"no_filler\":%d}",
+			 p->flag_default, p->flag_no_filler_init);
+		break;
+	}
+	case CB_TAG_ASSIGN:
+		cobul_code_next ();
+		fputs ("{\"op\":\"assign\",\"from\":", cobul_cf);
+		cobul_code_expr (CB_ASSIGN (x)->val);
+		fputs (",\"to\":[", cobul_cf);
+		cobul_code_expr (CB_ASSIGN (x)->var);
+		fputs ("]}", cobul_cf);
+		break;
+	case CB_TAG_FUNCALL:
+		cobul_code_next ();
+		cobul_code_expr (x);
+		break;
+	case CB_TAG_REFERENCE:
+		if (CB_REFERENCE (x)->value) {
+			cobul_code_stmt (CB_REFERENCE (x)->value);
+		}
+		break;
+	case CB_TAG_DIRECT: {
+		/* the jumps of EVALUATE to its end, written as C */
+		const char	*c = (const char *)CB_DIRECT (x)->line;
+		int		id;
+
+		if (!CB_DIRECT (x)->flag_is_direct) {
+			break;			/* a comment */
+		}
+		cobul_code_next ();
+		if (sscanf (c, "goto " CB_PREFIX_LABEL "%d;", &id) == 1) {
+			fprintf (cobul_cf, "{\"goto\":[%d]}", id);
+		} else if (sscanf (c, CB_PREFIX_LABEL "%d:", &id) == 1) {
+			fprintf (cobul_cf, "{\"label\":%d,\"para\":-1}", id);
+		} else {
+			fputs ("{\"unknown\":", cobul_cf);
+			cobul_json_text (cobul_cf, c);
+			fputc ('}', cobul_cf);
+		}
+		break;
+	}
+	case CB_TAG_CONTINUE:
+	case CB_TAG_DEBUG:
+	case CB_TAG_DEBUG_CALL:
+		break;
+	default:
+		cobul_code_next ();
+		fprintf (cobul_cf, "{\"unknown\":%d}", (int)CB_TREE_TAG (x));
+		break;
+	}
+}
+
+/* [type, digits, scale, flags, picture] as the runtime has them in a
+   cob_field_attr (output_attr decides them the same way) */
+static void
+cobul_code_attr (struct cb_field *f)
+{
+	const cb_tree	x = cb_build_field_reference (f, NULL);
+	int		type = cb_tree_type (x, f);
+	cob_u32_t	flags = 0;
+	int		i;
+
+	if (type == COB_TYPE_GROUP || type == COB_TYPE_ALPHANUMERIC || !f->pic) {
+		fprintf (cobul_cf, "[%d,0,0,%u]", type,
+			 f->flag_justified ? COB_FLAG_JUSTIFIED : 0U);
+		return;
+	}
+	if (f->pic->have_sign) {
+		flags |= COB_FLAG_HAVE_SIGN;
+		if (f->flag_sign_separate) {
+			flags |= COB_FLAG_SIGN_SEPARATE;
+		}
+		if (f->flag_sign_leading) {
+			flags |= COB_FLAG_SIGN_LEADING;
+		}
+	}
+	if (f->flag_blank_zero) {
+		flags |= COB_FLAG_BLANK_ZERO;
+	}
+	if (f->flag_justified) {
+		flags |= COB_FLAG_JUSTIFIED;
+	}
+	if (f->flag_binary_swap) {
+		flags |= COB_FLAG_BINARY_SWAP;
+	}
+	if (f->flag_real_binary) {
+		flags |= COB_FLAG_REAL_BINARY;
+	}
+	if (cb_binary_truncate && f->usage == CB_USAGE_BINARY
+	 && !f->flag_real_binary) {
+		flags |= COB_FLAG_BINARY_TRUNC;
+	}
+	if (type == COB_TYPE_NUMERIC_BINARY && f->usage == CB_USAGE_INDEX) {
+		flags |= COB_FLAG_REAL_BINARY;
+		type = COB_TYPE_NUMERIC_COMP5;
+	} else
+	if (type == COB_TYPE_NUMERIC_BINARY
+	 && (f->flag_binary_swap || f->flag_real_binary)
+	 && (f->flag_indexed_by || f->index_type || f->flag_internal_register)) {
+		type = COB_TYPE_NUMERIC_COMP5;
+	}
+	if (f->usage == CB_USAGE_COMP_6) {
+		flags |= COB_FLAG_NO_SIGN_NIBBLE;
+	}
+	fprintf (cobul_cf, "[%d,%d,%d,%u", type, f->pic->digits, f->pic->scale,
+		 flags);
+	if (f->pic->str && f->pic->lenstr) {
+		fputs (",[", cobul_cf);
+		for (i = 0; i < f->pic->lenstr && f->pic->str[i].symbol; i++) {
+			fprintf (cobul_cf, "%s[%d,%d]", i ? "," : "",
+				 (int)f->pic->str[i].symbol,
+				 f->pic->str[i].times_repeated);
+		}
+		fputc (']', cobul_cf);
+	}
+	fputc (']', cobul_cf);
+}
+
+static void
+cobul_write_code (struct cb_program *prog, const char *path)
+{
+	int	i;
+
+	cobul_cf = fopen (path, "w");
+	if (!cobul_cf) {
+		cobc_err_msg (_("cannot write '%s'"), path);
+		return;
+	}
+	fputs ("{\"cobul_code\":1,\"program\":", cobul_cf);
+	cobul_json_text (cobul_cf, prog->orig_program_id);
+	fprintf (cobul_cf, ",\"binary_truncate\":%d,\"perform_osvs\":%d",
+		 cb_binary_truncate ? 1 : 0,
+		 cb_perform_osvs && prog->prog_type == COB_MODULE_TYPE_PROGRAM);
+	fputs (",\n\"attrs\":[", cobul_cf);
+	for (i = 0; i < cobul_nflds; i++) {
+		if (i) {
+			fputc (',', cobul_cf);
+		}
+		cobul_code_attr (cobul_flds[i].f);
+	}
+	fputs ("],\n\"code\":", cobul_cf);
+	cobul_code_n = 0;
+	cobul_code_body (prog->exec_list);
+	fputs ("}\n", cobul_cf);
+	fclose (cobul_cf);
+	cobul_cf = NULL;
+}
+
 /* <program>.cobul.json: the field table of SPEC.md 6.1, and the
    paragraphs */
 static void
@@ -12731,6 +13400,13 @@ output_cobul_tables (struct cb_program *prog, cb_tree parameter_list)
 	output_target = savetarget;
 
 	cobul_write_json (prog, path);
+	if (cb_flag_cobul_code && cb_flag_cobul_decisions) {
+		char	code[COB_MEDIUM_BUFF];
+
+		snprintf (code, (size_t)COB_MEDIUM_MAX, "%s%c%s.cobul.code.json",
+			  cobc_cobul_dir (), SLASH_CHAR, prog->orig_program_id);
+		cobul_write_code (prog, code);
+	}
 }
 
 /* external operations: runtime function -> hook */

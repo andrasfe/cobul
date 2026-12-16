@@ -25,6 +25,7 @@ all it asks for.
 | Paragraph fuzzer (`parafuzz.py`), beyond the spec | done |
 | The tape: results of outbound calls from a file, beyond the spec | done |
 | Witness generator (`witgen.py`), beyond the spec | done |
+| Solver (`solve.py`): inputs worked out from the code, beyond the spec | done |
 
 ## Build
 
@@ -36,6 +37,9 @@ Needs a C compiler, make, GMP, Berkeley DB, json-c, libxml2 and ncurses
 (Homebrew: `gmp berkeley-db json-c`). No autotools, bison or help2man: the
 tree carries GnuCOBOL's generated files, and the script touches them so that
 make does not try to regenerate them after a git checkout.
+
+It also installs the Z3 solver's Python module from PyPI, into
+`_inst/python`, for `solve.py` (`--no-z3` leaves that out).
 
 ## Use
 
@@ -431,6 +435,30 @@ cobc -x -fcobul -fcobul-decisions ... PROG.cbl
 - The condition's own code is unchanged: each comparison is passed through a
   runtime function that notes its result and returns it.
 
+### What the statements do (`-fcobul-code`)
+
+With `-fcobul-decisions -fcobul-code` the compiler also writes
+`PROG.cobul.code.json`: the procedure division as a tree, for a tool that has
+to reason about it (`solve.py`, below). The compiled program is the same.
+
+- `code` is a list of labels (`{"label": 4, "para": 0}`), ends of `PERFORM`
+  ranges (`{"ret": 4}`) and statements: `{"line": 883, "stmt": "MOVE",
+  "body": [...]}`. Inside: `{"op": "move", "from": ..., "to": [...]}`,
+  `{"op": "compute"|"arith", ...}`, `{"if": condition, "id": decision, "then":
+  [...], "else": [...]}`, `{"perform": "once"|"until"|"times"|"forever",
+  ...}`, `{"goto": [label]}`, `{"leave": "goback"}`, `{"call": ...}`,
+  `{"init": ...}`. What has no form of its own is the call of the runtime
+  that it is: `{"do": "cob_string_append", "args": [...]}`. `EVALUATE` is the
+  row of `if`s and jumps it is compiled to.
+- A `MOVE` or an arithmetic statement is what the source says, not what the
+  compiler makes of it (a `memcpy`, a byte store).
+- Operands: `{"f": 12}` is field 12 of the field table, with `subs` (innermost
+  first), `off` and `len`; `{"n": "100", "scale": 0}` and `{"s": "text"}` are
+  literals, `{"c": "space"}` a figurative constant, `{"fn": "TRIM", "args":
+  [...]}` a function, `{"b": "+", "l": ..., "r": ...}` an operation.
+- `attrs` has each field's type, digits, scale, flags and picture as the
+  runtime has them in a `cob_field_attr`.
+
 ## Stage 5: CICS
 
 ```
@@ -714,6 +742,46 @@ from 3 to 2 is kept as a step towards the branch for 0.
   one stopped run, are made by N threads. Results are looked at in the order
   the runs were asked for. Timings are below.
 
+**The solver** (`solve.py`). Beside the search, in `--solvers N` processes,
+inputs are worked out for outcomes that are not covered yet. The search is
+good at reaching most branches quickly and bad at two things: a branch that
+needs twenty conditions at once, and noticing that a branch cannot be
+reached. Those are what this is for.
+
+- **All paths at once.** `solve.py` runs the statements the compiler wrote
+  down (`-fcobul-code`) itself, with every input byte unknown: entry values,
+  communication area, and what each call may set. At an `IF` that depends on
+  an input both sides are run; where they meet again, a byte that differs is
+  "this if the condition held, else that". So a program is gone through
+  once, however many paths it has, and every decision, at each place it is
+  reached from, ends as a condition on the input bytes. For `COACTUPC` that
+  is 4,810 statements and 5,485 input bytes, in half a second.
+- **A question is one condition**: the path gets there and the decision goes
+  this way. Z3 gives bytes that satisfy it, or says there are none. Most
+  take 1 to 10 seconds in `COACTUPC`, and a fraction of one in the others.
+- **The runtime computes what there is no formula for.** `NUMVAL-C`, a
+  `MOVE` to an edited item or a `STRING` with a trimmed text are functions of
+  libcob, called from Python (`calc.py`, through `cob_cobul_calc`). Z3 is
+  told some of their results, proposes inputs, and is told the true result
+  when it assumed another, until both agree. Plain digits, dates,
+  `DIVIDE ... REMAINDER`, `TRIM`, `INSPECT` and the like have formulas.
+- **An answer is a proposal.** The program is run with it like with any
+  other candidate, and only what that run shows counts. In the 17 CardDemo
+  programs all 546 answers held.
+- **"Impossible" is checked too.** With known inputs the same code retraces
+  a run. At the end every witness is retraced, and unless the model makes
+  each one's decisions in the same order as the program did, nothing is
+  called impossible. Paths that could not be followed, and loops after 16
+  rounds, are kept account of: if one could lead to the outcome, it is not
+  called impossible either.
+- **When all outcomes are covered or impossible the search ends.** For most
+  CardDemo programs that is after one or two seconds.
+
+The model has the COBOL rules from three places: control flow and statements
+from the compiler, arithmetic and conversions of known values from the
+runtime, and formulas for unknown ones in `terms.py`, where each operation is
+written twice (to compute and for Z3) and `test_solve.py` compares the two.
+
 **Outcomes reached only inside a paragraph.** Some outcomes the fuzzing
 reaches with values set at the paragraph's start, and no whole run reaches
 them: the value is not an input (a switch nothing sets, a message an earlier
@@ -731,49 +799,65 @@ that the program gets there.
 
 `COACTUPC` is the account update screen: 4,236 lines, 101 paragraphs, 387
 decisions, `EXEC CICS` commands and a `CALL` of the date routine `CSUTLDTC`.
-One search, from nothing, with the default settings and `--seconds 420` (8
-workers):
+One search, from nothing, with the default settings (8 workers, 4 solver
+processes):
 
 | | |
 |---|---|
-| decision outcomes taken in whole runs | 718 of 774 (93%) |
-| decisions taken both ways | 342 of 387 |
+| decision outcomes taken in whole runs | 736 of 774 |
+| that no input reaches | 38, the rest |
 | paragraphs reached | 95 of 101 |
-| outcomes reached only inside a paragraph | 37 more |
-| witnesses | 910 kept while searching, 178 needed for that coverage |
-| real runs that differed from the copy they were found in | 0 of 910 |
-| time | 441 outcomes after 6 s, 584 after 1 min, 700 after 2 min, 718 after 2 min 41 s; nothing new in the 4 min after |
-| work | 506,800 fuzz trials, 35,920 runs to trace inputs, 154,439 runs to combine |
+| witnesses | 610 kept while searching, 138 needed for that coverage |
+| real runs that differed from the copy they were found in | 0 of 610 |
+| witnesses the solver's model retraces exactly | 610 of 610 |
+| time | 500 outcomes after 8 s, 600 after 23 s, 700 after 78 s, 736 after 2 min 4 s; ended by itself after 2 min 15 s |
+| work | 46,000 fuzz trials, 28,330 runs to trace inputs, 86,676 runs to combine, 103 questions to the solver |
 
-458 of the outcomes came from lifting one local finding, 172 from combining
-them, 88 from giving a call another result. The 178 tapes are in
-`tests/corpus/witnesses/COACTUPC_witgen/` with the report and the 37
-paragraph-only findings, and `test_witgen_corpus.py` plays the tapes back and
-tries the findings again.
+384 of the outcomes came from lifting one local finding, 149 from combining
+them, 152 from the solver, 51 from giving a call another result. The 138 tapes
+are in `tests/corpus/witnesses/COACTUPC_witgen/` with the report and the
+paragraph-only findings. `test_witgen_corpus.py` plays them back, has the
+model retrace them, and has the solver rule out the other 38 again.
 
-What is not reached, 19 outcomes:
+What the solver added. The same search without it (`--solvers 0`) ends at 718
+after nine minutes, and ten times the trials from four times as many runs, 20
+minutes of them, find nothing more:
+
+| | `COACTUPC` | `COCRDLIC` | `COCRDUPC` |
+|---|---|---|---|
+| search alone | 718 of 774 in 551 s | 214 of 228 in 10 min | 273 of 288 in 88 s |
+| search alone, ten times the trials | 718 in 20 min | 207 in 10 min | 273 in 10 min |
+| with the solver | 736 in 135 s; the rest impossible | 224 in 60 s; 4 open | 273 in 4 s; the rest impossible |
+
+The 18 it added are runs with every one of about 25 fields valid and then
+one thing more (the cursor on the first blank field after the state and zip
+code, a confirmed update that fails), and dates of birth in the future.
+
+The 38 that are impossible:
 
 - **14 are in two paragraphs nothing performs** (`1230-EDIT-ALPHANUM-REQD`,
-  `1240-EDIT-ALPHANUM-OPT`). No run arrives there, so there is nowhere to
-  fuzz them from. The other four paragraphs not reached are exits after the
-  program has returned.
-- **3 are in the date-of-birth check**, which compares with `FUNCTION
-  CURRENT-DATE`.
-- **1 is `IF INPUT-ERROR` false**: a run with every one of about 25 fields
-  valid.
-- **1 is in the abend routine**: `IF ABEND-MSG EQUAL LOW-VALUES` true.
+  `1240-EDIT-ALPHANUM-OPT`).
+- **The others are tests whose answer is settled before they are made.** For
+  instance: `IF DID-NOT-FIND-ACCT-IN-ACCTDAT` (line 3627) and `IF
+  DID-NOT-FIND-CUST-IN-CUSTDAT` (3636) are never true, because the statements
+  that would set those messages are commented out (3719, 3769); `IF
+  DATA-WAS-CHANGED-BEFORE-UPDATE` (3950) is not, because the paragraph that
+  sets it jumps past this test; `WHEN ACUP-CHANGES-OKAYED-AND-DONE` (2625) is
+  not, because the main paragraph has dealt with that state before; and `IF
+  WS-RETURN-MSG-OFF` (1791) is never false, because it is the first check
+  that could leave a message.
 
-The 37 reached only inside a paragraph are of two kinds: what would follow
-that run with no field in error (the cursor on the first blank field after
-the state and zip code, the states after a confirmed update), and values no
-whole run can have there (a flag just set, a message text that is spelled
-differently where it is written and where it is tested).
+23 of them had been "reached" inside a paragraph, by setting values there that
+no run can have: the reason such findings are counted apart.
 
 Limits of the method as built:
 
-- A value is traced to an input only when a field holds the input's
-  characters as they are. A value computed from an input is not traced.
-- `FUNCTION CURRENT-DATE` is not an input.
+- The solver does not follow `SEARCH`, `UNSTRING`, pointers, or an item
+  addressed by a number that can be anything. There the search is on its
+  own, and it traces a value to an input only when a field holds the
+  input's characters as they are.
+- `FUNCTION CURRENT-DATE` is not an input: "impossible" is said of today.
+  (The tapes of `COACTUPC` replay the same on any day to 2090.)
 - Entry values are limited to the fields named. Working storage starts as
   the program declares it.
 - A paragraph that no run reaches is not fuzzed (the spec's open question 6).
@@ -789,8 +873,12 @@ paragraph view compares them. `tests/specter_coverage.py` makes it, for the
 | | witgen higher | Specter higher | same |
 |---|---|---|---|
 | whole runs, before the changes below (665 outcomes) | 12 | 17 | 6 |
-| whole runs, now (718 outcomes) | 17 | 10 | 8 |
-| now, with the outcomes reached only inside a paragraph | 19 | 3 | 13 |
+| whole runs, with those changes (718 outcomes) | 17 | 10 | 8 |
+| whole runs, now, with the solver (736 outcomes) | 18 | 10 | 7 |
+| now, with the outcomes reached only inside a paragraph | 19 | 4 | 12 |
+
+The 736 are all there are: in the 10 paragraphs where Specter's number is
+higher, the outcomes it has more are ones no run of the program can take.
 
 Why Specter was ahead in 17, and what was done about it:
 
@@ -819,8 +907,9 @@ Why Specter was ahead in 17, and what was done about it:
   value is now kept for each finding, and the run that got furthest is
   fuzzed and combined first.
 
-The 3 where Specter is still ahead: the two paragraphs nothing performs, and
-`ABEND-ROUTINE` (3 of 4 against 2 of 2).
+The 4 where Specter's number stays higher with those counted in: the two
+paragraphs nothing performs, `3300-SETUP-SCREEN-ATTRS` (248 of 250 against 94
+of 94) and `ABEND-ROUTINE` (3 of 4 against 2 of 2).
 
 ### Timings
 
@@ -835,6 +924,7 @@ everything in one message and reporting once, with less in it.
 | `--threads 8`, before | 78 s | 272 s | 351 s |
 | `--threads 8`, now | 48 s | 182 s | 242 s |
 | `--threads 8`, with the search improved since | 64 s | 101 s | 135 s |
+| the same, with the solver | 23 s | 78 s | 90 s |
 
 One whole run of `COACTUPC` (fork, run, report, judge):
 
@@ -862,7 +952,7 @@ writing and replaying tapes).
 ## Tests
 
 ```
-cd cobul/tests && pytest -q        # about ten minutes, 1163 tests
+cd cobul/tests && pytest -q        # about ten minutes, 1175 tests
 python3 memcheck.py                # macOS: the runtime under Guard Malloc
 python3 bench.py                   # speed
 ```
@@ -879,8 +969,9 @@ python3 bench.py                   # speed
 | `test_events.py` | the events, on `tests/programs/*.cbl` |
 | `test_stage2_rerun.py` | stage 2: its three tests on 71 programs, and the rules for copies |
 | `test_parafuzz.py` | the paragraph fuzzer and the field-use lists, named operands and collected events it uses; copied and joined values, many-part conditions, function values, pieces of an item, texts compared for order, threads |
-| `test_witgen.py` | the witness generator, with 1 and with 4 threads: 29 of the 30 outcomes of `programs/WITDEMO.cbl` from nothing, its `READ` through three edits that pass in one run, and the one outcome only a paragraph reaches; from the source alone, for a CICS program as they are usually written (`WITCOMM.cbl`) and one that is not CICS; what it says when it cannot |
-| `test_witgen_corpus.py` | the 178 tapes found for `COACTUPC`: each plays back with the outcomes recorded, 718 of 774 together; the 37 paragraph-only findings tried again |
+| `test_witgen.py` | the witness generator, with 1 and with 4 threads: 29 of the 30 outcomes of `programs/WITDEMO.cbl` from nothing, its `READ` through three edits that pass in one run, and the one outcome only a paragraph reaches; from the source alone, for a CICS program as they are usually written (`WITCOMM.cbl`) and one that is not CICS; what it says when it cannot; with the solver, without Z3, and with a model that strays |
+| `test_witgen_corpus.py` | the 138 tapes found for `COACTUPC`: each plays back with the outcomes recorded, 736 of 774 together; the solver's model retraces each, and finds the other 38 impossible; the 21 paragraph-only findings tried again |
+| `test_solve.py` | the solver, on `programs/SOLVE.cbl`: with known inputs its model makes the real program's decisions in the same order (150 runs), with unknown ones its conditions give the outcomes of any run; every outcome is found, and works, or is impossible; its formulas against the runtime and against Z3 |
 | `test_witness_corpus.py` | Specter's witnesses from the corpus: stock against cobul on 511 inputs |
 | `test_stage5_cics.py` | stage 5: the 17 CardDemo CICS programs compile; `COSGN00C` under a controller playing CICS |
 | `test_stage4_decisions.py` | stage 4: outcomes and parts against clang's branch counts, on 76 programs |
@@ -1013,7 +1104,11 @@ Read against the compiler source, as M0 asks:
 
 ## How it is built
 
-- **`cobc/flag.def`**: the flags `-fcobul` and `-fcobul-decisions`.
+- **`cobc/flag.def`**: the flags `-fcobul`, `-fcobul-decisions` and
+  `-fcobul-code`.
+- **`cobc/typeck.c`**, **`cobc/tree.h`**: a tree that does a `MOVE` or an
+  arithmetic statement keeps what the source said (`struct cobul_note`), for
+  `-fcobul-code`.
 - **`cobc/codegen.c`**: everything marked `cobul`. With the flag, each program
   function gets a `cobul_p` structure describing its paragraphs and data
   items, and calls to the runtime: at program start and end, after each

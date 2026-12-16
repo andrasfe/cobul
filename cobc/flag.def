@@ -159,6 +159,10 @@ CB_FLAG (cb_flag_cobul_decisions, 1, "cobul-decisions",
 	_("  -fcobul-decisions     with -fcobul: also report each decision with\n"
 	  "                        the values compared"))
 
+CB_FLAG (cb_flag_cobul_code, 1, "cobul-code",
+	_("  -fcobul-code          with -fcobul-decisions: also write what each\n"
+	  "                        statement does to <program>.cobul.code.json"))
+
 CB_FLAG (cb_flag_source_location, 1, "source-location",
 	_("  -fsource-location     generate source location code\n"
 	  "                        * turned on by --debug/-ftraceall/-fec/-fdump"))
