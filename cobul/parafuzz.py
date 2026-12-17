@@ -320,6 +320,20 @@ class Trial:
         }
 
 
+def command_text(e):
+    """The leading literal arguments of a CALL: what a command is"""
+    words = []
+    for a, f in zip(e.get("args", []), e.get("arg_fields", [])):
+        if isinstance(a, dict):         # the event after the call
+            a = a.get("before")
+        if f is not None or not isinstance(a, str):
+            break
+        words.append(a)
+        if a.rstrip().endswith("."):
+            break
+    return " ".join(words)
+
+
 class Explorer:
     """Trials from one mark, for one arrival at one paragraph."""
 
@@ -429,6 +443,8 @@ class Explorer:
                                           "arg_fields", "source", "field")
                         if k in e}
                 desc["line"] = e["at"]["line"]
+                if e["op"] == "call":
+                    desc["text"] = command_text(e)
                 result = self.result_for(slot, desc, t)
                 try:
                     stop = copy.cont() if result is None \

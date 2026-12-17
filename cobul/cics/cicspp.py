@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Turn EXEC CICS and EXEC SQL into CALLs (SPEC.md stage 5).
+"""Turn EXEC CICS, EXEC SQL and EXEC DLI into CALLs (SPEC.md stage 5).
 
 GnuCOBOL cannot compile EXEC CICS.  This preprocessor rewrites a
 fixed-format COBOL program so that it can: every
@@ -21,6 +21,8 @@ CICS exists: a cobul controller stops before each of these CALLs
 Also:
 
 * RETURN, XCTL and ABEND do not come back in CICS, so GOBACK follows them.
+  An XCTL that fails does: with RESP or NOHANDLE the program goes on when
+  the response is not 0, and with HANDLE CONDITION it goes to the label.
 * DFHRESP(NAME) becomes its number.
 * The program gets the parameters CICS gives it: DFHEIBLK is copied into
   the LINKAGE SECTION and the PROCEDURE DIVISION is USING DFHEIBLK
@@ -30,7 +32,8 @@ Also:
   trigger: it sets COBUL-HANDLE (in DFHEIBLK) to the number of the label,
   counted from 1 in the order the labels first appear in the program.
 
-EXEC SQL is treated in the same way, as a CALL of SQL: see execsql.py.
+EXEC SQL is treated in the same way, as a CALL of SQL: see execsql.py; and
+EXEC DLI (IMS), as a CALL of DLI: see execdli.py.
 
 A copybook that holds EXEC commands has to be rewritten as well:
 copybooks() does that for all a program uses, and finds the members of
@@ -51,6 +54,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from execdli import BLOCK, DliStatement             # noqa: E402
 from execsql import Statement, without_comment      # noqa: E402
 
 # CICS response codes, by condition name
@@ -167,15 +171,17 @@ def is_literal(arg: str) -> bool:
 
 class Preprocessor:
     def __init__(self, source: str, copybook=False, sqlca=None, tests=None,
-                 quiet=False):
+                 quiet=False, dli=False):
         """copybook: the text is one.  sqlca: does the program have the SQL
         communication area?  (None: look in this text.)  tests: what
-        WHENEVER has asked for before this text."""
+        WHENEVER has asked for before this text.  dli: a copybook of the
+        program has EXEC DLI."""
         self.quiet = quiet
         self.included: dict[str, dict] = {}     # member -> tests there
         self.copybook = copybook
         self.area = "SQLCA"
         self.add_sqlca = False
+        self.dli = dli
         self.tests: dict[str, list[str]] = dict(tests or {})    # WHENEVER
         self.procedure = False
         self.sqlca = sqlca
@@ -184,23 +190,24 @@ class Preprocessor:
             self.lines.pop()
         self.commands: list[dict] = []
         self.labels: list[str] = []
+        self.conditions = False     # is there a HANDLE CONDITION?
         self.moved = 0
 
     # -- finding commands
 
     def find_commands(self):
-        """[(first line, last line, start col, text, tail, SQL or CICS)]"""
+        """[(first line, last line, start col, text, tail, CICS, SQL or DLI)]"""
         found = []
         i = 0
         while i < len(self.lines):
             line = self.lines[i]
-            m = re.search(r"\bEXEC\s+(CICS|SQL)\b", line.code, re.I) \
+            m = re.search(r"\bEXEC\s+(CICS|SQL|DLI)\b", line.code, re.I) \
                 if line.is_code else None
             if not m:
                 i += 1
                 continue
-            sql = m.group(1).upper() == "SQL"
-            clean = without_comment if sql else str
+            kind = m.group(1).upper()
+            clean = without_comment if kind == "SQL" else str
             parts = [clean(line.code[m.end():])]
             j = i
             while True:
@@ -215,8 +222,7 @@ class Preprocessor:
                                      f"without END-EXEC")
                 nxt = self.lines[j]
                 parts.append(clean(nxt.code) if not nxt.is_comment else "")
-            found.append((i, j, m.start(), " ".join(parts), tail.rstrip(),
-                          "SQL" if sql else "CICS"))
+            found.append((i, j, m.start(), " ".join(parts), tail.rstrip(), kind))
             i = j + 1
         return found
 
@@ -259,13 +265,28 @@ class Preprocessor:
                 mode = how
             words += arg_words
         words.append("END-CALL")
-        if verb in NO_RETURN:
+        if verb == "XCTL" and (resp := self.response(items)):
+            words = ["MOVE", "0", "TO", *resp, *words,
+                     "IF", *resp, "=", "0", "GOBACK", "END-IF"]
+        elif verb in NO_RETURN:
+            if verb == "XCTL" and self.conditions:
+                words += ["GO", "TO", *self.labels, "DEPENDING", "ON",
+                          "COBUL-HANDLE"]       # (0: goes on)
             words.append("GOBACK")
         elif handles and not is_handle and self.labels:
             words += ["IF", "COBUL-HANDLE", ">", "0", "GO", "TO",
                       *self.labels, "DEPENDING", "ON", "COBUL-HANDLE",
                       "END-IF"]
         return words
+
+    @staticmethod
+    def response(items):
+        """Where a command that does not end the program when it fails
+        says how it went, as words; None when it has no such option"""
+        opts = {n: a for n, a in items}
+        if opts.get("RESP"):
+            return split_keeping_literals(opts["RESP"])
+        return ["EIBRESP"] if "NOHANDLE" in opts else None
 
     @staticmethod
     def pack(words: list[str], indent: int, tail: str) -> list[str]:
@@ -296,16 +317,20 @@ class Preprocessor:
     def run(self) -> str:
         found = self.find_commands()
         parsed = [implicit_into(parse_command(text)) if kind == "CICS"
+                  else DliStatement(parse_command(text)) if kind == "DLI"
                   else Statement(text) for (*_, text, _, kind) in found]
         self.look_for_sqlca(parsed)
+        self.dli = (self.dli or any(k == "DLI" for (*_, k) in found)) \
+            and not self.copybook and not self.declares("DIBSTAT")
 
         # is it a CICS program, to be given what CICS gives it?
         self.cics = any(kind == "CICS" for (*_, kind) in found)
         # paragraphs named in HANDLE commands, in order of appearance
         for items in parsed:
-            if isinstance(items, Statement):
+            if not isinstance(items, list):
                 continue
             if items[0][0] == "HANDLE":
+                self.conditions |= any(n == "CONDITION" for n, _ in items)
                 for name, arg in items[1:]:
                     if arg and arg.upper() not in self.labels:
                         self.labels.append(arg.upper())
@@ -321,10 +346,14 @@ class Preprocessor:
             if isinstance(items, Statement):
                 words, tail = self.sql_words(
                     items, tail, self.procedure or self.copybook and runs)
+            elif isinstance(items, DliStatement):
+                words = items.words()
             else:
                 words = self.call_words(items, handles)
             indent = col if not before.strip() else len(before) + 1
             code = self.pack(words, col, tail)
+            if len(code) + bool(before.strip()) > last - first + 1:
+                code = min(code, self.pack(words, 4, tail), key=len)
             if before.strip():
                 # something precedes EXEC on its line: keep it there
                 code = [before.rstrip()] + code
@@ -340,15 +369,20 @@ class Preprocessor:
                 body = code[k] if k < len(code) else ""
                 out.append((seq + " " + body).rstrip())
             self.commands.append(
-                {"line": first + 1, "verb": "SQL " + items.verb,
+                {"line": first + 1, "verb": ("SQL " if isinstance(
+                    items, Statement) else "DLI ") + items.verb,
                  "options": [n for n, _, _ in getattr(items, "args", ())]}
-                if isinstance(items, Statement) else
+                if not isinstance(items, list) else
                 {"line": first + 1, "verb": items[0][0],
                  "options": [n for n, _ in items[1:]]})
             pos = last + 1
         for line in self.lines[pos:]:
             out.append(self.fix_line(line))
         return "\n".join(out) + "\n"
+
+    def declares(self, name) -> bool:
+        return any(l.is_code and re.match(rf"\s*\d+\s+{name}\b", l.code, re.I)
+                   for l in self.lines)
 
     def look_for_sqlca(self, parsed):
         """What tells the program how a statement went: SQLCA, or an item
@@ -363,7 +397,7 @@ class Preprocessor:
         code = "\n".join(l.code for l in self.lines if l.is_code)
         if re.search(r"\bSQLCA\b\s*\.", code, re.I):
             return
-        if re.search(r"^\s*\d+\s+SQLCODE\b", code, re.I | re.M):
+        if self.declares("SQLCODE"):
             self.area = "SQLCODE"
         else:
             self.add_sqlca = True
@@ -402,9 +436,10 @@ class Preprocessor:
 
         if re.match(r"\s*PROCEDURE\s+DIVISION\b", code, re.I):
             self.procedure = True
-        if self.add_sqlca and re.match(r"\s*WORKING-STORAGE\s+SECTION\s*\.\s*$",
-                                       code, re.I):
-            code = code.rstrip() + " COPY SQLCA."
+        if (self.add_sqlca or self.dli) and re.match(
+                r"\s*WORKING-STORAGE\s+SECTION\s*\.\s*$", code, re.I):
+            code = " " + code.strip() + " COPY SQLCA." * self.add_sqlca \
+                + f" COPY {BLOCK}." * self.dli
         if self.copybook or not self.cics:
             return (line.seq + line.ind + code).rstrip()
         if re.match(r"\s*LINKAGE\s+SECTION\s*\.\s*$", code, re.I):
@@ -486,7 +521,7 @@ def copybooks(source: str, dirs, out) -> dict:
             body = f.read_text(encoding="latin-1")
             done[name.upper()] = f
             inner = {}
-            if re.search(r"\bEXEC\s+(SQL|CICS)\b", body, re.I):
+            if re.search(r"\bEXEC\s+(SQL|CICS|DLI)\b", body, re.I):
                 new, pp = preprocess(body, copybook=True, quiet=True,
                                      tests=included.get(name.upper()))
                 inner = pp.included

@@ -145,11 +145,11 @@ class Session:
 
     def answers(self, results: list[dict] | None = None, *,
                 calls: str | None = None, otherwise: dict | None = None,
-                off: bool = False) -> None:
+                off: bool = False, **more) -> None:
         """Give the program the results of the CALLs to come, in order, so
         that it does not stop to ask for each (see the README)."""
         self.cmd("answers", results=results, calls=calls,
-                 otherwise=otherwise, off=True if off else None)
+                 otherwise=otherwise, off=True if off else None, **more)
 
     def cont(self) -> dict | None:
         """Resume until the next stop.  Returns it, or None when the

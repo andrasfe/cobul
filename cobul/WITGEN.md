@@ -56,6 +56,9 @@ Contents: [what you need](#1-what-you-need) ·
 [reading the results](#6-reading-the-results) ·
 [CICS programs](#7-cics-programs) ·
 [SQL](#7a-programs-with-embedded-sql) ·
+[files](#7b-programs-with-files) ·
+[IMS](#7c-programs-with-exec-dli-ims) ·
+[ACCEPT](#7d-accept) ·
 [how it works, and how long it takes](#8-how-it-works-and-how-long-it-takes) ·
 [when something goes wrong](#9-when-something-goes-wrong) ·
 [from Python](#10-from-python) · [limits](#11-limits)
@@ -77,8 +80,8 @@ compiler will not do; the program has to be compiled by this fork, which
 
 A witness is made of two kinds of input: **values the program is entered
 with**, and **the result of everything it asks of the outside**: each
-`CALL`, each CICS command, each SQL statement, each file statement. Programs
-whose
+`CALL`, each CICS command, each SQL statement, each DL/I command, each file
+statement, each `ACCEPT`. Programs whose
 behaviour depends on those and nothing else are the ones witgen can work
 on.
 
@@ -91,7 +94,9 @@ on.
 | Program that reads or writes files | yes | detected by itself. Every file statement is answered from the witness: its file status and, for a `READ`, the record. No file is needed and none is made. Section 7b |
 | Program with `SORT ... USING` or `GIVING`, or `MERGE` | no | witgen says so: these read and write whole files without a statement to answer |
 | Program with `EXEC SQL` (embedded Db2), with or without CICS | yes | detected by itself. Every SQL statement is a call whose result the witness gives: the SQLCODE and the values it returns. Add `-I` for the directory of the DCLGEN members. Section 7a |
-| Program with `EXEC DLI` (IMS) | no | there is no preprocessor for it here. IMS through `CALL 'CBLTDLI'` works: it is a `CALL` |
+| Program with `EXEC DLI` (IMS), with or without CICS | yes | detected by itself. Every command is a call whose result the witness gives: the status in `DIBSTAT` and the segment. Section 7c. IMS through `CALL 'CBLTDLI'` works too: it is a `CALL` |
+| Program that uses MQ (`CALL 'MQGET'` and others) | yes | they are `CALL`s. If IBM's copybooks (`CMQV` and so on) are in no `-I` directory, stand-ins are used |
+| Program that uses `ACCEPT` | yes | a parameter card, the date, the time are results too. Section 7d |
 | Program that looks at z/OS control blocks (`SET ADDRESS OF ... TO` a system pointer) | no | there are none here |
 | Program that stock GnuCOBOL 3.2 cannot compile | no | the compile error is shown |
 
@@ -102,8 +107,8 @@ cobul/witgen.py --source PROG.cbl [-I DIR]... --out DIR [options]
 ```
 
 `--out` is created. The program is compiled into `DIR/build`; if it has
-`EXEC CICS` or `EXEC SQL`, it is first rewritten (each command becomes a
-`CALL 'CICS'` or `CALL 'SQL'`, in its copybooks too)
+`EXEC CICS`, `EXEC SQL` or `EXEC DLI`, it is first rewritten (each command
+becomes a `CALL 'CICS'`, `'SQL'` or `'DLI'`, in its copybooks too)
 and a small driver, `CICSRUN`, is compiled to enter it the way CICS would.
 A program with parameters gets a driver of its own, `WITRUN`.
 
@@ -160,7 +165,8 @@ found/
                     "COBUL_TRACE": "<optional: a file for the events>"}},
  "paragraphs": 6, "paragraphs_reached": 6,
  "outcomes_possible": 20, "outcomes_covered": 20,
- "outcomes_paragraph_only": 0, "outcomes_impossible": 0, "model_strays": 0,
+ "outcomes_paragraph_only": 0, "outcomes_impossible": 0,
+ "outcomes_outside_table": 0, "model_strays": 0, "model_lacks": [],
  "witnesses": 11,
  "witnesses_needed": [9, 1, 2, 6, 0, 3, 4, 5, 7, 10],
  "not_reached": [],
@@ -173,7 +179,11 @@ found/
 - **`outcomes_impossible`**: how many outcomes no input reaches (section
   6). `null` when there was no solver. **`model_strays`**: 0 when the
   solver's model of the program made the decisions of every witness exactly
-  as the program did; otherwise nothing is called impossible.
+  as the program did; otherwise nothing is called impossible. Nor is it
+  when **`model_lacks`** names outcomes that a run reached and the model has
+  no path to.
+- **`outcomes_outside_table`**: outcomes that only a subscript outside its
+  table, or a length beyond the end of its item, could lead to.
 - **`witnesses_needed`** is the smallest set of witnesses (their ids) that
   keeps all the coverage, best first. These are the ones to use as tests;
   the others were kept only as stepping stones.
@@ -291,7 +301,7 @@ COBUL_TRACE=/tmp/w0009.trace.jsonl \
 |---|---|
 | `COBUL_TAPE` | the tape |
 | `COBUL_TAPE_CALLS='!PROG'` | every call is answered from the tape except the driver's call of the program itself. Always give it as shown |
-| `COBUL_TAPE_OPS=call,file` | for a program with files: file statements are answered from the tape too. `report.txt.json` has it under `replay` when it is needed. Without it the program opens real files |
+| `COBUL_TAPE_OPS=call,file` | for a program with files: file statements are answered from the tape too; `call,accept` for one with `ACCEPT`, `call,file,accept` for both. `report.txt.json` has the right one under `replay` when it is needed. Without it the program opens real files and reads its real input |
 | `COBUL_TRACE` | optional: every event of the run is written here, one JSON object a line |
 | `COB_LIBRARY_PATH` | where the compiled program is (GnuCOBOL's own variable) |
 
@@ -427,6 +437,7 @@ what it found out, in `solver`:
 |---|---|---|
 | `impossible` | `true` | no entry values and no call results make the program do this. It needs no test. Typical: a paragraph nothing performs; a test for a value that an earlier check has already ruled out |
 | `loops` | `false` | none do within 16 rounds of a loop that can go on for any number of them, and what further rounds could do was not ruled out |
+| `outside` | `false` | none do, but for ones that make a subscript point outside its table. What happens then is not defined |
 | `not followed` | `false` | none do as far as the program could be followed. The log names the statements that could not |
 | `time`, `computations` | `false` | not decided: the question was too hard |
 | `wrong` | `false` | an answer was found and did not work in the program |
@@ -481,7 +492,16 @@ map copybooks included. What witgen does with it:
 - **`COBUL-HANDLE`** in a result means a `HANDLE CONDITION` or `HANDLE
   ABEND` label is taken after that command: its value is the number of the
   label, counted from 1 in the order the labels first appear in the
-  program. This is how an abend is given.
+  program. This is how an abend is given. witgen takes a label only where
+  CICS would: the one of `HANDLE ABEND` once (CICS switches it off when it is
+  entered, until another `HANDLE ABEND`), one for a condition only after a
+  command that can raise it and has neither `RESP` nor `NOHANDLE`.
+- **An option that a command only reads is no result**: `FROM`, the name of a
+  file. The communication area is one of `LINK`, not of `XCTL` or `RETURN`;
+  the `LENGTH` of a `READ`, not of a `WRITE`.
+- **An `XCTL` comes back when it fails** and the program has asked for that,
+  with `RESP`, `NOHANDLE` or `HANDLE CONDITION`. An abend at an `XCTL` in a
+  program with only `HANDLE ABEND` is not among the results tried.
 - **`--bufsize`**: the first 2000 bytes of the communication area are
   treated as input. A program with a longer `DFHCOMMAREA` needs a larger
   number.
@@ -492,12 +512,12 @@ command at the top of this page and `--seconds 60`
 
 | Program | Lines | Paragraphs reached | Outcomes in whole runs | Impossible | Left open | Tapes needed | Seconds |
 |---|---|---|---|---|---|---|---|
-| `COACTUPC` | 4,236 | 95 of 101 | 736 of 774 | 38 | 0 | 138 | 135 |
-| `COACTVWC` | 941 | 32 of 37 | 136 of 148 | 12 | 0 | 41 | 2 |
-| `COADM01C` | 288 | 8 of 8 | 34 of 44 | 10 | 0 | 7 | 1 |
+| `COACTUPC` | 4,236 | 95 of 101 | 736 of 774 | 38 | 0 | 134 | 131 |
+| `COACTVWC` | 941 | 32 of 37 | 135 of 148 | 13 | 0 | 37 | 2 |
+| `COADM01C` | 288 | 8 of 8 | 32 of 44 | 12 | 0 | 8 | 2 |
 | `COBIL00C` | 572 | 16 of 16 | 57 of 58 | 1 | 0 | 18 | 2 |
-| `COCRDLIC` | 1,459 | 36 of 41 | 224 of 228 | 0 | 4 | 38 | 60 |
-| `COCRDSLC` | 887 | 30 of 36 | 140 of 156 | 16 | 0 | 41 | 2 |
+| `COCRDLIC` | 1,459 | 36 of 41 | 224 of 228 | 0 | 4* | 42 | 31 |
+| `COCRDSLC` | 887 | 30 of 36 | 139 of 156 | 17 | 0 | 39 | 1 |
 | `COCRDUPC` | 1,560 | 45 of 47 | 273 of 288 | 15 | 0 | 60 | 4 |
 | `COMEN01C` | 308 | 7 of 7 | 45 of 50 | 5 | 0 | 8 | 1 |
 | `CORPT00C` | 649 | 10 of 10 | 62 of 70 | 8 | 0 | 23 | 2 |
@@ -509,13 +529,13 @@ command at the top of this page and `--seconds 60`
 | `COUSR01C` | 299 | 9 of 9 | 27 of 28 | 1 | 0 | 13 | 1 |
 | `COUSR02C` | 414 | 11 of 11 | 55 of 56 | 1 | 0 | 18 | 2 |
 | `COUSR03C` | 359 | 11 of 11 | 37 of 38 | 1 | 0 | 15 | 1 |
-| all 17 | | 375 of 399 | 2,240 of 2,366 | 122 | 4 | | 223 |
+| all 17 | | 375 of 399 | 2,236 of 2,366 | 126 | 4* | | 184 |
 
 For 16 of them that is everything: each outcome is either covered by a run
-or impossible, and the search ended there by itself. The 4 left open, in
-`COCRDLIC`, are reached by no input within 16 rounds of its loops over
-records. No replay differed from the run it was found in, and none of the
-546 answers of the solver failed in the program.
+or impossible, and the search ended there by itself. (*) The 4 in `COCRDLIC`
+could only be reached with a subscript outside its table. No replay differed
+from the run it was found in, and none of the solver's answers failed in the
+program.
 
 ## 7a. Programs with embedded SQL
 
@@ -637,6 +657,84 @@ Three CardDemo programs with files are not here. `CBEXPORT` and `CBIMPORT`
 name a record key that is not in the record, which GnuCOBOL does not compile;
 `CBSTM03A` looks at z/OS control blocks.
 
+## 7c. Programs with EXEC DLI (IMS)
+
+Nothing has to be done for them, and no database is needed.
+
+- **Each command becomes `CALL 'DLI'`**, the way SQL does:
+
+  ```
+  EXEC DLI GNP USING PCB(PCB-NO) SEGMENT(ORDER) INTO(ORDER-SEG)
+           WHERE(ORDKEY = WS-KEY) END-EXEC
+  MOVE SPACES TO DIBSTAT
+  CALL 'DLI' USING BY CONTENT 'GNP ORDER DIB() INTO() PCB() WHERE() .'
+       BY REFERENCE DLZDIB ORDER-SEG BY CONTENT PCB-NO WS-KEY END-CALL
+  ```
+
+  The program gets `DLZDIB`, the DL/I interface block with `DIBSTAT` in it,
+  as from the translator.
+- **A command's result is the status and the segment.** A result that does not
+  mention `DIBSTAT` is a command that worked: it is blank then. Two segments
+  and the end:
+
+  ```
+  {"name": "DLI", "fields": {"ORDER-NO": "0001", "ORDER-DAY": "26100"}}
+  {"name": "DLI", "fields": {"ORDER-NO": "0002", "ORDER-DAY": "26101"}}
+  {"name": "DLI", "fields": {"DIBSTAT": "GE"}}
+  ```
+- **Statuses**: blank or any two capitals and digits. The usual ones of each
+  command are tried first (`cobul/dli.py`). **IMS does not give a program with
+  `EXEC DLI` every status**: for many it ends the program (abend `DHxx`)
+  instead. That list was not available when this was written, so it is not
+  applied: a witness for a `WHEN OTHER` may have a status that a real system
+  would have abended with. Check it against IBM's list before you draw a
+  conclusion from such a branch.
+- **No database is there and nothing is checked**: segments may come back in
+  any order, one that was deleted may be returned, and a `WHERE` is not
+  applied.
+
+| Program (CardDemo) | Lines | DL/I commands | Paragraphs reached | Outcomes in whole runs | Impossible | Subscript outside | Left open | Tapes needed | Seconds |
+|---|---|---|---|---|---|---|---|---|---|
+| `CBPAUP0C` (batch, `ACCEPT`) | 386 | 5 | 16 of 17 | 46 of 46 | 0 | 0 | 0 | 11 | 18 |
+| `COPAUS0C` (CICS) | 1,032 | 6 | 20 of 20 | 115 of 118 | 0 | 3 | 0 | 25 | 4 |
+| `COPAUS1C` (CICS) | 604 | 7 | 15 of 15 | 58 of 58 | 0 | 0 | 0 | 17 | 1 |
+| `COPAUA0C` (CICS, MQ) | 1,026 | 8 | 41 of 43 | 73 of 82 | 9 | 0 | 0 | 15 | 396 |
+
+`COPAUS0C` keeps the first key of each page in a table of 20 and adds one to
+the page number without looking: the three outcomes are ones that only a page
+number outside the table could lead to.
+
+`COPAUA0C` shows what is hard. Its input is an MQ message of 18 values with
+commas between them, which it takes apart with `UNSTRING`: the solver works
+out such a text backwards, from the values a branch needs. One of its
+branches needs 501 messages in one run. The nine impossible outcomes are tests
+for reasons to decline (card not active, account closed, fraud) that nothing
+ever sets.
+
+Reading what its branches need shows two faults in it, which a tape of two
+messages confirms (`test_dli.py`): a card that is not on file is approved when
+the message before it was for a good one, because the flag for "has a summary
+segment" is not reset; and the second reply begins with the first customer's,
+because the `STRING` pointer is not either.
+
+## 7d. ACCEPT
+
+`ACCEPT` is answered from the tape, whatever it is from: the console or
+`SYSIN`, the date, the day, the time, the environment, the command line.
+
+```
+{"op": "accept", "source": "CONSOLE", "value": "030 R"}
+{"op": "accept", "source": "DAY", "value": "26350"}
+```
+
+- `value` is the whole of what is accepted. `SYSIN` is `CONSOLE` here.
+- **Dates and times are ones there are**: no day 366 in 2023, no hour 24. But
+  several in one run are not checked against each other: `DATE` and `DAY` may
+  name different days.
+- **The tape has what each `ACCEPT` gave, also when no branch depends on it.**
+  So it makes the same run on another day. That does not hold for `FUNCTION
+  CURRENT-DATE`, see section 9.
+
 ## 8. How it works, and how long it takes
 
 Two things go on at the same time:
@@ -684,15 +782,17 @@ thousands. `--threads` spreads them over processors.
 | `witgen: no cobc of the fork found` | the compiler is not built | run `cobul/build.sh` from the top of the repository, or give `--cobc` |
 | `witgen: PROG does not compile` followed by `error: NAME: No such file or directory` | a copybook was not found | add its directory with `-I`. Map copybooks are often in a directory of their own |
 | `... does not compile` with other errors | GnuCOBOL does not accept the source | the whole compiler output is in `found/build/PROG.cobc.log`. `--cobc-flag` adds a flag (for example another `-std=`) |
-| `cicspp: line N: command needs 6 lines, has 5; later lines move` | an `EXEC CICS` or `EXEC SQL` command was too dense to rewrite in place | harmless, but line numbers after line N are off by the difference |
+| `cicspp: line N: command needs 6 lines, has 5; later lines move` | an `EXEC` command was too dense to rewrite in place | harmless, but line numbers after line N are off by the difference |
 | `witgen: PROG sorts whole files` | `SORT ... USING` or `GIVING`, or `MERGE` | not a program witgen can work on (section 2) |
-| The program fails opening a file when a tape is replayed | `COBUL_TAPE_OPS` was not set | set it to `call,file`, as `replay` in `report.txt.json` says |
+| The program fails opening a file when a tape is replayed | `COBUL_TAPE_OPS` was not set | set it as `replay` in `report.txt.json` says |
 | `the run with nothing set does not end: the solver is asked for one that does` | the program loops until a call returns something, and no call does | nothing. If it then stops with `... and no other was found`, the loop needs something the solver cannot work out, or more than 50,000 events |
 | `real run of wNNNN differs from its copy` in the log, `real_mismatch` above 0 | a replay did not take the outcomes the search saw | should not happen; the witness is still recorded with what the replay took. Report it |
 | `solver: not used: ...` | there is no solver, and why: `z3-solver` is not installed, the program was not compiled with `-fcobul-code`, or the place of an input in it is not known | install it as the line says, or use `--source`. The search itself is not affected |
 | `solver: not followed: line N: ...` | a statement the solver has no model for; what comes after it on that path is left out | nothing. What it says is `impossible` takes that into account |
 | `solver: its model makes the decisions of 91 of 92 witnesses exactly (not wNNNN)` | the model differs from the program somewhere | coverage is not affected, but nothing is called impossible. Report it with the witness |
-| A tape that takes another branch on a later day | the program compares something with today's date | replay it with `COB_CURRENT_DATE="2026/12/16 10:00:00"` set, the day it was made |
+| `solver: its model has no path to N outcomes that were reached` | the model lacks something the program can do | coverage is not affected, but nothing is called impossible. Report it |
+| `N only with a subscript outside its table` in the report | the program uses a number as a subscript without checking it, and only what happens then could take the branch | look at the subscript: that is a defect of the program. Nothing to test otherwise |
+| A tape that takes another branch on a later day | the program compares something with `FUNCTION CURRENT-DATE` | replay it with `COB_CURRENT_DATE="2026/12/16 10:00:00"` set, the day it was made |
 | Coverage far below what the source suggests | inputs the search cannot see | read `not_reached.jsonl` and `paragraph_only.jsonl`; section 11 lists the usual causes. For CICS check `--bufsize` |
 | `the program did not connect; was it compiled with -fcobul?` | only with a COMMAND of your own: it was not compiled by the fork or not with `-fcobul` | compile with `cobc -fcobul -fcobul-decisions`, or use `--source` |
 
@@ -752,22 +852,22 @@ returns `(None, run)` with `run.events`, every event of the run.
 ## 11. Limits
 
 - **Inputs are entry values and call results, nothing else.** A branch
-  that depends on the date (`FUNCTION CURRENT-DATE`), on what `ACCEPT` gets,
-  or on working storage that nothing in the run sets cannot be taken by a
+  that depends on the date through `FUNCTION CURRENT-DATE`, or on working storage that nothing in the run sets cannot be taken by a
   witness. It may still turn up in `paragraph_only.jsonl`.
 - **Called programs are not run.** A `CALL` is answered with what the
   witness says it returns. What the real subprogram would return for those
   arguments is not checked.
 - **The solver has to understand the statement.** `MOVE`, `SET`,
-  `INITIALIZE`, arithmetic, conditions, `STRING`, `INSPECT`, tables,
-  partial fields and the usual functions (`TRIM`, `UPPER-CASE`, `NUMVAL`,
-  `NUMVAL-C`, `INTEGER-OF-DATE` and more) are. `SEARCH`, `UNSTRING` with
-  unknown text, pointers and others are not: the path behind one is left to
+  `INITIALIZE`, arithmetic, conditions, `STRING`, `UNSTRING`, `INSPECT`,
+  `SEARCH`, tables, partial fields and the usual functions (`TRIM`,
+  `UPPER-CASE`, `NUMVAL`, `NUMVAL-C`, `INTEGER-OF-DATE` and more) are.
+  Pointers, `INITIALIZE ... TO VALUE` and others are not: the path behind one is left to
   the search, which finds where a value comes from only when it arrives
   unchanged.
 - **Inputs are taken from the first 16 rounds of a loop** whose end depends
   on inputs (3 for a loop inside such a loop in a large program). The search
   can go further (section 7b).
-- **SQL results and records are not checked for sense** (sections 7a, 7b).
+- **SQL results, segments and records are not checked for sense** (sections
+  7a, 7b, 7c).
 - **One transaction, one program.** `XCTL` and `LINK` are calls like any
   other; the program transferred to is not entered.

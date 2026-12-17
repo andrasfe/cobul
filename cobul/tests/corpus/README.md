@@ -87,3 +87,11 @@ a table, and the three CICS programs of CardDemo that use embedded SQL
 DCLGEN members, from `app/app-transaction-type-db2` and
 `app/app-authorization-ims-db2-mq`; same licence as the rest (`LICENSE`,
 `NOTICE`).
+
+## CardDemo's programs with EXEC DLI
+
+`carddemo/ims/` has the four that use IMS through `EXEC DLI`: the batch program
+`CBPAUP0C` and the CICS programs `COPAUA0C`, `COPAUS0C` and `COPAUS1C`, with
+their copybooks, from `app/app-authorization-ims-db2-mq`; same licence.
+`CIPAUDTY` is in `carddemo/db2/cpy`. IBM's MQ copybooks, which `COPAUA0C`
+needs, are not part of CardDemo: `cobul/cics/mq` has stand-ins.

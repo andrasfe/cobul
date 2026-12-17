@@ -45,6 +45,21 @@
            05  WS-ROW OCCURS 5 TIMES.
                10  WS-KEY    PIC X(2).
                10  WS-VALUE  PIC 9(3).
+       01  WS-CODE-LIST      PIC X(14) VALUE 'ABACJOSMSUXXZZ'.
+       01  WS-CODE-TABLE REDEFINES WS-CODE-LIST.
+           05  WS-CODE       PIC X(2) OCCURS 7 TIMES
+                             ASCENDING KEY IS WS-CODE INDEXED BY IX-A.
+       01  WS-LIMIT-LIST     PIC X(20) VALUE '12340234002000010000'.
+       01  WS-LIMIT-TABLE REDEFINES WS-LIMIT-LIST.
+           05  WS-LIMIT-ROW OCCURS 5 TIMES DESCENDING KEY IS WS-LIMIT
+                            INDEXED BY IX-D IX-E.
+               10  WS-LIMIT  PIC 9(4).
+       01  WS-PLACE          PIC 9(2) VALUE 0.
+       01  WS-WORDS.
+           05  WS-WORD-1     PIC X(4) VALUE 'OLD'.
+           05  WS-WORD-2     PIC X(4) VALUE 'OLD'.
+           05  WS-WORD-3     PIC 9(3) VALUE 7.
+           05  WS-WORD-4     PIC S9(3) COMP-3 VALUE 5.
        PROCEDURE DIVISION.
        MAIN-LINE.
            PERFORM CHECK-NAME THRU CHECK-NAME-EXIT
@@ -53,6 +68,8 @@
            PERFORM CHECK-TEXTS
            PERFORM CHECK-TABLE
            PERFORM CHECK-MARKS
+           PERFORM CHECK-SEARCH
+           PERFORM CHECK-WORDS
            PERFORM OUTER THRU OUTER-EXIT
            EVALUATE TRUE
                WHEN NAME-BLANK
@@ -198,6 +215,65 @@
            END-IF
            INSPECT WS-TEXT REPLACING LEADING 'Z' BY '0' ALL ' ' BY '-'
            IF WS-TEXT = '000A--------'
+               ADD 1 TO WS-COUNT
+           END-IF.
+
+       CHECK-SEARCH.
+           SEARCH ALL WS-CODE
+               AT END
+                   SET IX-A TO 1
+               WHEN WS-CODE(IX-A) = IN-TEXT(1:2)
+                   ADD 1 TO WS-COUNT
+           END-SEARCH
+           IF IX-A = 5
+               ADD 1 TO WS-COUNT
+           END-IF
+           SEARCH ALL WS-LIMIT-ROW
+               AT END
+                   MOVE 1 TO WS-COUNT
+               WHEN WS-LIMIT(IX-D) = IN-BIN
+                   ADD 1 TO WS-COUNT
+           END-SEARCH
+           SET IX-D TO IN-PICK
+           IF IX-D > 0
+               SEARCH WS-LIMIT-ROW VARYING WS-PLACE
+                   AT END
+                       MOVE 99 TO WS-PLACE
+                   WHEN WS-LIMIT(IX-D) < IN-BIN
+                       ADD 1 TO WS-COUNT
+                   WHEN WS-LIMIT(IX-D) = 20 AND IN-PICK = 3
+                       MOVE 77 TO WS-PLACE
+               END-SEARCH
+           END-IF
+           IF WS-PLACE = 77
+               ADD 1 TO WS-COUNT
+           END-IF
+           SET IX-E TO 4
+           SEARCH WS-LIMIT-ROW VARYING IX-E
+               WHEN WS-LIMIT(IX-E) = IN-NUM
+                   ADD 1 TO WS-COUNT
+           END-SEARCH.
+
+       CHECK-WORDS.
+           IF IN-PICK > 1
+               UNSTRING IN-TEXT(1:IN-PICK) DELIMITED BY ' '
+                   INTO WS-WORD-1 WS-WORD-2
+               END-UNSTRING
+           END-IF
+           IF WS-WORD-1 = 'ab' AND WS-WORD-2 = 'cd'
+               ADD 1 TO WS-COUNT
+           END-IF
+           IF IN-PICK = 4
+               INITIALIZE WS-WORDS REPLACING NUMERIC DATA BY 3
+           END-IF
+           IF IN-PICK = 5
+               INITIALIZE WS-WORDS REPLACING ALPHANUMERIC DATA BY 'N'
+                   THEN TO DEFAULT
+           END-IF
+           IF WS-WORD-3 = 3 AND WS-WORD-4 = 3 AND WS-WORD-1 NOT = 'N'
+               ADD 1 TO WS-COUNT
+           END-IF
+           IF WS-WORD-1 = 'N' AND WS-WORD-3 = 0
                ADD 1 TO WS-COUNT
            END-IF.
 

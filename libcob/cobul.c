@@ -265,9 +265,11 @@ static struct {
 	int		lenient;	/* "answers": an entry that does not fit,
 					   or none left, is the result below */
 	char		*otherwise;
+	struct jv	*by_text;	/* ... for CALLs known by their first
+					   argument */
 	char		**ends;		/* "answers": CALLs that do not return */
 	int		nends;
-} tape = { 0, NULL, 0, 0, NULL, NULL, 0, NULL, 0, 0, 0, NULL, NULL, 0 };
+} tape = { 0, NULL, 0, 0, NULL, NULL, 0, NULL, 0, 0, 0, NULL, NULL, NULL, 0 };
 
 /* what went wrong in the commands of "then", for the next stop */
 static struct sb	script_errors = { NULL, 0, 0 };
@@ -280,7 +282,7 @@ static char		*tape_sets_prog = NULL;
 static char		*end_detail = NULL;
 
 static struct sb	collected = { NULL, 0, 0 };	/* JSON, comma separated */
-#define COBUL_MAX_COLLECTED	20000
+#define COBUL_MAX_COLLECTED	200000
 
 static struct act	*acts = NULL;
 static int		nacts = 0;
@@ -2886,6 +2888,9 @@ check_supply (const struct jv *cmd, const int pending)
 		if (j_str (cmd, "hex")) {
 			return check_value (cmd);
 		}
+		if (!v && j_get (cmd, "fields")) {
+			return NULL;	/* only these change */
+		}
 		if (!v || (v->t != J_STR && v->t != J_NUM)) {
 			return "an ACCEPT is supplied with value";
 		}
@@ -2910,6 +2915,18 @@ script_error (const char *msg)
 static void	tape_set_calls (const char *s);
 static unsigned int	ops_of (const char *s);
 
+static struct jv *
+jv_copy (const struct jv *v)
+{
+	struct sb	text = { NULL, 0, 0 };
+	struct jv	*copy;
+
+	sb_jv (&text, v);
+	copy = j_parse (text.s);
+	sb_free (&text);
+	return copy;
+}
+
 /* "answers": the results of the CALLs to come, in order, kept by the
    program itself so that it need not stop and ask for each.
      results    one per CALL, as "supply" takes them; "name" and "line",
@@ -2917,6 +2934,9 @@ static unsigned int	ops_of (const char *s);
      calls      which CALLs are answered, as COBUL_TAPE_CALLS has it
      otherwise  the result of a CALL whose entry is for another CALL,
                 and of every CALL after the last entry (default: {})
+     by_text    the same for CALLs of which the first argument tells what
+                they do: [{"name":"SQL","text":"FETCH *","result":{...}}],
+                the first that fits ('*': any characters)
      ops        what is answered, as COBUL_TAPE_OPS has it (default:
                 call).  A file statement with no entry of its own works,
                 and a READ for the next record finds the end of the file
@@ -2930,6 +2950,7 @@ cmd_answers (const struct jv *cmd)
 	const char	*calls = j_str (cmd, "calls");
 	const char	*ops = j_str (cmd, "ops");
 	const struct jv	*ends = j_get (cmd, "ends");
+	const struct jv	*by_text = j_get (cmd, "by_text");
 	int		i;
 
 	if (ops && !ops_of (ops)) {
@@ -2940,6 +2961,16 @@ cmd_answers (const struct jv *cmd)
 	}
 	if (oth && oth->t != J_OBJ) {
 		return "otherwise must be an object";
+	}
+	if (by_text && by_text->t != J_ARR) {
+		return "by_text must be a list";
+	}
+	for (i = 0; by_text && i < by_text->n; i++) {
+		const struct jv	*r = j_get (by_text->items[i], "result");
+		if (!j_str (by_text->items[i], "name")
+		 || !j_str (by_text->items[i], "text") || !r || r->t != J_OBJ) {
+			return "each of by_text needs name, text and result";
+		}
 	}
 	for (i = 0; res && i < res->n; i++) {
 		if (res->items[i]->t != J_OBJ) {
@@ -2961,6 +2992,8 @@ cmd_answers (const struct jv *cmd)
 	tape.ncalls = 0;
 	free (tape.otherwise);
 	tape.otherwise = NULL;
+	jv_free (tape.by_text);
+	tape.by_text = NULL;
 	for (i = 0; i < tape.nends; i++) {
 		free (tape.ends[i]);
 	}
@@ -2974,15 +3007,15 @@ cmd_answers (const struct jv *cmd)
 	}
 	tape.items = xmalloc (sizeof (struct jv *) * (size_t)(res->n + 1));
 	for (i = 0; i < res->n; i++) {
-		struct sb	text = { NULL, 0, 0 };
-		sb_jv (&text, res->items[i]);
-		tape.items[tape.n++] = j_parse (text.s);
-		sb_free (&text);
+		tape.items[tape.n++] = jv_copy (res->items[i]);
 	}
 	if (oth) {
 		struct sb	text = { NULL, 0, 0 };
 		sb_jv (&text, oth);
 		tape.otherwise = text.s;
+	}
+	if (by_text) {
+		tape.by_text = jv_copy (by_text);
 	}
 	if (calls) {
 		tape_set_calls (calls);
@@ -4146,6 +4179,32 @@ answers_this (const struct jv *e, const struct act *a, const char *opname,
 	return 1;
 }
 
+/* "answers": the stand-in for a CALL by what its first argument says */
+static struct jv *
+answer_by_text (const struct act *a, const char *name)
+{
+	const cob_field	*f = a->call_nargs > 0 ? a->call_fields[0] : NULL;
+	struct jv	*found = NULL;
+	char		*text;
+	int		i;
+
+	if (!tape.by_text || !tape.by_text->n || !f || !f->data) {
+		return NULL;
+	}
+	text = xmalloc (f->size + 1);
+	memcpy (text, f->data, f->size);
+	text[f->size] = 0;
+	for (i = 0; i < tape.by_text->n && !found; i++) {
+		const struct jv	*x = tape.by_text->items[i];
+		if (!strcmp (j_str (x, "name"), name)
+		 && glob_match (j_str (x, "text"), text)) {
+			found = jv_copy (j_get (x, "result"));
+		}
+	}
+	free (text);
+	return found;
+}
+
 /* The result of the external operation that b describes: the next
    entry of the tape when the tape is for it, otherwise what the
    controller supplies at a pending stop.  NULL: the operation is to
@@ -4190,7 +4249,10 @@ ext_result (struct sb *b, struct act *a, const int pend,
 		if (op == TAPE_ACCEPT) {
 			return NULL;		/* a real one */
 		}
-		e = j_parse (tape.otherwise ? tape.otherwise : "{}");
+		e = answer_by_text (a, name);
+		if (!e) {
+			e = j_parse (tape.otherwise ? tape.otherwise : "{}");
+		}
 		if (e && !check_supply (e, pend)) {
 			return e;
 		}
@@ -4529,7 +4591,9 @@ cob_cobul_accept_pre (cob_cobul_prog *p, cob_field *f, const char *source)
 	if (!sup) {
 		return 0;
 	}
-	supplied_value (f, sup);
+	if (j_get (sup, "value") || j_get (sup, "hex")) {
+		supplied_value (f, sup);
+	}
 	(void)supply_fields (sup, 0);
 	ext_supplied (a, sup);
 	jv_free (sup);
@@ -4543,6 +4607,7 @@ cob_cobul_accept (cob_cobul_prog *p, cob_field *f, const char *source)
 {
 	struct act	*a = find_act (p);
 	struct sb	b = { NULL, 0, 0 };
+	size_t		at;
 
 	if (g.dead || !a) {
 		return;
@@ -4554,7 +4619,16 @@ cob_cobul_accept (cob_cobul_prog *p, cob_field *f, const char *source)
 	sb_json_str (&b, source);
 	sb_putc (&b, ',');
 	if (f) {
+		sb_put (&b, "\"field\":");
+		sb_field_at (&b, p, f);
+		sb_putc (&b, ',');
+		/* what is no value is told byte by byte */
+		at = b.n;
 		fmt_value_member (&b, f, 0);
+		if (strstr (b.s + at, ",\"valid\":false")) {
+			b.n = at;
+			fmt_value_member (&b, f, 1);
+		}
 	} else {
 		sb_put (&b, "\"value\":null");
 	}

@@ -6164,6 +6164,7 @@ output_search_all (cb_tree table, struct cb_field *p, cb_tree at_end,
 	output_prefix ();
 	output ("if (");
 	output_decision_cond (when_cond, 1, when_cond, "WHEN");
+	cobul_number (when_cond, when_cond);
 	output (")");
 	output_newline ();
 	output_block_open ();
@@ -12790,6 +12791,38 @@ cobul_code_call (const struct cb_call *p)
 	fputc ('}', cobul_cf);
 }
 
+/* SEARCH, see output_search_whens and output_search_all */
+static void
+cobul_code_search (const struct cb_search *p)
+{
+	const struct cb_field	*f = cb_code_field (p->table);
+	cb_tree			idx = f->index_list ? CB_VALUE (f->index_list) : NULL;
+	cb_tree			l;
+
+	for (l = p->var && !p->flag_all ? f->index_list : NULL; l; l = CB_CHAIN (l)) {
+		if (cb_ref (CB_VALUE (l)) == cb_ref (p->var)) {
+			idx = p->var;
+		}
+	}
+	fprintf (cobul_cf, "{\"search\":\"%s\",\"max\":%d,\"depending\":",
+		 p->flag_all ? "all" : "serial", f->occurs_max);
+	cobul_code_expr (f->depending);
+	fputs (",\"index\":", cobul_cf);
+	cobul_code_expr (idx);
+	fputs (",\"varying\":", cobul_cf);
+	cobul_code_expr (p->var == idx ? NULL : p->var);
+	fputs (",\"at_end\":", cobul_cf);
+	cobul_code_body (p->at_end ? CB_PAIR_Y (p->at_end) : NULL);
+	fputs (",\"whens\":", cobul_cf);
+	cobul_code_body (p->whens);
+	if (p->flag_all) {
+		/* the decision is numbered with the condition itself */
+		fprintf (cobul_cf, ",\"id\":%d",
+			 CB_IF (p->whens)->test->cobul_id - 1);
+	}
+	fputc ('}', cobul_cf);
+}
+
 static void
 cobul_code_stmt (cb_tree x)
 {
@@ -12936,6 +12969,10 @@ cobul_code_stmt (cb_tree x)
 		cobul_code_next ();
 		cobul_code_call (CB_CALL (x));
 		break;
+	case CB_TAG_SEARCH:
+		cobul_code_next ();
+		cobul_code_search (CB_SEARCH (x));
+		break;
 	case CB_TAG_INITIALIZE: {
 		const struct cb_initialize	*p = CB_INITIALIZE (x);
 
@@ -12946,6 +12983,15 @@ cobul_code_stmt (cb_tree x)
 		cobul_code_expr (p->val);
 		fputs (",\"rep\":", cobul_cf);
 		cobul_code_expr (p->rep);
+		if (p->rep) {
+			/* ... and what each is for */
+			fputs (",\"rep_for\":[", cobul_cf);
+			for (l = p->rep; l; l = CB_CHAIN (l)) {
+				fprintf (cobul_cf, "%s%d", l == p->rep ? "" : ",",
+					 (int)CB_PURPOSE_INT (l));
+			}
+			fputc (']', cobul_cf);
+		}
 		fprintf (cobul_cf, ",\"default\":%d,\"no_filler\":%d}",
 			 p->flag_default, p->flag_no_filler_init);
 		break;
@@ -12974,6 +13020,9 @@ cobul_code_stmt (cb_tree x)
 
 		if (!CB_DIRECT (x)->flag_is_direct) {
 			break;			/* a comment */
+		}
+		if (!strcmp (c, "break;")) {
+			break;			/* the end of SEARCH */
 		}
 		cobul_code_next ();
 		if (sscanf (c, "goto " CB_PREFIX_LABEL "%d;", &id) == 1) {

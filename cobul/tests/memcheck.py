@@ -135,6 +135,18 @@ def main():
                         {"file": "Z" * 400, "status": "00"}, {}])
                 s.run()
                 check(f"answers {name}", s.wait())
+                # ... and ACCEPTs, and CALLs by their first argument
+                s = start(ctl, exes[name], d)
+                for text in ("*", "hel*", "no", "x" * 500):
+                    s.cmd("answers", ops="all", results=[
+                        {"fields": {"WS-EOF": "Y", "WS-DATE": "1" * 90}},
+                        {"op": "accept", "hex": "41" * 300}], by_text=[
+                            {"name": "CALLEE", "text": text,
+                             "result": {"args": [None, "042"]}},
+                            {"name": "C$TOUPPER", "text": text,
+                             "result": {"fields": {"WS-TEXT": "Z" * 99}}}])
+                s.run()
+                check(f"answers by text {name}", s.wait())
 
             # a copy told everything in the message that starts it
             s = start(ctl, exes["CALLS"], d)

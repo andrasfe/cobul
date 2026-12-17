@@ -26,6 +26,7 @@ all it asks for.
 | The tape: results of outbound calls from a file, beyond the spec | done |
 | Witness generator (`witgen.py`), beyond the spec | done |
 | `EXEC SQL` as calls, beyond the spec | done |
+| `EXEC DLI` (IMS) as calls, and `ACCEPT` as an input, beyond the spec | done |
 | Files answered from the tape in `witgen.py` (batch programs), beyond the spec | done |
 | Solver (`solve.py`): inputs worked out from the code, beyond the spec | done |
 
@@ -89,7 +90,7 @@ copybook) than the program's own.
 {"seq":3,"ev":"boundary","prog":"TEST04","src":"test04_perform.cbl","kind":"return","from":{"para":"ADD-ONE","line":21},"to":{"para":"MAIN-PARA","line":10},"depth":0}
 {"seq":6,"ev":"external","prog":"FILES","src":"FILES.cbl","op":"file","at":{"para":"WRITE-ONE","line":46},"file":"OUT-FILE","stmt":"WRITE","status":"00","record":"001RECORD "}
 {"seq":6,"ev":"external","prog":"CALLS","src":"CALLS.cbl","op":"call","at":{"para":"MAIN-PARA","line":16},"name":"C$TOUPPER","args":[{"before":"hello","after":"HELLO"},{"before":"5","after":"5"}],"return_code":0}
-{"seq":2,"ev":"external","prog":"FILES","src":"FILES.cbl","op":"accept","at":{"para":"MAIN-PARA","line":32},"source":"DATE","value":"261214"}
+{"seq":2,"ev":"external","prog":"FILES","src":"FILES.cbl","op":"accept","at":{"para":"MAIN-PARA","line":32},"source":"DATE","field":"WS-DATE","value":"261214"}
 {"seq":11,"ev":"prog_exit","prog":"TEST04","src":"test04_perform.cbl","from":{"para":"MAIN-PARA","line":19},"how":"stop_run","return_code":0,"edited":false}
 ```
 
@@ -300,7 +301,8 @@ stop = s.supply(status="00", record="001RECORD")   # or s.cont(): let it happen
     take the `ON EXCEPTION` branch. A failure is refused for a `CALL` without
     `ON EXCEPTION`. `"stop":true`: it does not return, as an abend routine
     does not; the run ends with `return_code`, or 1. A `CALL` of a cobul-compiled program can be supplied too.
-  - `ACCEPT`: `"value"`.
+  - `ACCEPT`: `"value"`, or only `"fields"`, which sets items and leaves the
+    rest of what is accepted as it was.
 - The `external` event that follows says `"supplied": true`. For a `CALL`
   it has `arg_fields` as the pending stop does.
 - **`answers`** gives the results of the CALLs to come all at once, so that
@@ -311,7 +313,10 @@ stop = s.supply(status="00", record="001RECORD")   # or s.cont(): let it happen
   not answered happens, or stops when `external_pending` is asked for.
   A result can say which CALL it is for with `"name"` and `"line"`; when it
   is for another one, and for every CALL after the last result, `otherwise`
-  is the result (default: nothing changes, return code 0). Unlike the tape,
+  is the result (default: nothing changes, return code 0); for a CALL whose
+  first argument says what it does, `by_text` can have another:
+  `"by_text":[{"name":"SQL","text":"FETCH *","result":{"fields":{"SQLCODE":"100"}}}]`,
+  the first that fits is used (`*`: any characters). Unlike the tape,
   this never ends the run. `{"cmd":"answers","off":true}` ends it. A copy
   inherits what its mark had. `"ops":"call,file"` answers file statements
   too: a result says which one it is for with `"file"`, `"stmt"` and
@@ -365,7 +370,7 @@ values only:
   as it is; or `{"hex": "..."}`, the exact bytes. A written tape gives both
   (`{"value": "12.50", "hex": "0001250C"}`) and the bytes are what is used.
 - **File statement** (`COBUL_TAPE_OPS=file`): `"status"` and, for a `READ`,
-  `"record"`. **`ACCEPT`**: `"value"`.
+  `"record"`. **`ACCEPT`**: `"value"`, or only `"fields"`.
 - **`"fields": {"NAME": value}`** sets other items as part of the result, as
   in `supply`.
 - **`"op"`, `"name"`, `"file"`, `"stmt"`, `"source"`** are checked against
@@ -493,7 +498,9 @@ COB_LIBRARY_PATH=build  ./CICSRUN COSGN00C        # under a controller
   area, which is where CICS puts what was typed: so the area is an argument
   of the call like a written one.
 
-  It also puts `GOBACK` after `RETURN`, `XCTL` and `ABEND`; replaces
+  It also puts `GOBACK` after `RETURN`, `XCTL` and `ABEND` (an `XCTL` with
+  `RESP` or `NOHANDLE`, or in a program with `HANDLE CONDITION`, can fail: then
+  the program goes on, or to the label); replaces
   `DFHRESP(name)` by its number; copies `DFHEIBLK` into the LINKAGE SECTION
   and makes the PROCEDURE DIVISION `USING DFHEIBLK DFHCOMMAREA`.
 - **Line numbers are kept**: the generated code takes the place of the
@@ -560,6 +567,38 @@ CALL 'SQL' USING BY CONTENT 'SELECT STAFF SQLCA() INTO() INTO() IND() IN() .'
   puts them in a directory to be searched first. It also finds members whose
   files end in `.dcl` or `.inc`, which `cobc` does not look for. `witgen.py
   --source` calls it.
+
+### EXEC DLI
+
+IMS commands are treated like SQL (`cics/execdli.py`): `CALL 'DLI'`, with the
+DL/I interface block for the status.
+
+```
+EXEC DLI GU USING PCB(PCB-NO) SEGMENT(ROOT) INTO(ROOT-SEG) WHERE(KEYFLD = WS-KEY) END-EXEC
+MOVE SPACES TO DIBSTAT
+CALL 'DLI' USING BY CONTENT 'GU ROOT DIB() INTO() PCB() WHERE() .'
+     BY REFERENCE DLZDIB ROOT-SEG BY CONTENT PCB-NO WS-KEY END-CALL
+```
+
+- `DIBSTAT` is blank after a command unless the answer says otherwise.
+- A program with `EXEC DLI` gets the interface block `DLZDIB` (`cics/copy`) in
+  its `WORKING-STORAGE`, unless it declares a `DIBSTAT` itself. The order of
+  its fields up to `DIBKFBL` was checked against a published header; the
+  fields after that, and their place, were not.
+- The long forms (`GET NEXT IN PARENT`, `INSERT`, `SCHEDULE`) are the short
+  ones. `SEGMENT((ITEM))` and `PSB((ITEM))`, where an item holds the name, pass
+  the item.
+- `INTO`, `KEYFEEDBACK` and the areas of `XRST` and `ROLS` are passed by
+  reference; everything else by content.
+
+### MQ
+
+Calls of `MQOPEN`, `MQGET` and the others are ordinary `CALL`s. The copybooks
+they need (`CMQV`, `CMQODV`, `CMQMDV`, `CMQGMOV`, `CMQPMOV`, `CMQTML`) are IBM's
+and not here; `cics/mq` has stand-ins with the usual names and values, written
+for this, which `witgen.py --source` searches last. They are version 1 of the
+structures and leave out the rarer constants: good for running a program
+against a tape, not for a queue manager.
 
 ## Fuzzing a paragraph
 
@@ -877,7 +916,7 @@ minutes of them, find nothing more:
 |---|---|---|---|
 | search alone | 718 of 774 in 551 s | 214 of 228 in 10 min | 273 of 288 in 88 s |
 | search alone, ten times the trials | 718 in 20 min | 207 in 10 min | 273 in 10 min |
-| with the solver | 736 in 135 s; the rest impossible | 224 in 60 s; 4 open | 273 in 4 s; the rest impossible |
+| with the solver | 736 in 135 s; the rest impossible | 224 in 31 s; 4 only with a subscript outside its table | 273 in 4 s; the rest impossible |
 
 The 18 it added are runs with every one of about 25 fields valid and then
 one thing more (the cursor on the first blank field after the state and zip
@@ -904,11 +943,11 @@ Limits of the method as built:
 
 - Records are not checked against each other (order of keys, what was written
   before), nor SQL results against the statement.
-- The solver does not follow `SEARCH`, `UNSTRING`, pointers, or an item
-  addressed by a number that can be anything. There the search is on its
-  own, and it traces a value to an input only when a field holds the
+- The solver does not follow pointers, or an item addressed by a number that
+  can be anything. There the search is on its own, and it traces a value to an input only when a field holds the
   input's characters as they are.
 - `FUNCTION CURRENT-DATE` is not an input: "impossible" is said of today.
+  (`ACCEPT ... FROM DATE` is one.)
   (The tapes of `COACTUPC` replay the same on any day to 2090.)
 - Entry values are limited to the fields named. Working storage starts as
   the program declares it.
@@ -1024,6 +1063,7 @@ python3 bench.py                   # speed
 | `test_witgen.py` | the witness generator, with 1 and with 4 threads: 29 of the 30 outcomes of `programs/WITDEMO.cbl` from nothing, its `READ` through three edits that pass in one run, and the one outcome only a paragraph reaches; from the source alone, for a CICS program as they are usually written (`WITCOMM.cbl`) and one that is not CICS; what it says when it cannot; with the solver, without Z3, and with a model that strays |
 | `test_witgen_corpus.py` | the 138 tapes found for `COACTUPC`: each plays back with the outcomes recorded, 736 of 774 together; the solver's model retraces each, and finds the other 38 impossible; the 21 paragraph-only findings tried again |
 | `test_files.py` | files: all 50 outcomes of `programs/FILEDEMO.cbl` covered (47) or impossible (3); that an outcome which needs forty records is never called impossible, with loops cut to 2 and to 5 rounds; ten CardDemo batch programs, each outcome covered or impossible; the solver's model against runs on CardDemo's real data; tapes written by hand, a `USE` procedure, a VSAM status, an abend; a program that never ends with nothing set; what is refused |
+| `test_dli.py` | `EXEC DLI`: what each command becomes, the interface block; `ACCEPT` as an input, with dates and times there are; all 28 outcomes of `programs/DLIDEMO.cbl`, covered (26) or impossible (2); a tape written by hand; CardDemo's programs with `EXEC DLI` |
 | `test_sql.py` | `EXEC SQL`: what each statement becomes; `WHENEVER`, SQL in copybooks, a missing `SQLCA`; all 36 outcomes of `programs/SQLDEMO.cbl`; a tape of rows written by hand; CardDemo's three CICS programs with SQL, each outcome covered or impossible |
 | `test_solve.py` | the solver, on `programs/SOLVE.cbl`: with known inputs its model makes the real program's decisions in the same order (150 runs), with unknown ones its conditions give the outcomes of any run; every outcome is found, and works, or is impossible; its formulas against the runtime and against Z3 |
 | `test_witness_corpus.py` | Specter's witnesses from the corpus: stock against cobul on 511 inputs |

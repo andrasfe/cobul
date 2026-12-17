@@ -63,7 +63,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from cobulctl import CobulError, Controller        # noqa: E402
-from parafuzz import Explorer, Table, typed_values  # noqa: E402
+from parafuzz import Explorer, Table, command_text, typed_values  # noqa: E402
+import accept as A                                  # noqa: E402
+import dli                                          # noqa: E402
 import files as F                                   # noqa: E402
 import solve                                        # noqa: E402
 
@@ -82,7 +84,19 @@ MORE_TRIALS = 5              # the trials an arrival gets are raised by this,
 MOST_TRIALS = 25             # ... up to this many times the number asked for
 VALUES = 24                  # compared values kept per operand of a decision
 ARGS = 256                   # longest argument value a run reports
-SOLVE_SECONDS = (30, 120)    # time for a question, and when asked again
+SOLVE_SECONDS = (30, 120, 300)  # time for a question, and when asked again
+
+
+# What a call for the next row or segment gives when nobody says: there
+# are no more.  (With one more every time, a run would never end.)
+# (call, start of its command, item or number of the argument, what it is
+# then, what it is when there is one)
+NO_MORE = [
+    ("SQL", "FETCH ", [("SQLCODE", "100", "0")]),
+    ("DLI", "GN ", [("DIBSTAT", "GB", "  ")]),
+    ("DLI", "GNP ", [("DIBSTAT", "GE", "  ")]),
+    ("MQGET", "", [(7, "2", "0"), (8, "2033", "0")]),
+]
 
 
 class Witness:
@@ -232,6 +246,7 @@ class Solving:
         self.asked = {}             # outcome -> how often
         self.running = {}           # future -> outcome
         self.answers = {}           # outcome -> "found", "impossible", ...
+        self.have = None            # outcomes the model has a path to
         self.order = [(d["id"], o) for d in p.decisions for o in (True, False)]
         gen.rng_solve.shuffle(self.order)
 
@@ -240,7 +255,8 @@ class Solving:
         return [x for x in self.order if x not in g.covered
                 and x not in self.running.values()
                 and (x not in self.answers or again
-                     and self.answers[x] == "time" and self.asked[x] < 2)]
+                     and self.answers[x] == "time"
+                     and self.asked[x] < len(SOLVE_SECONDS))]
 
     def step(self, wait=0.0, again=False):
         """Take what was answered, ask more.  True while something is
@@ -248,6 +264,7 @@ class Solving:
         g = self.gen
         if self.about and self.about[0].done():
             first = self.about[0].result()
+            self.have = first.get("have")
             self.about = []
             if "error" in first:
                 g.log(f"solver: not used: {first['error']}")
@@ -313,7 +330,7 @@ class Solving:
         for line, name, text, fields in calls:
             values = {}
             for fid, items in fields.items():
-                if fid not in ("return_code", "status"):
+                if type(fid) is not str:
                     values |= {HANDLE if self.program.fields[i]["name"] == HANDLE
                                else f"#{i}": v for i, v in items.items()}
             w.results.append({"_cmd": f"{line}:{name} {text}", "_name": name,
@@ -322,14 +339,22 @@ class Solving:
                 w.results[-1]["_op"] = "file"
                 w.results[-1]["status"] = fields["status"].decode("latin-1")
                 continue
+            if name == "ACCEPT":
+                w.results[-1]["_op"] = "accept"
+                if "value" in fields:
+                    w.results[-1]["value"] = fields["value"].decode("latin-1")
+                if "hex" in fields:
+                    w.results[-1]["hex"] = fields["hex"].hex()
             if "return_code" in fields:
                 w.results[-1]["return_code"] = fields["return_code"][0]
         return w
 
     def decided(self):
-        """Is every outcome covered, or known to be out of reach?"""
+        """Is every outcome covered, or known to be out of reach?  (What
+        a subscript outside its table does is nothing to look for.)"""
         return bool(self.order) and not self.about and all(
-            x in self.gen.covered or self.answers.get(x) == "impossible"
+            x in self.gen.covered
+            or self.answers.get(x) in ("impossible", "outside")
             for x in self.order)
 
     def check(self):
@@ -345,7 +370,8 @@ class Solving:
                     p, self.start, entry,
                     [{**r.get("fields", {}),
                       "return_code": r.get("return_code", 0),
-                      **({"status": r["status"]} if "status" in r else {})}
+                      **{k: r[k] for k in ("status", "value", "hex")
+                         if k in r}}
                      for r in g.answers(w)],
                     buffer=self.buffer, bufsize=g.bufsize))
             except Exception:       # noqa: BLE001
@@ -444,7 +470,9 @@ class Gen:
         self.table = Table(Path(self.cwd) / f"{self.program}.cobul.json")
         self.m0 = self.root.mark()
         self.files = self.file_list()
-        self.ops = "call,file" if self.files else "call"
+        self.handles = self.handle_labels()
+        self.ops = "call" + ",file" * bool(self.files) \
+            + ",accept" * self.accepts()
         self.read_keys = self.keyed_reads() if self.files else {}
         self.own = {}
         for d in self.table.decisions:
@@ -489,6 +517,47 @@ class Gen:
                     "name": f["file"], "records": [],
                     "organization": "indexed"})["records"].append(f["id"])
         return out
+
+    def for_next(self, name, text, arg_fields):
+        """For a call of NO_MORE: the items that say there are no more, and
+        those that say there was one.  Otherwise two empty ones."""
+        for call, start, what in NO_MORE:
+            if call != name or not (text or "").startswith(start):
+                continue
+            items = [arg_fields[i] if type(i) is int and i < len(arg_fields)
+                     else i for i, _, _ in what]
+            if all(type(i) is str and self.table.field(i) for i in items):
+                return ({i: x[1] for i, x in zip(items, what)},
+                        {i: x[2] for i, x in zip(items, what)})
+        return {}, {}
+
+    def stand_ins(self, blank):
+        """NO_MORE for the runtime ("by_text" of answers)"""
+        out = []
+        for call, start, what in NO_MORE:
+            if type(what[0][0]) is int:
+                args = [None] * (what[-1][0] + 1)
+                for i, v, _ in what:
+                    args[i] = v
+                result = {"args": args, "fields": blank}
+            elif self.table.field(what[0][0]):
+                result = {"fields": {**blank, **{i: v for i, v, _ in what}}}
+            else:
+                continue
+            out.append({"name": call, "text": start + "*", "result": result})
+        return out
+
+    def handle_labels(self):
+        code = Path(self.cwd) / f"{self.program}.cobul.code.json"
+        return solve.Labels(json.loads(code.read_text())["code"]
+                            if code.exists() and self.table.field(HANDLE)
+                            else [])
+
+    def accepts(self):
+        """Does the program ACCEPT anything?"""
+        code = Path(self.cwd) / f"{self.program}.cobul.code.json"
+        text = code.read_text() if code.exists() else ""
+        return any(f'"{x}"' in text for x in A.CALLS)
 
     def keyed_reads(self):
         """Line of each READ by a key -> the key, when it is in the record"""
@@ -564,16 +633,32 @@ class Gen:
     # ------------------------------------------------------------ plays
 
     def is_outbound(self, e):
-        """A CALL or a file statement of the program under test: its
-        result comes from the witness, whatever is called."""
-        return e.get("op") in ("call", "file") \
+        """A CALL, a file statement or an ACCEPT of the program under
+        test: its result comes from the witness, whatever is called."""
+        return e.get("op") in ("call", "file", "accept") \
             and e.get("prog") == self.program
 
     def items_of(self, e):
         """The items an outbound operation can fill: the arguments of a
-        CALL, the records of the file of a READ"""
-        if e.get("op") != "file":
-            return e.get("arg_fields", [])
+        CALL, the records of the file of a READ, what is in the item of an
+        ACCEPT (not of a date or a time, which is one value)"""
+        if e.get("op") == "accept":
+            f = self.table.field(e["field"]) if e.get("field") else None
+            return [] if not f or e["source"] in A.CLOCK else [
+                f"#{g['id']}" for g in (
+                    [f] if f["type"] != "group"
+                    else self.table.elementary(f["id"]))
+                if not self.table.dims(g)]
+        if e.get("op") == "call":
+            got = e.get("arg_fields", [])
+            if e.get("name") != "CICS" or not got:
+                return got
+            words = (e["text"] if "text" in e else command_text(e)).split()
+            options = [w[:-2] for w in words if w.endswith("()")]
+            pieces = len(got) - len(options)
+            return got if pieces < 1 else [*got[:pieces], *(
+                None if solve.only_read(words[0].rstrip("()"), o, options)
+                else f for o, f in zip(options, got[pieces:]))]
         if e.get("stmt") != "READ":
             return []
         line = e["at"]["line"] if "at" in e else e["line"]
@@ -593,19 +678,12 @@ class Gen:
     def cmd_text(e):
         """What tells one outbound call from another: where it is made
         and its leading literal arguments (the command text)."""
+        if e.get("op") == "accept":
+            return f"{e['at']['line']}:ACCEPT {e['source']}"
         if e.get("op") == "file":
             return f"{e['at']['line']}:{e['file']} {e['stmt']}" + \
                 (" NEXT" if e.get("next") else "")
-        words = []
-        for a, f in zip(e.get("args", []), e.get("arg_fields", [])):
-            if isinstance(a, dict):         # the event after the call
-                a = a.get("before")
-            if f is not None or not isinstance(a, str):
-                break
-            words.append(a)
-            if a.rstrip().endswith("."):
-                break
-        return f"{e['at']['line']}:{e.get('name')} {' '.join(words)}"
+        return f"{e['at']['line']}:{e.get('name')} {command_text(e)}"
 
     def arrives(self, e, para):
         if e.get("prog") != self.program:
@@ -635,14 +713,23 @@ class Gen:
     def answers(self, wit):
         """The witness's results as the program takes them by itself
         ("answers"): each with the line and name of the CALL it is for.
-        A HANDLE label is taken once: the result after one that sets it
-        puts it back."""
-        out, jumped = [], False
+        The result after one that sets HANDLE puts it back.  A label is
+        taken only where CICS would (solve.Labels)."""
+        out, jumped, taken = [], False, False
         for r in wit.results:
             e = {a: v for a, v in r.items() if a[0] != "_"}
-            if jumped and HANDLE not in e.get("fields", {}):
-                e["fields"] = {**e.get("fields", {}), HANDLE: "0"}
-            jumped = str(e.get("fields", {}).get(HANDLE, "0")) != "0"
+            if r.get("_op") != "accept":
+                to = str(e.get("fields", {}).get(HANDLE, "0"))
+                to = int(to) if to.isdigit() else 0
+                text = r.get("_cmd", "").partition(" ")[2]
+                no = to and self.handles.why and (
+                    text and to not in self.handles.after(text)
+                    or taken and to in self.handles.abend)
+                if no or jumped and HANDLE not in e.get("fields", {}):
+                    e["fields"] = {**e.get("fields", {}), HANDLE: "0"}
+                jumped = to > 0 and not no
+                taken = jumped and to in self.handles.abend or taken \
+                    and not solve.HANDLES_AGAIN.match(text)
             if r.get("_cmd"):
                 line, _, rest = r["_cmd"].partition(":")
                 e["line"], e["name"] = int(line), rest.split(" ")[0]
@@ -651,6 +738,11 @@ class Gen:
                     e["stmt"] = rest.split(" ")[1]
                     e.setdefault("status", "00" if e.get("fields") else
                                  F.usual(e["stmt"], rest.endswith(" NEXT")))
+                elif r.get("_op") == "accept":
+                    e["op"] = "accept"
+                    del e["name"]
+                    if not any(e.get(a) for a in ("value", "hex", "fields")):
+                        e["op"] = "none"        # what it really gives
             out.append(e)
         return out
 
@@ -659,6 +751,7 @@ class Gen:
         events: the same rule the runtime applied."""
         out, jumped = [], False
         given = self.answers(wit)
+        blank = {HANDLE: "0"} if self.table.field(HANDLE) else {}
         for e in events:
             if e["ev"] != "external" or not self.is_outbound(e):
                 continue
@@ -670,9 +763,20 @@ class Gen:
             else:
                 result = {"fields": {HANDLE: "0"}} \
                     if jumped and e["op"] == "call" else {}
+                none, _ = self.for_next(e.get("name"), text.partition(" ")[2],
+                                        e.get("arg_fields", []))
+                if none:
+                    result = {"fields": {**blank, **none}}
             if e["op"] == "file":
                 # what the program had in the end, when nobody said
                 result["status"] = e.get("status") or result.get("status", "00")
+            elif e["op"] == "accept":
+                # the value it had in the end: a tape that gives it makes
+                # the same run on another day
+                out.append({"_cmd": text, "_name": e["source"], "_op": "accept",
+                            "arg_fields": self.items_of(e), "result": {
+                                a: e[a] for a in ("value", "hex") if a in e}})
+                continue
             elif e.get("name") in self.ends:
                 result["stop"] = True
             jumped = str(result.get("fields", {}).get(HANDLE, "0")) != "0"
@@ -718,13 +822,15 @@ class Gen:
             stops["events"] = ["boundary", "prog_enter"]
             if until[0] not in (FIRST_BOUNDARY, ENTRY):
                 stops["paras"] = [until[0]]
-        otherwise = {"fields": {HANDLE: "0"}} if self.table.field(HANDLE) else {}
+        blank = {HANDLE: "0"} if self.table.field(HANDLE) else {}
+        otherwise = {"fields": blank} if blank else {}
         then = [stops,
                 *({"cmd": "set", "name": n,
                    **(v if isinstance(v, dict) else {"value": v})}
                   for n, v in wit.entry.items()),
                 {"cmd": "answers", "results": self.answers(wit),
                  "calls": "!" + self.program, "otherwise": otherwise,
+                 "by_text": self.stand_ins(blank),
                  "ops": self.ops, "ends": self.ends},
                 {"cmd": "continue"}]
         c = self.root.rerun(self.m0, max_events=self.max_events, then=then)
@@ -736,6 +842,9 @@ class Gen:
                 run.events += stop.get("collected", [])
                 e = stop["event"]
                 run.events.append(e)
+                if stop.get("collected_dropped"):
+                    run.error = "too many events"       # some are not known
+                    break
                 if e["ev"] == "prog_exit" and e["prog"] == self.driver.program:
                     run.end = e
                     break
@@ -1036,6 +1145,10 @@ class Gen:
             if r.get("_op") == "file":
                 e = {"op": "file", "file": r["_name"],
                      "stmt": r["_cmd"].split(" ")[1]}
+            elif r.get("_op") == "accept":
+                e = {"op": "accept", "source": r["_name"]}
+                if "hex" in r:
+                    r = {k: v for k, v in r.items() if k != "value"}
             lines.append({**e, **{k: v for k, v in r.items()
                                   if k[0] != "_" and (k != "fields" or v)}})
         return "".join(json.dumps(x) + "\n" for x in lines)
@@ -1065,11 +1178,16 @@ class Gen:
             return None
         cov = dg["cov"]
         wit.results = [{**x["result"], "_cmd": x["_cmd"], "_name": x["_name"],
-                        **({"_op": "file"} if x["_op"] == "file" else {})}
+                        **({"_op": x["_op"]} if x["_op"] != "call" else {})}
                        for x in dg["externals"]]
         if wit.key() in self.seen_keys:
             return None
         self.seen_keys.add(wit.key())
+        if self.handles.why and any(
+                str(r.get("fields", {}).get(HANDLE, "0"))
+                != str(e.get("fields", {}).get(HANDLE, "0"))
+                for r, e in zip(wit.results, self.answers(wit))):
+            return None             # it took a label CICS would not have
         name = f"w{len(self.witnesses):04d}"
         rc, events = self.real_run(wit, name)
         real = self.coverage(events)
@@ -1217,8 +1335,8 @@ class Gen:
                 x = externals[len(w.results)] if len(w.results) < len(externals) \
                     else {}
                 w.results.append({} if not x else {
-                    "_cmd": x["_cmd"], **({"_op": "file"}
-                                          if x["_op"] == "file" else {})})
+                    "_cmd": x["_cmd"], **({"_op": x["_op"]}
+                                          if x["_op"] != "call" else {})})
             r = dict(w.results[k])
             fields = dict(r.get("fields", {}))
             if part:
@@ -1235,8 +1353,20 @@ class Gen:
             r["fields"] = fields
             if r.get("_op") == "file" and not str(r.get("status", "0"))[0] == "0":
                 r["status"] = "00"          # it has to return the record
+            none, good = self.for_next(*self.called(externals, r, k))
+            if self.table.fields[fid]["name"] not in good:
+                # ... and say that there was one
+                fields.update({i: v for i, v in good.items()
+                               if fields.get(i, none[i]) == none[i]})
             w.results[k] = r
         return w
+
+    @staticmethod
+    def called(externals, r, k):
+        """(name, command, arguments) of the call that result k is for"""
+        x = externals[k] if k < len(externals) else {}
+        where, _, text = (r.get("_cmd") or x.get("_cmd", "")).partition(" ")
+        return where.partition(":")[2], text, x.get("arg_fields", [])
 
     def values_at(self, wit, para, n, refs):
         c, run = self.play(wit, until=(para, n))
@@ -1456,6 +1586,12 @@ class Gen:
         severity a date routine returns, a flag in a record."""
         out = []
         where, _, stmt = cmd.partition(" ")
+        if where.endswith(":ACCEPT"):
+            if stmt in A.CLOCK:
+                return [{"value": v} for v in A.CLOCK[stmt][1]]
+            return [{"fields": {name: v}} for name in arg_fields
+                    for v in sorted(self.compared.get(self.table.name_of(
+                        self.table.field(name)), ()))[:8]]
         if where.partition(":")[2] in self.files:
             f = self.files[where.partition(":")[2]]
             out = [{"status": v} for v in (*F.statuses(
@@ -1469,6 +1605,9 @@ class Gen:
                     out += [{"status": "00", "fields": {f"#{e['id']}": v}}
                             for v in sorted(self.compared.get(en, ()))[:8]]
             return out
+        none, good = self.for_next(where.partition(":")[2], stmt, arg_fields)
+        if good:
+            out += [{"fields": good}, {"fields": none}]
         cics = cmd.split(" ")[0].endswith(":CICS")
         resp = self.resp_field(cmd, arg_fields) if cics else None
         if resp:
@@ -1484,7 +1623,11 @@ class Gen:
                 None)
             out += [{"fields": {"SQLCODE": str(v)}} for v in SQLCODES] \
                 if resp else []
-        if not cics and not sql:
+        ims = cmd.split(" ")[0].endswith(":DLI")
+        if ims and self.table.field("DIBSTAT"):
+            out += [{"fields": {"DIBSTAT": v}}
+                    for v in dli.statuses(stmt.split(" ")[0])]
+        if not cics and not sql and not ims:
             out += [{"return_code": v} for v in (4, 8, 12, 16)]
         for name in arg_fields:
             f = self.table.field(name) if name else None
@@ -1494,7 +1637,7 @@ class Gen:
                       else self.table.elementary(f["id"])):
                 en = self.table.name_of(e)
                 for v in sorted(self.compared.get(en, ()))[:8]:
-                    out.append({"fields": {en: v}})
+                    out.append({"fields": {**good, en: v}})
         return out
 
     def vary_calls(self, wit):
@@ -1515,10 +1658,12 @@ class Gen:
                     w.results.append({})
                 old = dict(w.results[k])
                 new = {**old, **r}
+                if "value" in r:
+                    new.pop("hex", None)
                 if "fields" in r:
                     new["fields"] = {**old.get("fields", {}), **r["fields"]}
                 w.results[k] = new
-                what = next(iter(r.get("fields", r).items()))
+                what = list(r.get("fields", r).items())[-1]
                 out.append((w, f"w{wit.id:04d} with {cmd.split('(')[0].strip()} "
                                f"({what[0]} {what[1]!r})"))
         out += self.more_rounds(wit)
@@ -1537,8 +1682,16 @@ class Gen:
         one value gets there.  How many: a few numbers, and as many as
         make up a number the program compares something with."""
         last, pairs, times = {}, {}, {}
-        wanted = {int(v) for vs in self.compared.values() for v in vs
-                  if len(v) < 10 and v.isdigit() and 2 < int(v) <= 500}
+        def numbers(sets):
+            return sorted({int(v) for vs in sets for v in vs
+                           if len(v) < 10 and v.isdigit() and 2 < int(v) <= 500})
+        # the constants of decisions that are not done with come first: a
+        # side that has had one value only
+        done = self.closed()
+        wanted = list(dict.fromkeys(
+            numbers(vs for (d, _, _), vs in self.values.items()
+                    if d not in done and len(vs) == 1)
+            + numbers(self.compared.values())))[:12]
         for k, r in enumerate(wit.results):
             cmd = r.get("_cmd")
             if cmd in last:
@@ -1548,12 +1701,12 @@ class Gen:
                 str(r.get("status", "0"))[0] == "0")
         out = []
         for cmd, (i, k) in pairs.items():
-            aim = {v - times[cmd] + d for v in sorted(wanted)[:12]
-                   for d in (-1, 0, 1)}
+            aim = {v - times[cmd] + d for v in wanted
+                   for d in (-1, 0, 1, 2)}
             for n in sorted({*AGAIN, *(n for n in aim if n > 0)}):
                 key = (cmd, n)
                 if self.varied.get(key, 0) >= VARIED or \
-                        len(wit.results) + n * (k - i) > 2000:
+                        len(wit.results) + n * (k - i) > 10000:
                     continue
                 self.varied[key] = self.varied.get(key, 0) + 1
                 w = wit.clone()
@@ -2013,14 +2166,27 @@ class Gen:
         if wrong:
             self.log(f"solver: WRONG: reached although impossible: {wrong}")
             self.model_strays += len(wrong)
+        lacks = sorted(self.model_lacks())
+        if lacks:
+            self.log(f"solver: its model has no path to {len(lacks)} outcomes "
+                     f"that were reached, so it calls nothing impossible: "
+                     f"{lacks[:8]}")
 
-    def impossible(self):
+    def model_lacks(self):
+        """Outcomes seen in a run that the solver's model has no path to:
+        with one of these it knows too little for its "impossible" """
+        have = self.solving.have if self.solving else None
+        return self.covered - have if have else set()
+
+    def impossible(self, what="impossible"):
         """Outcomes that no input reaches, worked out by solve.py; none
-        when its model did not hold for every witness."""
-        if self.solving is None or self.model_strays != 0:
+        when its model did not hold for every witness.  what="outside":
+        those that only a subscript outside its table could lead to."""
+        if self.solving is None or self.model_strays != 0 \
+                or self.model_lacks():
             return set()
         return {x for x, a in self.solving.answers.items()
-                if a == "impossible" and x not in self.covered}
+                if a == what and x not in self.covered}
 
     def solver_said(self, x):
         """Why the solver has no input for an outcome, for the records"""
@@ -2069,7 +2235,11 @@ class WExplorer(Explorer):
     def default_result(self, desc):
         if desc["op"] == "file":
             return {"status": F.usual(desc["stmt"], desc.get("next"))}
-        return {} if desc["op"] == "call" else None
+        if desc["op"] != "call":
+            return None
+        none, _ = self.gen.for_next(desc.get("name"), desc.get("text"),
+                                    desc.get("arg_fields", []))
+        return {"fields": none} if none else {}
 
     given = ()              # the run's own results from here on
     inputs = frozenset()    # fields the entry buffer or a call fills
@@ -2085,16 +2255,14 @@ class WExplorer(Explorer):
         fuzzed any further than the date routine.)  An item the trial
         set and the answer sets too gets the trial's value: what the
         trial varies is then the call's result."""
-        if desc["op"] not in ("call", "file"):
-            return super().result_for(slot, desc, t)
         if desc.get("name") in self.gen.ends:
             return {"stop": True}
         desc["arg_fields"] = self.gen.items_of(desc)
-        own = self.default_result(desc) if desc["op"] == "file" else {}
+        own = self.default_result(desc) or {}
         if slot < len(self.given):
             r = self.given[slot]
             if Gen.same_call(r.get("_cmd"), f"{desc['line']}:"
-                             f"{desc.get('name') or desc.get('file')}"):
+                             f"{desc.get('name') or desc.get('file') or 'ACCEPT'}"):
                 own = {k: v for k, v in r.items() if k[0] != "_"}
         fields = dict(own.get("fields", {}))
         if fields:
@@ -2113,10 +2281,12 @@ class WExplorer(Explorer):
                     fields[key] = value
         planned = t.plan.get(slot) or {}
         out = {**own, **planned}
+        if "value" in planned:
+            out.pop("hex", None)
         fields.update(planned.get("fields", {}))
         if fields:
             out["fields"] = fields
-        return out
+        return out or (None if desc["op"] == "accept" else out)
 
     want_changes = False    # witgen judges a trial by its decisions
     base_len = None         # the buffer's length in the run fuzzed from
@@ -2147,14 +2317,21 @@ class WExplorer(Explorer):
         return out
 
     def external_results(self, desc):
-        if desc["op"] not in ("call", "file"):
-            return super().external_results(desc)
         out = []
+        if desc.get("source") in A.CLOCK:
+            return [{"value": v} for v in A.CLOCK[desc["source"]][1]]
         if desc["op"] == "file":
             f = self.gen.files.get(desc["file"], {})
             out = [{"status": v} for v in (*F.statuses(
                 desc["stmt"], desc.get("next"),
                 f.get("organization", "indexed")), *F.OTHER)]
+        _, good = self.gen.for_next(desc.get("name"), desc.get("text"),
+                                    desc.get("arg_fields", []))
+        if good:
+            out.append({"fields": good})
+        if desc.get("name") == "DLI" and self.table.field("DIBSTAT"):
+            out += [{"fields": {"DIBSTAT": v}} for v in dli.statuses(
+                (desc.get("text") or "").split(" ")[0])]
         for name in desc.get("arg_fields", []):
             f = self.table.field(name) if name else None
             if not f:
@@ -2171,10 +2348,10 @@ class WExplorer(Explorer):
                 ok = {"status": "00"} if desc["op"] == "file" else {}
                 for kind, v in values + typed_values(s):
                     if kind == "cond":
-                        out.append({**ok, "fields": {v: True}})
+                        out.append({**ok, "fields": {**good, v: True}})
                     else:
                         out.append({**ok, "fields": {
-                            f"#{s['id']}" if ok else sn:
+                            **good, f"#{s['id']}" if desc["op"] != "call" else sn:
                             {"hex": v} if kind == "hex" else v}})
         if self.table.field(HANDLE) and desc["op"] == "call":
             out.append({"fields": {HANDLE: "1"}})   # the call abends
@@ -2193,14 +2370,21 @@ def report(g: Gen, path):
         left = possible - len(g.covered) - len(never)
         loops = [x for x, a in g.solving.answers.items()
                  if a == "loops" and x not in g.covered]
+        astray = g.impossible("outside")
         solved = [f"                   {len(never)} can be reached by no input; "
-                  f"{left} left open" + (
+                  + (f"{len(astray)} only with a subscript outside its table; "
+                     if astray else "")
+                  + f"{left - len(astray)} left open" + (
                       f" ({len(loops)} of them: by none in {solve.LOOPS} "
                       f"rounds of a loop)" if loops else "")]
         if g.model_strays:
             solved = [f"                   what no input reaches is not said: "
                       f"the solver's model strayed from {g.model_strays} "
                       f"witnesses"]
+        elif g.model_lacks():
+            solved = [f"                   what no input reaches is not said: "
+                      f"the solver's model has no path to "
+                      f"{len(g.model_lacks())} outcomes that were reached"]
     lines = [
         f"program            {g.program}",
         f"paragraphs reached {len(g.paras_covered & set(named))} of {len(named)}",
@@ -2215,7 +2399,7 @@ def report(g: Gen, path):
         "replay a tape      cd " + g.cwd + " && COB_LIBRARY_PATH="
         + g.env.get("COB_LIBRARY_PATH", "") + " COBUL_TAPE=" + str(g.out)
         + "/w0000.tape.jsonl COBUL_TAPE_CALLS='!" + g.program + "' "
-        + ("COBUL_TAPE_OPS=call,file " if g.files else "")
+        + (f"COBUL_TAPE_OPS={g.ops} " if g.ops != "call" else "")
         + " ".join(g.argv),
         "", "paragraph: own outcomes in whole runs + only inside the "
         "paragraph / possible"]
@@ -2235,7 +2419,7 @@ def report(g: Gen, path):
         "env": {"COB_LIBRARY_PATH": g.env.get("COB_LIBRARY_PATH", ""),
                 "COBUL_TAPE": "<a tape of this directory>",
                 "COBUL_TAPE_CALLS": "!" + g.program,
-                **({"COBUL_TAPE_OPS": g.ops} if g.files else {}),
+                **({"COBUL_TAPE_OPS": g.ops} if g.ops != "call" else {}),
                 "COBUL_TRACE": "<optional: a file for the events>"}}
     summary = {
         "program": g.program, "table": str(Path(g.cwd) / f"{g.program}.cobul.json"),
@@ -2244,7 +2428,10 @@ def report(g: Gen, path):
         "outcomes_possible": possible, "outcomes_covered": len(g.covered),
         "outcomes_paragraph_only": len(local),
         "outcomes_impossible": len(never) if g.solving else None,
+        "outcomes_outside_table": len(g.impossible("outside"))
+        if g.solving else None,
         "model_strays": g.model_strays,
+        "model_lacks": sorted(g.model_lacks()),
         "witnesses": len(g.witnesses), "witnesses_needed": [w.id for w in chosen],
         "stats": g.stats, "history": g.history,
         "not_reached": [p for p in named if p not in g.paras_covered],
@@ -2283,8 +2470,8 @@ def parameters(where, program):
 def build(source, includes, where, *, cobc=None, flags=(), program=None):
     """Compile a program for witgen.  Returns (command, program, is_cics).
 
-    EXEC CICS and EXEC SQL are turned into CALLs (cics/cicspp.py), in the
-    copybooks too.  A program with EXEC CICS is compiled as a module and run
+    EXEC CICS, EXEC SQL and EXEC DLI are turned into CALLs (cics/cicspp.py),
+    in the copybooks too.  A program with EXEC CICS is compiled as a module and run
     by the driver cics/CICSRUN; one with PROCEDURE DIVISION USING as a module
     and run by a driver made for it, WITRUN, which has the parameters in its
     storage; any other is compiled as the main program.
@@ -2304,14 +2491,16 @@ def build(source, includes, where, *, cobc=None, flags=(), program=None):
     cobc = find_cobc(cobc)
     sys.path.insert(0, str(here / "cics"))
     from cicspp import copybooks, preprocess
-    dirs = [here / "cics" / "copy", source.parent, *includes]
+    dirs = [here / "cics" / "copy", source.parent, *includes,
+            here / "cics" / "mq"]       # last: IBM's own come first
     made = where / "copy"
     shutil.rmtree(made, ignore_errors=True)
     try:
         used = copybooks(text, dirs, made)
-        sql = re.search(r"\bEXEC\s+SQL\b", code, re.I)
-        if cics or sql:
-            text, _ = preprocess(text, sqlca="SQLCA" in used or None)
+        dli = any("CALL 'DLI'" in f.read_text(encoding="latin-1")
+                  for f in made.glob("*.cpy"))
+        if cics or dli or re.search(r"\bEXEC\s+(SQL|DLI)\b", code, re.I):
+            text, _ = preprocess(text, sqlca="SQLCA" in used or None, dli=dli)
     except ValueError as e:
         raise SystemExit(f"witgen: {program}: {e}")
     inc = []

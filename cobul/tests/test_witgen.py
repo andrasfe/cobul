@@ -14,7 +14,8 @@ import sys
 
 import pytest
 
-from common import (BASE_FLAGS, FORK_COBC, REPO, clean_env, own_program,
+from common import (BASE_FLAGS, CARDDEMO_DIR, FORK_COBC, REPO,
+                    carddemo_includes, clean_env, own_program,
                     read_trace, run)
 
 CICS = REPO / "cobul" / "cics"
@@ -22,6 +23,7 @@ sys.path.insert(0, str(CICS))
 sys.path.insert(0, str(REPO / "cobul"))
 
 from cicspp import preprocess        # noqa: E402
+import solve                         # noqa: E402
 import witgen                        # noqa: E402
 
 
@@ -331,3 +333,50 @@ def test_without_z3_the_search_is_as_before(tmp_path, capsys, monkeypatch):
     assert "pip install z3-solver" in capsys.readouterr().out
     assert rep["outcomes_covered"] == 6
     assert rep["outcomes_impossible"] is None
+
+
+def test_a_handle_label_is_taken_where_cics_would():
+    """HANDLE ABEND once; a condition only after a command that raises it"""
+    def handle(text, *labels):
+        return {"call": {"s": "CICS"}, "args": [
+            {"by": "content", "v": {"s": x}} for x in (text, *labels)]}
+    labels = solve.Labels([
+        handle("HANDLE ABEND LABEL() .", "OUCH"),
+        {"then": [handle("HANDLE CONDITION PGMIDERR() ERROR() .", "GONE",
+                         "OTHER")]},
+        handle("HANDLE AID PF3() .", "LEAVE"),
+        handle("HANDLE ABEND LABEL() .", "OUCH")])
+    assert labels.abend == {1}
+    assert labels.after("SEND MAP() .") == {1, 3}
+    assert labels.after("XCTL PROGRAM() .") == {1, 2, 3}
+    assert labels.after("XCTL PROGRAM() RESP() .") == {1}
+    assert labels.after("RECEIVE MAP() NOHANDLE .") == {1}
+    assert labels.after("RECEIVE MAP() .") == {1, 3, 4}
+    assert labels.after("HANDLE CONDITION ERROR() .") == set()
+    assert solve.HANDLES_AGAIN.match("HANDLE ABEND LABEL() .")
+    assert not solve.HANDLES_AGAIN.match("HANDLE ABEND CANCEL .")
+
+
+def test_an_xctl_that_fails_comes_back(tmp_path):
+    """COADM01C has a label for a menu option whose program is missing."""
+    rc = witgen.main([
+        "--source", str(CARDDEMO_DIR / "cbl" / "COADM01C.cbl"),
+        *(x for d in carddemo_includes() for x in ("-I", str(d))),
+        "--out", str(tmp_path), "--seconds", "60"])
+    assert rc == 0
+    rep = json.loads((tmp_path / "report.txt.json").read_text())
+    assert rep["not_reached"] == rep["model_lacks"] == []
+    wits = [json.loads(x) for x in (tmp_path / "witnesses.jsonl").open()]
+    took = {c["call"].split(":")[1].split(" ")[1] for w in wits
+            for c in w["inputs"]["calls"]
+            if str(c.get("fields", {}).get("COBUL-HANDLE", "0")) != "0"}
+    assert took == {"XCTL"}
+
+
+def test_an_xctl_with_a_response_goes_on():
+    text, _ = preprocess(
+        "       PROCEDURE DIVISION.\n           EXEC CICS XCTL PROGRAM(P)\n"
+        "               RESP(R OF X)\n\n\n           END-EXEC.\n", quiet=True)
+    words = " ".join(text.split())
+    assert "MOVE 0 TO R OF X CALL 'CICS'" in words
+    assert words.endswith("IF R OF X = 0 GOBACK END-IF.")
