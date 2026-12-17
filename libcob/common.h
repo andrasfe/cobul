@@ -1898,6 +1898,7 @@ typedef struct __cob_cobul_prog {
 #define COB_COBUL_OP_REWRITE	4
 #define COB_COBUL_OP_DELETE	5
 #define COB_COBUL_OP_START	6
+#define COB_COBUL_OP_READ_NEXT	7	/* a READ for the next record */
 
 COB_EXPIMP void	cob_cobul_register	(cob_cobul_prog *);
 COB_EXPIMP void	cob_cobul_enter		(cob_cobul_prog *, const int);

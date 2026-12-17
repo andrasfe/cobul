@@ -34,6 +34,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import files as F                                           # noqa: E402
 import terms as T                                           # noqa: E402
 from calc import (ALL, ALNUM, ALNUM_EDITED, BINARY, COMP5, CONSTANT,  # noqa: E402
                   DISPLAY, FIGURATIVE, GROUP, JUSTIFIED, LEADING, NUMBER,
@@ -55,8 +56,13 @@ FORMATTERS = {"DSNTIAC": 3, "DSNTIAR": 1}
 SQLCODES = (0, 100, -305, -501, -530, -532, -803, -805, -811, -904, -911, -913)
 LOOPS = 16              # times a loop is run whose end depends on inputs
 ASK = 8                 # ... and after this many Z3 is asked if it can go on
+NESTED = 3              # ... inside another such loop, in a large program
+MANY = 100_000          # terms that make it large
 ROUNDS = 4000           # times any loop is run
 DEPTH = 60              # PERFORMs inside each other
+WIDER = 12              # tries to find what the further rounds of a loop change
+# programs that end the run when they are called
+ENDS = ("CEE3ABD", "ILBOABN0")
 LONGEST = 4096          # bytes looked at of an item whose length is an input
 
 
@@ -191,8 +197,10 @@ class Operand:
 
 
 class Program:
-    """<program>.cobul.json and <program>.cobul.code.json"""
-    def __init__(self, directory, name):
+    """<program>.cobul.json and <program>.cobul.code.json.  ends: names
+    of programs whose CALL ends the run."""
+    def __init__(self, directory, name, ends=ENDS):
+        self.ends = frozenset(ends)
         d = Path(directory)
         tab = json.loads((d / f"{name}.cobul.json").read_text())
         src = json.loads((d / f"{name}.cobul.code.json").read_text())
@@ -224,6 +232,14 @@ class Program:
                 r = self.fields[r["redefines"]]
             self.root[f["id"]] = r["id"]
             self.tables[f["id"]] = tables
+        # the records of a file are one place in storage
+        self.files = {f["name"]: f for f in src.get("files", ())}
+        for x in self.files.values():
+            x["area"] = max(x["records"], default=None,
+                            key=lambda i: self.fields[i]["size"])
+            alias = {i: x["area"] for i in x["records"]}
+            for i, r in self.root.items():
+                self.root[i] = alias.get(r, r)
         self.return_code = self.by_name.get("RETURN-CODE")
         self.sizes = {}
         for f in self.fields:
@@ -241,12 +257,20 @@ class Program:
 
 class Machine:
     def __init__(self, program: Program, start: dict, *, outside,
-                 feasible=None, deadline=None):
+                 feasible=None, deadline=None, any_byte=None):
         """start: root item -> its bytes when the program starts (known
         or not).  outside(machine, state, call): what an outbound CALL
         does to the state.  feasible(condition): can it be true?  Asked
-        before a loop whose end depends on inputs goes round again."""
-        self.feasible = feasible
+        before a loop whose end depends on inputs goes round again.
+        any_byte(): a byte nothing is known about, see wider()."""
+        self.feasible, self.any_byte = feasible, any_byte
+        self.status = None          # of the file statement just done
+        self.packed = {}            # see packed_digits
+        self.stuck = False          # guard of the loops wider() was no help for
+        self.wide = 0               # is it at work?
+        self.inside = 0             # loops under way whose end is an input
+        self.widened = set()        # lines of the loops it was used for
+        self.before = None          # decisions taken before it first was
         self.known_facts = (None, {})
         self.held = None            # value of a MOVE to several items
         self.p, self.c = program, calc(program.truncate)
@@ -268,7 +292,12 @@ class Machine:
     # ------------------------------------------------------------ run
 
     def run(self):
-        out = self.frame(0, None, self.s0)
+        code = self.p.code
+        pos = 0
+        if any(x.get("declarative") for x in code):
+            # the program begins after its declaratives
+            pos = next(i for i, x in enumerate(code) if x.get("entry"))
+        out = self.frame(pos, None, self.s0)
         if out is not None:
             self.ended.append(out.guard)
         return self
@@ -277,8 +306,17 @@ class Machine:
         self.unknown[why] = self.unknown.get(why, 0) + 1
         if why.endswith("loop"):
             self.beyond = T.either(self.beyond, s.guard)
+            self.stuck = T.either(self.stuck, s.guard)
         else:
-            self.missing = T.either(self.missing, s.guard)
+            self.lose(s.guard)
+
+    def lose(self, guard):
+        """Paths that are not followed.  Those wider() makes up are kept
+        apart: they matter only if the loop can get that far."""
+        if self.wide:
+            self.stuck = T.either(self.stuck, guard)
+        else:
+            self.missing = T.either(self.missing, guard)
 
     def frame(self, pos, thru, s):
         """The code from a place on, until the return of `thru`."""
@@ -384,7 +422,7 @@ class Machine:
             if rest is not False and not e.whole:
                 self.unknown["number out of range"] = \
                     self.unknown.get("number out of range", 0) + 1
-                self.missing = T.either(self.missing, rest)
+                self.lose(rest)
             return out
         except Unsupported as e:
             self.give_up(s, f"line {self.line}: {e}")
@@ -542,16 +580,98 @@ class Machine:
                     and not self.feasible(s.guard):
                 s = None        # no input makes it go round once more
                 break
-            if n > (LOOPS if type(s.guard) is N and yes is not None
-                    else ROUNDS):
-                self.give_up(s, f"line {self.line}: loop")
+            open_ = type(s.guard) is N and yes is not None
+            if n > (ROUNDS if not open_ else 2 if self.wide else
+                    NESTED if self.inside and len(T._made) > MANY
+                    else LOOPS):
+                out = join(out, self.wider(x, varying, k, s, jumps))
                 break
             if not x["after"]:
+                self.inside += open_
                 s = self.until(x, varying, k + 1, s, jumps)
+                self.inside -= open_
                 if s is None:
                     break
             if "step" in v:
                 s = self.body(v["step"], s, jumps)
+        return out
+
+    def round(self, x, varying, k, s, jumps):
+        """One round of a loop, from its condition (or from the body, when
+        that comes first) back to the same place: (what has left it, what
+        goes on)"""
+        v = varying[k]
+        nxt = varying[k + 1] if k + 1 < len(varying) else None
+
+        def inner(s):
+            if s is not None and nxt and "name" in nxt:
+                s = self.act(lambda t: self.move(nxt["init"], nxt["name"], t),
+                             x, s)
+            return s if s is None else self.until(x, varying, k + 1, s, jumps)
+        if x["after"]:
+            s = inner(s)
+            if s is None:
+                return None, None
+        yes, s = self.decision(v["id"], v["until"], s)
+        if not x["after"]:
+            s = inner(s)
+        if s is not None and "step" in v:
+            s = self.body(v["step"], s, jumps)
+        return yes, s
+
+    def wider(self, x, varying, k, s, jumps):
+        """All further rounds of a loop, as one: from a state in which
+        every byte that a round can change is any of the values it is
+        ever given, or any byte at all when they are not a few.  What is
+        not possible from there is not possible after any number of rounds.
+        (The other way round it proves nothing: the state may be one that
+        never comes about.  So such paths count as `beyond`, and no inputs
+        are taken from them.)"""
+        if self.any_byte is None or self.wide > 2:
+            self.give_up(s, f"line {self.line}: loop")
+            return None
+        line = self.line
+        self.widened.add(line)
+        if self.before is None:
+            self.before = len(self.trail)
+        self.wide += 1
+        changed = {}                # (root item, place) -> values, or None
+        kept = (len(self.trail), len(self.ended), dict(self.unknown),
+                self.missing, self.beyond, self.stuck, dict(self.left),
+                {a: list(b) for a, b in jumps.items()})
+        for _ in range(WIDER):
+            t = s.fork(s.guard)
+            for (base, i), values in changed.items():
+                t.write(base, i, [self.any_byte(values)])
+            before = dict(t.mem)
+            t.mine = set()
+            out, t = self.round(x, varying, k, t, jumps)
+            new = {}
+            for base, m in () if t is None else t.mem.items():
+                if m is before[base]:
+                    continue
+                for i, (p, q) in enumerate(zip(m, before[base])):
+                    had = changed.get((base, i), ())
+                    if p is q or had is None or known(p) and p == q:
+                        continue
+                    a, b = leaves(p), leaves(q)
+                    both = None if a is None or b is None else a | b
+                    if both is None or not both <= set(had):
+                        new[base, i] = both if both and len(both) <= 12 \
+                            else None
+            if not new:
+                break
+            changed.update(new)
+            del self.trail[kept[0]:], self.ended[kept[1]:]
+            self.unknown, self.left = dict(kept[2]), dict(kept[6])
+            self.missing, self.beyond, self.stuck = kept[3:6]
+            jumps.clear()
+            jumps.update({a: list(b) for a, b in kept[7].items()})
+        else:
+            self.give_up(s, f"line {line}: loop")
+            out = None
+        self.wide -= 1
+        self.beyond = T.either(self.beyond, s.guard)
         return out
 
     def goto(self, x, s, jumps):
@@ -579,10 +699,12 @@ class Machine:
 
     def statement(self, x, s, jumps):
         self.line = x["line"]
-        if x.get("file"):
-            self.give_up(s, "file operation")
-            return None
         b = x["body"]
+        if x.get("file"):
+            return self.file(x, s, jumps)
+        if b and b[-1].get("do") == "cob_stop_run":
+            self.ended.append(s.guard)
+            return None
         if b and all("do" in y for y in b) \
                 and x["stmt"] not in ("DISPLAY", "CONTINUE"):
             s = self.act(lambda t: self.library(b, t), x, s)
@@ -595,6 +717,64 @@ class Machine:
                 self.unknown["exception"] = self.unknown.get("exception", 0) + 1
             s = self.body(x.get("not_on", []), s, jumps)
         return s
+
+    def file(self, x, s, jumps):
+        """A file statement: what it reports and, for a READ, the record
+        come from outside; then AT END, INVALID KEY, INTO and the rest"""
+        f, b = self.p.files[x["file"]], x["body"]
+        do = b[-1] if b else {}
+        if do.get("do") not in F.STATEMENTS or f["organization"] == "sort":
+            self.give_up(s, f"{x['stmt']} of a sort file"
+                         if f["organization"] == "sort" else f"{x['stmt']}")
+            return None
+        s = self.body(b[:-1], s, jumps)         # WRITE ... FROM
+        if s is None:
+            return None
+        stmt, next_ = F.STATEMENTS[do["do"]]
+        self.line = x["line"]
+        try:
+            s = self.outside(self, s, {
+                "file": f, "stmt": stmt, "next": next_,
+                "key": do["args"][1] if do["do"] == "cob_read" else None})
+        except (Split, Unsupported) as e:
+            self.give_up(s, f"line {self.line}: "
+                         f"{'a subscript' if isinstance(e, Split) else e}")
+            return None
+        st = self.status
+        good = T.eq(st[0], 48)
+        # AT END: a status of 1x; INVALID KEY: 2x
+        here = {5: 49, 7: 50}.get(x.get("handler"))
+        exc = T.eq(st[0], here) if here else False
+        if x.get("id", -1) >= 0:
+            self.trail.append((x["id"], exc, s.guard))
+        if x.get("only_not") or "on" not in x:
+            exc = False
+        bad = T.both(T.inv(good), T.inv(exc))
+        simple = f["handler"] is None and f["status"] is not None
+        if simple and "on" not in x and "into" not in x:
+            return s
+        out, parts = None, []
+        for c in (good, exc, bad):
+            g = T.both(s.guard, c)
+            parts.append(None if g is False else s if g is s.guard
+                         else s.fork(g))
+        ok, at_end, wrong = parts
+        if ok is not None:
+            ok = self.body(x.get("into", []), ok, jumps)
+        if ok is not None:
+            ok = self.body(x.get("not_on", []), ok, jumps)
+        if at_end is not None:
+            at_end = self.body(x["on"], at_end, jumps)
+        if wrong is not None and f["handler"] is not None:
+            # the USE procedure of the declaratives
+            wrong = self.frame(self.p.at[f["handler"]], f["handler"], wrong)
+        elif wrong is not None and f["status"] is None:
+            # nobody looks at the error: the runtime ends the run
+            self.ended.append(wrong.guard)
+            wrong = None
+        for t in (ok, at_end, wrong):
+            out = join(out, t)
+        return out
 
     def simple(self, x, s, jumps):
         if x.get("op") == "move":
@@ -668,6 +848,10 @@ class Machine:
 
     def place(self, x, s):
         """(root item, offset, size, attr) of a reference"""
+        if "f" not in x and x.get("name", "").endswith(" Record"):
+            f = self.p.files.get(x["name"][:-7])        # READ ... INTO
+            if f and f["area"] is not None:
+                return f["area"], 0, x["size"], (ALNUM, 0, 0, 0)
         if "f" not in x:
             raise Unsupported(f"item {x.get('name')}")
         f = self.p.fields[x["f"]]
@@ -700,7 +884,7 @@ class Machine:
             o = self.up_to(x, s)
             if o is not None:
                 return o
-        if "f" in x:
+        if "f" in x or "x" in x:
             base, off, size, attr = self.place(x, s)
             return Operand(s.read(base, off, size), attr, bool(x.get("all")))
         if "s" in x:
@@ -946,6 +1130,14 @@ class Machine:
             easy = all_digits
             formula = 0 if name.startswith("TEST") else T.math(
                 "*", T.number(tuple(T.digit(b) for b in o.bytes)), 10 ** scale)
+        if name in ("MOD", "REM") and len(ops) == 2:
+            (a, p), (b, q) = (self.value(
+                x if isinstance(x, Operand) else self.numeral(x, 0))
+                for x in ops)
+            if not p and not q and known(b) and b > 0:
+                r = T.math("%", a, b)
+                return self.numeral(r if name == "REM" else T.pick_i(
+                    T.less(r, 0), T.math("+", r, b), r), 0)
         if name == "INTEGER-OF-DATE" and o.attr[0] == DISPLAY \
                 and len(o.bytes) == 8:
             def easy(xs):
@@ -1195,10 +1387,11 @@ class Machine:
             if t in (BINARY, COMP5):
                 return True
             if t == PACKED:
-                data, attr, c = o.bytes, o.attr, self.c
-                return T.eq(T.opaque(
-                    f"numeric {attr}", data, 1,
-                    lambda d: bytes([c.test(name, (d, attr))]))[0], 1)
+                return T.every(
+                    T.within(T.high(b) if k % 2 == 0 else T.low(b), ok)
+                    for b, *two in zip(o.bytes, *[iter(enumerate(
+                        self.packed_digits(len(o.bytes), o.attr)))] * 2)
+                    for k, ok in two)
             if t == DISPLAY and flags & SIGNED:
                 if flags & (SEPARATE | LEADING):
                     raise Unsupported("NUMERIC of a separate sign")
@@ -1210,6 +1403,24 @@ class Machine:
               "cob_is_upper": ((32, 32), (65, 90)),
               "cob_is_lower": ((32, 32), (97, 122))}[name]
         return T.every(T.within(b, ok) for b in o.bytes)
+
+    def packed_digits(self, n, attr):
+        """What each half byte of a packed number can be for the runtime
+        to call it numeric: [ranges]"""
+        key = n, attr
+        if key not in self.packed:
+            def test(d):
+                return self.c.test("cob_is_numeric", (bytes(d), attr))
+            good = next(d for x in (12, 15, 13) if test(
+                d := [0] * (n - 1) + [x]))
+            out = []
+            for k in range(2 * n):
+                at, shift = k // 2, 0 if k % 2 else 4
+                out.append(T.ranges_of([v for v in range(16) if test(
+                    [(b & (0xF0 >> shift) | v << shift) if i == at else b
+                     for i, b in enumerate(good)])]))
+            self.packed[key] = out
+        return self.packed[key]
 
     # -- STRING, INSPECT, DIVIDE ... REMAINDER and others
 
@@ -1450,11 +1661,37 @@ class Machine:
 
     # -- CALL
 
+    def called(self, x, s):
+        """The name of the program a CALL is for"""
+        if x["call"] and "s" in x["call"]:
+            return x["call"]["s"].strip()
+        o = self.operand(x["call"], s) if x["call"] else None
+        return bytes(o.bytes).decode("latin-1").strip(" \0") \
+            if o and o.concrete else ""
+
     def call(self, x, s, jumps):
+        if self.p.ends and self.called(x, s) in self.p.ends:
+            self.ended.append(s.guard)
+            return None
         s = self.outside(self, s, x)
         if s is not None and "not_on" in x:
             s = self.body(x["not_on"], s, jumps)
         return s
+
+
+def leaves(x):
+    """The values a byte is one of; None: others than known ones"""
+    out, stack, seen = set(), [x], set()
+    while stack:
+        n = stack.pop()
+        if known(n):
+            out.add(n)
+        elif n.op != "pick" or len(seen) > 200:
+            return None
+        elif n.id not in seen:
+            seen.add(n.id)
+            stack += n.a[1:]
+    return out
 
 
 def all_digits(text):
@@ -1532,6 +1769,7 @@ class Proposal:
     def __init__(self, entry, calls):
         self.entry = entry          # root item -> bytes, for unknown ones
         self.calls = calls          # [(line, name, {field id: bytes})]
+        self.full = None            # the same with more values given
 
 
 def well_formed(roots, leave=()):
@@ -1596,6 +1834,15 @@ def typical(what, o):
     return out
 
 
+class Fill:
+    """Inputs that are all the same byte"""
+    def __init__(self, byte):
+        self.byte = byte
+
+    def get(self, i, other=None):
+        return self.byte
+
+
 class Solver:
     """All paths of a program with every input unknown."""
 
@@ -1615,6 +1862,7 @@ class Solver:
         self.vars = []              # what each input byte is
         self.limits = {}            # input byte -> conditions on it
         self.prefers = {}           # ... that are dropped when they cannot be
+        self.defaults = {}          # what a run gives a byte nobody asks about
         self.records = []           # (guard, line, name, {field: node list})
         self.samples = {}
         self.unknown = list(unknown)
@@ -1627,6 +1875,8 @@ class Solver:
                 self.limit(bs, T.both(T.inv(T.less(n, 0)),
                                       T.inv(T.less(bufsize, n))))
         self._whole = None          # see whole()
+        self.tries = 0
+        self.sure = set()
         self.buffer = None
         if buffer is not None:
             size = max(program.sizes[buffer["id"]], bufsize)
@@ -1634,9 +1884,10 @@ class Solver:
             mem[buffer["id"]] = self.buffer + [0] * (size - bufsize)
         self.handle = program.by_name.get(HANDLE)
         self._near = {}             # condition -> can it be true?
+        self._unsure = 0            # ... not found out in time, how often
         self._conv = None
         self.m = Machine(program, mem, outside=self.outside,
-                         feasible=self.feasible,
+                         feasible=self.feasible, any_byte=self.any_byte,
                          deadline=time.time() + seconds)
 
     def fresh(self, what, size):
@@ -1646,11 +1897,69 @@ class Solver:
             self.vars.append((what, i))
         return out
 
+    def any_byte(self, values=None):
+        """A byte nothing is known about, or that it is one of these"""
+        x, = self.fresh("any", 1)
+        if values is None:
+            return x
+        *rest, out = sorted(values)
+        for k, v in enumerate(rest):
+            out = T.pick(T.eq(x, k), v, out)
+        return out
+
     def limit(self, bs, cond):
         for b in bs:
             self.limits.setdefault(b.a[0], []).append(cond)
 
+    def file(self, m, s, x):
+        """A file statement: any status it can give, and any record.  A
+        record read by its key has the key that was asked for."""
+        f, k = x["file"], len(self.records)
+        given = {}
+        st = given["status"] = self.fresh((k, "status"), 2)
+        usual = F.statuses(x["stmt"], x["next"], f["organization"])
+        plain = T.some(T.both(T.eq(st[0], ord(v[0])), T.eq(st[1], ord(v[1])))
+                       for v in usual)
+        self.limit(st, T.either(plain, T.eq(st[0], 57)))
+        self.prefer(st, T.either(T.inv(T.eq(st[0], 57)),
+                                 T.within(st[1], ((48, 57),))))
+        for b, v in zip(st, F.usual(x["stmt"], x["next"])):
+            self.defaults[b.a[0]] = ord(v)
+        good = T.eq(st[0], 48)
+        if x["stmt"] == "READ" and f["area"] is not None:
+            base = f["area"]
+            size = min(f["max"], self.p.sizes[base]) or self.p.sizes[base]
+            new, old = self.fresh((k, base), size), s.read(base, 0, size)
+            if x["key"]:
+                try:
+                    at, off, n, _ = m.place(x["key"], s)
+                except Unsupported:
+                    at = None
+                if at == base:
+                    new[off:off + n] = old[off:off + n]
+            given[base] = new
+            s.write(base, 0, [T.pick(good, p, q) for p, q in zip(new, old)])
+            d = f["depending"]
+            if d is not None:
+                g = self.p.fields[d["f"]]
+                n = self.fresh((k, g["id"]), g["size"])
+                v = m.value(Operand(n, self.p.attrs[g["id"]]))[0]
+                self.limit(n, T.both(T.inv(T.less(v, f["min"])),
+                                     T.inv(T.less(f["max"], v))))
+                given[g["id"]] = n
+                at, off, size, _ = m.place(d, s)
+                s.write(at, off, [T.pick(good, p, q) for p, q in
+                                  zip(n, s.read(at, off, size))])
+        if f["status"] is not None:
+            at, off, size, _ = m.place(f["status"], s)
+            s.write(at, off, st[:size])
+        m.status = st
+        self.records.append((s.guard, m.line, f["name"], x["stmt"], given))
+        return s
+
     def outside(self, m, s, x):
+        if "file" in x:
+            return self.file(m, s, x)
         name, text, _ = call_text(x)
         if not name and x["call"]:          # CALL of the name in an item
             o = m.operand(x["call"], s)
@@ -1762,11 +2071,14 @@ class Solver:
         t0 = time.time()
         self.m.run()
         self.ways = {}
-        for n, c, g in self.m.trail:
+        self.sure = set()           # those that are no wider() ones
+        for k, (n, c, g) in enumerate(self.m.trail):
             for want in (True, False):
                 x = T.both(g, c if want else T.inv(c))
                 if x is not False:
                     self.ways.setdefault((n, want), []).append(x)
+                    if self.m.before is None or k < self.m.before:
+                        self.sure.add(x.id if type(x) is N else x)
         self.log(f"solver: {self.m.steps} statements, {len(self.m.trail)} "
                  f"decisions taken in, {len(self.vars)} input bytes, "
                  f"{len(T._made)} terms, {len(T.Opaque.made)} computations "
@@ -1788,22 +2100,41 @@ class Solver:
             roots = [cond]
             for i in {n.a[0] for n in T.cone(roots) if n.op == "var"}:
                 roots += self.limits.get(i, [])
+            # most loops go on when every byte is a zero, or a space: a
+            # file has another record
+            if any(all(v[x.id] if type(x) is N else x for x in roots)
+                   for v in (T.value(roots, Fill(b)) for b in (48, 32, 0))):
+                self._near[cond.id] = True
+                return True
+            if self._unsure > 1:
+                return True         # it takes too long to find out
             q = z3.SolverFor("QF_BV", ctx=conv.ctx)
             q.set("timeout", 3000)
             q.add(*conv.add(roots))
-            got = self._near[cond.id] = q.check() != z3.unsat
+            r = q.check()
+            self._unsure += r == z3.unknown
+            got = self._near[cond.id] = r != z3.unsat
         return got
 
-    def whole(self, seconds=60):
+    def whole(self, seconds=120):
         """Were all paths followed?  "all"; "loops": all but further
         rounds of a loop; or "no".  What was given up does not count when
-        no input leads there."""
+        no input leads there.  "time": not found out."""
         if self._whole is None:
+            late = []
+
             def none(cond):
-                return cond is False or \
-                    self.search([cond], seconds, 40)[1] == "nothing"
-            self._whole = "no" if not none(self.m.missing) else \
-                "all" if none(self.m.beyond) else "loops"
+                if cond is False:
+                    return True
+                why = self.search([cond], seconds, 40, doubt=True)[1]
+                late.append(why == "time")
+                return why == "nothing"
+            got = "no" if not none(self.m.missing) else \
+                "all" if none(self.m.stuck) or none(self.m.beyond) \
+                else "loops"
+            if got != "all" and any(late):
+                return "time"           # another time, perhaps
+            self._whole = got
         return self._whole
 
     def solve(self, goals, seconds=20, rounds=40):
@@ -1811,21 +2142,53 @@ class Solver:
         or (None, why not): "impossible" when that is certain, "loops"
         when it is but for more than LOOPS rounds of a loop, "not
         followed", "time", "computations"."""
-        p, why = self.search(goals, seconds, rounds)
+        # No inputs are taken from a path that stands for further rounds of
+        # a loop (Machine.wider).  They only count for what is impossible.
+        near = [] if self.m.beyond is False else [T.inv(self.m.beyond)]
+        # In a loop over records the first times the decision is taken are
+        # the simplest to get to, and mostly enough.
+        p, why = None, ""
+        early = [x for x in goals if x is not False
+                 and (x.id if type(x) is N else x) in self.sure]
+        for k in (1, 2, 3) if near and len(goals) > 3 else ():
+            if early[k - 1:k] and not p:
+                p, why = self.search(early[k - 1:k], seconds / 6, rounds)
+        if not p:
+            # (not early on: then probably never)
+            p, why = self.search(goals, seconds, rounds, doubt=why != "")
+            if why == "nothing":
+                return None, {"all": "impossible", "loops": "loops",
+                              "no": "not followed", "time": "time"}[
+                                  self.whole()]
+            if p and near and not self.hold(near):
+                p, why = self.search(goals, seconds, rounds, near)
+                if why == "nothing":
+                    return None, "loops"
         if p:
             # What comes after the decision was not asked about.  Where it
             # could go on for ever it is: a run has to end.
             ends = [T.inv(x) for x in (self.m.beyond, self.m.missing)]
-            v = T.value(ends, self.got)
-            if not all(v[x.id] if type(x) is N else x for x in ends):
+            if not self.hold(ends):
                 q, _ = self.search(goals, seconds, rounds, ends)
                 p = q or p
-        if why == "nothing":
-            why = {"all": "impossible", "loops": "loops",
-                   "no": "not followed"}[self.whole()]
+            if near and self.hold(ends):
+                # It ends when what was not asked about is zero.  A tape
+                # leaves that out, and a CALL then changes nothing: this is
+                # for when that goes on for ever.
+                got = dict(self.got)
+                for n in T.cone(ends):
+                    if n.op == "var":
+                        got.setdefault(n.a[0], 0)
+                p.full = self.proposal(got)
         return p, why
 
-    def search(self, goals, seconds, rounds, also=()):
+    def hold(self, conds):
+        """Are they true with the inputs found last?"""
+        v = T.value(conds, self.got)
+        return all(v[x.id] if type(x) is N else x for x in conds)
+
+    def search(self, goals, seconds, rounds, also=(), doubt=False):
+        """doubt: ask first whether it can be at all"""
         z3 = self.z3
         goals = [g for g in goals if g is not False]
         if not goals:
@@ -1833,7 +2196,9 @@ class Solver:
         self.got = {}
         goal = T.every([T.some(goals), *also])
         if known(goal):
-            return (self.proposal({}), None) if goal else (None, "nothing")
+            self.got = dict(self.defaults)
+            return (self.proposal(self.got), None) if goal \
+                else (None, "nothing")
         deadline = time.time() + seconds
         # what was converted for another question is still there
         if self._conv is None:
@@ -1880,6 +2245,12 @@ class Solver:
         proper = [z for z in conv.add(
             well_formed(roots, self.limits)
             + [c for i in sorted(seen) for c in self.prefers.get(i, ())])]
+        if doubt:
+            hard = z3.SolverFor("QF_BV", ctx=ctx)
+            hard.set("timeout", int(seconds * 1000))
+            hard.add(*facts)
+            if hard.check() == z3.unsat:
+                return None, "nothing"
         ways = [usual + proper]
         bare = False                # has it been asked without either?
         self.tries = 0
@@ -1914,6 +2285,8 @@ class Solver:
                 v = model[conv.vars[i]]
                 if v is not None:
                     got[i] = v.as_long()
+            for i, v in self.defaults.items():
+                got.setdefault(i, v)
             v = T.value(roots, got)
             self.got = got
             if all(v[x.id] for x in roots if type(x) is N):
@@ -1941,8 +2314,12 @@ class Solver:
         the elementary items in it that matter, as a tape has them; of the
         whole when one that matters has no number of its own (a table)."""
         f, out = self.p.fields[fid], {}
-        need = {i for i, b in enumerate(bs) if b.a[0] in got}
-        data = bytes(got.get(b.a[0], 0) for b in bs)
+        # (the key of a record is not an input: it is what was asked for)
+        own = [type(b) is N and b.op == "var" for b in bs]
+        need = {i for i, b in enumerate(bs) if own[i] and b.a[0] in got}
+        v = {} if all(own) else T.value(bs, got)
+        data = bytes(got.get(b.a[0], 0) if o else v[b.id] if type(b) is N
+                     else b for o, b in zip(own, bs))
         for g in (f, *self.p.below(f)):
             if self.p.children.get(g["id"]) or self.p.tables[g["id"]] \
                     or "redefines" in g:
@@ -1961,11 +2338,17 @@ class Solver:
         for guard, line, name, text, given in self.records:
             if not (v[guard.id] if type(guard) is N else guard):
                 continue
-            calls.append((line, name, text, {
-                fid: bytes(got.get(b.a[0], 0) for b in bs) if fid == "return_code"
-                else self.items(fid, bs, got)
-                for fid, bs in given.items()
-                if any(b.a[0] in got for b in bs)}))
+            data = {}
+            for fid, bs in given.items():
+                if fid in ("return_code", "status"):
+                    if any(b.a[0] in got for b in bs):
+                        data[fid] = bytes(got.get(b.a[0], 0) for b in bs)
+                elif "status" in given and got[given["status"][0].a[0]] != 48:
+                    pass                    # nothing was read
+                elif any(type(b) is N and b.op == "var" and b.a[0] in got
+                         for b in bs):
+                    data[fid] = self.items(fid, bs, got)
+            calls.append((line, name, text, data))
         entry = {}
         for (what, i), k in zip(self.vars, range(len(self.vars))):
             if what[0] in ("entry", "buffer"):
@@ -2027,7 +2410,8 @@ def retrace(program, start, entry, results, *, buffer=None, bufsize=2000):
     """The decisions of a run with known inputs, [(number, outcome)], as
     the model sees it.  entry: field number -> value, or "buffer" -> text
     of the communication area (item `buffer`).  results: one dict of
-    item -> value per outbound CALL."""
+    item -> value per outbound CALL; a file statement's has "status" too,
+    and can have "record"."""
     mem = {k: list(v) for k, v in start.items()}
     for k, v in entry.items():
         if k == "buffer":
@@ -2043,10 +2427,19 @@ def retrace(program, start, entry, results, *, buffer=None, bufsize=2000):
     left = iter(results)
 
     def outside(m, s, x):
-        given = dict(next(left, {HANDLE: "0"}))
+        file = x.get("file")
+        given = dict(next(left, {} if file else {HANDLE: "0"}))
         rc = given.pop("return_code", 0)
+        if file:
+            st = given.pop("status", F.usual(x["stmt"], x["next"]))
+            m.status = list(st.encode("latin-1"))
+            record = given.pop("record", None)
+            if record is not None and file["area"] is not None \
+                    and st[0] == "0" and x["stmt"] == "READ":
+                s.write(file["area"], 0, list(record.encode("latin-1").ljust(
+                    file["max"], b" ")[:program.sizes[file["area"]]]))
         f = program.return_code
-        if f is not None:
+        if f is not None and not file:
             s.write(program.root[f["id"]], f["offset"],
                     bytes_of(program, f, str(rc)))
         for name, v in given.items():
@@ -2055,6 +2448,9 @@ def retrace(program, start, entry, results, *, buffer=None, bufsize=2000):
             if f:
                 s.write(program.root[f["id"]], f["offset"],
                         bytes_of(program, f, v))
+        if file and file["status"] is not None:
+            at, off, size, _ = m.place(file["status"], s)
+            s.write(at, off, m.status[:size])
         return s
     m = Machine(program, mem, outside=outside,
                 deadline=time.time() + 30).run()
@@ -2064,7 +2460,7 @@ def retrace(program, start, entry, results, *, buffer=None, bufsize=2000):
 _SOLVER = None          # in a process of its own: the program, explored
 
 
-def work_init(directory, name, start, unknown, buffer, bufsize):
+def work_init(directory, name, start, unknown, buffer, bufsize, ends=ENDS):
     import os
     import signal
     global _SOLVER
@@ -2076,7 +2472,7 @@ def work_init(directory, name, start, unknown, buffer, bufsize):
             time.sleep(1)
         os._exit(0)
     threading.Thread(target=watch, daemon=True).start()
-    p = Program(directory, name)
+    p = Program(directory, name, ends)
     calc(p.truncate)            # here: only the main thread can take the
                                 # signals back from the runtime
 
@@ -2100,7 +2496,8 @@ def work_about():
 
 
 def work_solve(goal, seconds):
-    """(found, why not): found = (entry, calls), see Proposal"""
+    """(found, why not): found = [(entry, calls)], see Proposal; a second
+    one is for when the first does not work"""
     s = _SOLVER
     if isinstance(s, Exception):
         return None, "error"
@@ -2108,7 +2505,7 @@ def work_solve(goal, seconds):
         p, why = deep(lambda: s.solve(s.ways.get(tuple(goal), []), seconds))
     except Exception as e:      # noqa: BLE001
         return None, f"error: {type(e).__name__}: {e}"[:200]
-    return (p.entry, p.calls) if p else None, why
+    return [(x.entry, x.calls) for x in (p, p.full) if x] if p else None, why
 
 
 def deep(fn, *a):

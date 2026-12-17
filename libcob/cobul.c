@@ -100,7 +100,7 @@ static const char * const how_names[] = {
 };
 #define HOW_BLOCKED_IO		5
 static const char * const file_ops[] = {
-	"OPEN", "CLOSE", "READ", "WRITE", "REWRITE", "DELETE", "START"
+	"OPEN", "CLOSE", "READ", "WRITE", "REWRITE", "DELETE", "START", "READ"
 };
 
 /* string builder */
@@ -265,7 +265,9 @@ static struct {
 	int		lenient;	/* "answers": an entry that does not fit,
 					   or none left, is the result below */
 	char		*otherwise;
-} tape = { 0, NULL, 0, 0, NULL, NULL, 0, NULL, 0, 0, 0, NULL };
+	char		**ends;		/* "answers": CALLs that do not return */
+	int		nends;
+} tape = { 0, NULL, 0, 0, NULL, NULL, 0, NULL, 0, 0, 0, NULL, NULL, 0 };
 
 /* what went wrong in the commands of "then", for the next stop */
 static struct sb	script_errors = { NULL, 0, 0 };
@@ -2811,12 +2813,29 @@ static const char *cmd_drop_mark (const struct jv *cmd)
 
 #endif
 
+/* The file status of a supplied result: two digits, or a 9 and any
+   byte, which is how VSAM reports through a file status on z/OS.
+   Returns 0 when it is neither. */
+static int
+supplied_status (const struct jv *cmd, unsigned char *st)
+{
+	const struct jv	*v = j_get (cmd, "status");
+
+	if (!v || v->t != J_STR || v->len != 2
+	 || !isdigit ((unsigned char)v->s[0])
+	 || (!isdigit ((unsigned char)v->s[1]) && v->s[0] != '9')) {
+		return 0;
+	}
+	memcpy (st, v->s, (size_t)2);
+	return 1;
+}
+
 /* Waits for the controller at a stop and serves its commands until
    one resumes the program. */
 static const char *
 check_supply (const struct jv *cmd, const int pending)
 {
-	const char	*status = j_str (cmd, "status");
+	unsigned char	status[2];
 	const struct jv	*v;
 	const char	*err;
 
@@ -2828,9 +2847,7 @@ check_supply (const struct jv *cmd, const int pending)
 	}
 	switch (pending) {
 	case PEND_FILE:
-		if (!status || strlen (status) != 2
-		 || !isdigit ((unsigned char)status[0])
-		 || !isdigit ((unsigned char)status[1])) {
+		if (!supplied_status (cmd, status)) {
 			return "a file operation is supplied with status: "
 			       "two digits, as in \"00\" or \"10\"";
 		}
@@ -2891,6 +2908,7 @@ script_error (const char *msg)
 }
 
 static void	tape_set_calls (const char *s);
+static unsigned int	ops_of (const char *s);
 
 /* "answers": the results of the CALLs to come, in order, kept by the
    program itself so that it need not stop and ask for each.
@@ -2899,6 +2917,10 @@ static void	tape_set_calls (const char *s);
      calls      which CALLs are answered, as COBUL_TAPE_CALLS has it
      otherwise  the result of a CALL whose entry is for another CALL,
                 and of every CALL after the last entry (default: {})
+     ops        what is answered, as COBUL_TAPE_OPS has it (default:
+                call).  A file statement with no entry of its own works,
+                and a READ for the next record finds the end of the file
+     ends       names of programs that end the run when called
    {"off":true} ends it. */
 static const char *
 cmd_answers (const struct jv *cmd)
@@ -2906,8 +2928,13 @@ cmd_answers (const struct jv *cmd)
 	const struct jv	*res = j_get (cmd, "results");
 	const struct jv	*oth = j_get (cmd, "otherwise");
 	const char	*calls = j_str (cmd, "calls");
+	const char	*ops = j_str (cmd, "ops");
+	const struct jv	*ends = j_get (cmd, "ends");
 	int		i;
 
+	if (ops && !ops_of (ops)) {
+		return "ops is call, file, accept or all";
+	}
 	if (!j_bool (cmd, "off") && (!res || res->t != J_ARR)) {
 		return "answers needs results: a list, or off: true";
 	}
@@ -2934,6 +2961,12 @@ cmd_answers (const struct jv *cmd)
 	tape.ncalls = 0;
 	free (tape.otherwise);
 	tape.otherwise = NULL;
+	for (i = 0; i < tape.nends; i++) {
+		free (tape.ends[i]);
+	}
+	free (tape.ends);
+	tape.ends = NULL;
+	tape.nends = 0;
 	tape.on = 0;
 	tape.lenient = 0;
 	if (j_bool (cmd, "off")) {
@@ -2954,7 +2987,15 @@ cmd_answers (const struct jv *cmd)
 	if (calls) {
 		tape_set_calls (calls);
 	}
-	tape.ops = TAPE_CALL;
+	if (ends && ends->t == J_ARR && ends->n) {
+		tape.ends = xmalloc (sizeof (char *) * (size_t)ends->n);
+		for (i = 0; i < ends->n; i++) {
+			if (ends->items[i]->t == J_STR) {
+				tape.ends[tape.nends++] = xstrdup (ends->items[i]->s);
+			}
+		}
+	}
+	tape.ops = ops ? ops_of (ops) : TAPE_CALL;
 	tape.on = 1;
 	tape.lenient = 1;
 	return NULL;
@@ -3995,30 +4036,42 @@ tape_entry_flush (void)
 	tape_sets.s[0] = 0;
 }
 
+/* "call,file": the kinds of operation named, 0 when one is unknown */
+static unsigned int
+ops_of (const char *s)
+{
+	char		*copy = xstrdup (s);
+	char		*tok;
+	unsigned int	ops = 0;
+
+	for (tok = strtok (copy, ", "); tok; tok = strtok (NULL, ", ")) {
+		if (!strcmp (tok, "call")) {
+			ops |= TAPE_CALL;
+		} else if (!strcmp (tok, "file")) {
+			ops |= TAPE_FILE;
+		} else if (!strcmp (tok, "accept")) {
+			ops |= TAPE_ACCEPT;
+		} else if (!strcmp (tok, "all")) {
+			ops |= TAPE_CALL | TAPE_FILE | TAPE_ACCEPT;
+		} else {
+			ops = 0;
+			break;
+		}
+	}
+	free (copy);
+	return ops;
+}
+
 /* COBUL_TAPE_OPS: which kinds of operation are on the tape */
 static void
 tape_set_ops (const char *s)
 {
-	char	*copy = xstrdup (s);
-	char	*tok;
-
-	tape.ops = 0;
-	for (tok = strtok (copy, ", "); tok; tok = strtok (NULL, ", ")) {
-		if (!strcmp (tok, "call")) {
-			tape.ops |= TAPE_CALL;
-		} else if (!strcmp (tok, "file")) {
-			tape.ops |= TAPE_FILE;
-		} else if (!strcmp (tok, "accept")) {
-			tape.ops |= TAPE_ACCEPT;
-		} else if (!strcmp (tok, "all")) {
-			tape.ops |= TAPE_CALL | TAPE_FILE | TAPE_ACCEPT;
-		} else {
-			fprintf (stderr, "cobul: COBUL_TAPE_OPS: %s is not one of "
-				 "call, file, accept, all\n", tok);
-			exit (COBUL_EXIT_TAPE);
-		}
+	tape.ops = ops_of (s);
+	if (!tape.ops) {
+		fprintf (stderr, "cobul: COBUL_TAPE_OPS: %s is not made of "
+			 "call, file, accept, all\n", s);
+		exit (COBUL_EXIT_TAPE);
 	}
-	free (copy);
 }
 
 static void
@@ -4062,36 +4115,81 @@ tape_stop (const struct sb *b, const char *how, const char *why)
 	cobul_end_run (COBUL_EXIT_TAPE, how);
 }
 
+/* Is an entry of "answers" for this operation?  It says what it is for
+   as far as it knows. */
+static int
+answers_this (const struct jv *e, const struct act *a, const char *opname,
+	      const unsigned int op, const char *name, const char *stmt)
+{
+	const struct jv	*line = j_get (e, "line");
+	const char	*s = j_str (e, "op");
+
+	if (s && strcmp (s, opname)) {
+		return 0;
+	}
+	if (line && line->t == J_NUM
+	 && (unsigned int)atol (line->s) != COB_GET_LINE_NUM (a->p->stmt)) {
+		return 0;
+	}
+	if (op == TAPE_CALL) {
+		s = j_str (e, "name");
+		return !s || !strcmp (s, name);
+	}
+	if (op == TAPE_FILE) {
+		s = j_str (e, "file");
+		if (s && !name_eq (s, name)) {
+			return 0;
+		}
+		s = j_str (e, "stmt");
+		return !s || name_eq (s, stmt);
+	}
+	return 1;
+}
+
 /* The result of the external operation that b describes: the next
    entry of the tape when the tape is for it, otherwise what the
    controller supplies at a pending stop.  NULL: the operation is to
    happen.  name is the program called, the file, or the ACCEPT source. */
 static struct jv *
 ext_result (struct sb *b, struct act *a, const int pend,
-	    const unsigned int op, const char *name, const char *stmt)
+	    const unsigned int op, const char *name, const char *stmt,
+	    const int next)
 {
 	static char	msg[400];
 	const char	*opname = op == TAPE_CALL ? "call"
 				: op == TAPE_FILE ? "file" : "accept";
 
 	if (tape.on && tape.lenient && tape_covers (op, name)) {
-		/* "answers": the entry for this CALL when it is for this
-		   CALL, otherwise the stand-in */
+		/* "answers": the entry for this operation when it is for
+		   it, otherwise the stand-in */
 		struct jv	*e = tape.pos < tape.n ? tape.items[tape.pos] : NULL;
-		const struct jv	*line = e ? j_get (e, "line") : NULL;
 
 		if (e) {
 			tape.items[tape.pos] = NULL;
 		}
 		tape.pos++;
 		a->tape_no = tape.pos;
-		if (e && (!j_str (e, "name") || !strcmp (j_str (e, "name"), name))
-		 && (!line || line->t != J_NUM
-		  || (unsigned int)atol (line->s) == COB_GET_LINE_NUM (a->p->stmt))
+		if (op == TAPE_CALL) {
+			int	i;
+			for (i = 0; i < tape.nends; i++) {
+				if (!strcmp (tape.ends[i], name)) {
+					jv_free (e);
+					return j_parse ("{\"stop\":true}");
+				}
+			}
+		}
+		if (e && answers_this (e, a, opname, op, name, stmt)
 		 && !check_supply (e, pend)) {
 			return e;
 		}
 		jv_free (e);
+		if (op == TAPE_FILE) {
+			return j_parse (next ? "{\"status\":\"10\"}"
+					: "{\"status\":\"00\"}");
+		}
+		if (op == TAPE_ACCEPT) {
+			return NULL;		/* a real one */
+		}
 		e = j_parse (tape.otherwise ? tape.otherwise : "{}");
 		if (e && !check_supply (e, pend)) {
 			return e;
@@ -4174,13 +4272,18 @@ ext_supplied (struct act *a, const struct jv *sup)
 	a->supplied = 1;
 	free (a->sup_fields);
 	a->sup_fields = NULL;
-	if (tape.out && fields) {
+	if (tape.out && (fields || j_bool (sup, "stop"))) {
 		struct sb	b = { NULL, 0, 0 };
-		sb_put (&b, ",\"fields\":");
-		sb_jv (&b, fields);
-		if (prog) {
+		if (fields) {
+			sb_put (&b, ",\"fields\":");
+			sb_jv (&b, fields);
+		}
+		if (fields && prog) {
 			sb_put (&b, ",\"prog\":");
 			sb_jv (&b, prog);
+		}
+		if (j_bool (sup, "stop")) {
+			sb_put (&b, ",\"stop\":true");
 		}
 		a->sup_fields = b.s;
 	}
@@ -4262,10 +4365,12 @@ copy_blocked_io (void)
    really be done because the controller supplied its result: the file
    status and, for a READ, the record. */
 int
-cob_cobul_file_pre (cob_cobul_prog *p, cob_file *f, const int op,
+cob_cobul_file_pre (cob_cobul_prog *p, cob_file *f, const int kind,
 		    cob_field *fnstatus)
 {
 	struct act	*a = find_act (p);
+	const int	next = kind == COB_COBUL_OP_READ_NEXT;
+	const int	op = next ? COB_COBUL_OP_READ : kind;
 
 	if (g.dead || !a || !f) {
 		return 0;
@@ -4277,16 +4382,17 @@ cob_cobul_file_pre (cob_cobul_prog *p, cob_file *f, const int op,
 		pending_begin (&b, a, "file");
 		sb_put (&b, ",\"file\":");
 		sb_json_str (&b, f->select_name);
-		sb_printf (&b, ",\"stmt\":\"%s\"", file_ops[op]);
+		sb_printf (&b, ",\"stmt\":\"%s\"%s", file_ops[op],
+			   next ? ",\"next\":true" : "");
 		sup = ext_result (&b, a, PEND_FILE, TAPE_FILE, f->select_name,
-				  file_ops[op]);
+				  file_ops[op], next);
 		sb_free (&b);
 		if (sup) {
-			const char	*status = j_str (sup, "status");
-			const int	st = (status[0] - '0') * 10 + (status[1] - '0');
+			unsigned char	status[2] = { '0', '0' };
 			size_t		len = 0;
 			unsigned char	*rec = supplied_bytes (j_get (sup, "record"), &len);
 
+			(void)supplied_status (sup, status);
 			if (op == COB_COBUL_OP_READ && status[0] == '0'
 			 && rec && f->record && f->record->data) {
 				if (len > f->record_max) {
@@ -4308,7 +4414,14 @@ cob_cobul_file_pre (cob_cobul_prog *p, cob_file *f, const int op,
 			}
 			free (rec);
 			(void)supply_fields (sup, 0);
-			cob_cobul_save_status (f, fnstatus, st);
+			cob_cobul_save_status (f, fnstatus, (status[0] - '0') * 10
+				+ (isdigit (status[1]) ? status[1] - '0' : 0));
+			if (!isdigit (status[1])) {
+				f->file_status[1] = status[1];
+				if (fnstatus) {
+					fnstatus->data[1] = status[1];
+				}
+			}
 			ext_supplied (a, sup);
 			jv_free (sup);
 			g.supply = NULL;
@@ -4324,9 +4437,11 @@ cob_cobul_file_pre (cob_cobul_prog *p, cob_file *f, const int op,
 /* After a file statement.  record is the record written, when the
    statement writes one. */
 void
-cob_cobul_file (cob_cobul_prog *p, cob_file *f, const int op,
+cob_cobul_file (cob_cobul_prog *p, cob_file *f, const int kind,
 		cob_field *record)
 {
+	const int	next = kind == COB_COBUL_OP_READ_NEXT;
+	const int	op = next ? COB_COBUL_OP_READ : kind;
 	struct act	*a = find_act (p);
 	struct sb	b = { NULL, 0, 0 };
 
@@ -4338,7 +4453,8 @@ cob_cobul_file (cob_cobul_prog *p, cob_file *f, const int op,
 	ev_at (&b, a);
 	sb_put (&b, ",\"file\":");
 	sb_json_str (&b, f->select_name);
-	sb_printf (&b, ",\"stmt\":\"%s\",\"status\":", file_ops[op]);
+	sb_printf (&b, ",\"stmt\":\"%s\"%s,\"status\":", file_ops[op],
+		   next ? ",\"next\":true" : "");
 	if (f->file_status) {
 		sb_json_bytes (&b, f->file_status, 2);
 	} else {
@@ -4408,7 +4524,7 @@ cob_cobul_accept_pre (cob_cobul_prog *p, cob_field *f, const char *source)
 	sb_json_str (&b, source);
 	sb_put (&b, ",\"field\":");
 	sb_field_at (&b, p, f);
-	sup = ext_result (&b, a, PEND_ACCEPT, TAPE_ACCEPT, source, NULL);
+	sup = ext_result (&b, a, PEND_ACCEPT, TAPE_ACCEPT, source, NULL, 0);
 	sb_free (&b);
 	if (!sup) {
 		return 0;
@@ -4556,7 +4672,7 @@ cob_cobul_call_pre (cob_cobul_prog *p, const char *name, cob_field *name_field,
 		sb_putc (&b, ']');
 		sup = ext_result (&b, a,
 				  (flags & 1) ? PEND_CALL_HANDLED : PEND_CALL,
-				  TAPE_CALL, a->call_name, NULL);
+				  TAPE_CALL, a->call_name, NULL, 0);
 		sb_free (&b);
 		if (sup) {
 			const struct jv	*args = j_get (sup, "args");
@@ -4585,6 +4701,16 @@ cob_cobul_call_pre (cob_cobul_prog *p, const char *name, cob_field *name_field,
 				}
 			}
 			ext_supplied (a, sup);
+			if (j_bool (sup, "stop")) {
+				/* it does not come back: an abend routine */
+				const int	st = rc && rc->t == J_NUM
+						   ? a->supplied_rc : 1;
+				jv_free (sup);
+				g.supply = NULL;
+				cob_cobul_call_post (p, 0);
+				cob_cobul_stop_run (p, st);
+				cob_stop_run (st);
+			}
 			jv_free (sup);
 			g.supply = NULL;
 			return failed ? 2 : 1;

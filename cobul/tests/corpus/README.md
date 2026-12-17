@@ -81,7 +81,8 @@ outcomes (the other 11 cannot be reached). `test_sql.py` plays them.
 
 ## CardDemo's programs with SQL
 
-`carddemo/db2/` has the three CICS programs of CardDemo that use embedded SQL
+`carddemo/db2/` has the batch program `COBTUPDT`, which reads a file and updates
+a table, and the three CICS programs of CardDemo that use embedded SQL
 (`COPAUS2C`, `COTRTLIC`, `COTRTUPC`), with their copybooks, map copybooks and
 DCLGEN members, from `app/app-transaction-type-db2` and
 `app/app-authorization-ims-db2-mq`; same licence as the rest (`LICENSE`,

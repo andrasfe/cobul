@@ -26,6 +26,7 @@ all it asks for.
 | The tape: results of outbound calls from a file, beyond the spec | done |
 | Witness generator (`witgen.py`), beyond the spec | done |
 | `EXEC SQL` as calls, beyond the spec | done |
+| Files answered from the tape in `witgen.py` (batch programs), beyond the spec | done |
 | Solver (`solve.py`): inputs worked out from the code, beyond the spec | done |
 
 ## Build
@@ -289,14 +290,16 @@ stop = s.supply(status="00", record="001RECORD")   # or s.cont(): let it happen
   (the arguments as they are); or `source`.
 - **`supply`** gives the result and resumes; `continue` lets the operation
   happen.
-  - File: `"status":"00"` (two digits) and, for a `READ`, `"record"`. The
+  - File: `"status":"00"` (two digits, or a 9 and any byte, as VSAM reports
+    through a status on z/OS) and, for a `READ`, `"record"`. The
     status is stored as the runtime stores it, with the exception that goes
     with it, so `AT END`, `INVALID KEY` and the declaratives behave as after a
     real operation. The record is padded with spaces to the record area.
   - `CALL`: `"args":[...]` (the arguments as they should be afterwards;
     `null` leaves one as it is), `"return_code"`, and `"exception":true` to
     take the `ON EXCEPTION` branch. A failure is refused for a `CALL` without
-    `ON EXCEPTION`. A `CALL` of a cobul-compiled program can be supplied too.
+    `ON EXCEPTION`. `"stop":true`: it does not return, as an abend routine
+    does not; the run ends with `return_code`, or 1. A `CALL` of a cobul-compiled program can be supplied too.
   - `ACCEPT`: `"value"`.
 - The `external` event that follows says `"supplied": true`. For a `CALL`
   it has `arg_fields` as the pending stop does.
@@ -310,7 +313,11 @@ stop = s.supply(status="00", record="001RECORD")   # or s.cont(): let it happen
   is for another one, and for every CALL after the last result, `otherwise`
   is the result (default: nothing changes, return code 0). Unlike the tape,
   this never ends the run. `{"cmd":"answers","off":true}` ends it. A copy
-  inherits what its mark had.
+  inherits what its mark had. `"ops":"call,file"` answers file statements
+  too: a result says which one it is for with `"file"`, `"stmt"` and
+  `"line"`, and without one the statement works (00), but a `READ` of the next
+  record finds the end of the file (10). `"ends":["CEE3ABD"]` names programs
+  whose `CALL` ends the run.
 - Supplying does not make a run edited.
 - A pending stop does not end a `run_to` or `finish` that is under way.
 - In a copy (stage 2) a supplied file operation is not a real one, so the
@@ -352,6 +359,7 @@ values only:
 - **`CALL`**: `"args"`, the arguments as they are afterwards, in the order
   of `USING`; `"return_code"`; `"exception": true` to take `ON EXCEPTION`.
   Everything is optional: `{}` is a call that changed nothing and returned 0.
+  `"stop": true` ends the run there.
 - **A value** (an argument, an `ACCEPT` value, a field) is a string or a
   number, stored as a `MOVE` would store it; `null`, which leaves the item
   as it is; or `{"hex": "..."}`, the exact bytes. A written tape gives both
@@ -757,8 +765,16 @@ from 3 to 2 is kept as a step towards the branch for 0.
 - **The buffer's length** (`EIBCALEN`) is raised to `--bufsize` when a
   witness uses bytes beyond the length it has: `MOVE DFHCOMMAREA
   (1:EIBCALEN)` copies no more than it is told.
-- **Files are not an input.** A program that does a file operation is
-  refused at once.
+- **File statements** are answered from the witness like calls: a status the
+  statement can give (`files.py`), and for a `READ` fields of the record.
+  With none given it works, and a `READ` of the next record finds the end of
+  the file, so that a run with nothing set ends. A `READ` by a key never gets
+  another key than it asked for. Repeating what was returned in one round of a
+  loop gives runs with more records.
+- **Calls that do not return** (`CEE3ABD`, `--ends NAME`) end the run.
+- **Parameters.** A program with `PROCEDURE DIVISION USING` that is not CICS
+  is called by a driver written for it; the longest parameter is the buffer,
+  the others are entry values.
 - **Ended from outside** (interrupt, terminate), it writes what it has
   found and exits with 130.
 - A `HANDLE` label is taken once: the result after the one that sets
@@ -798,9 +814,16 @@ reached. Those are what this is for.
 - **"Impossible" is checked too.** With known inputs the same code retraces
   a run. At the end every witness is retraced, and unless the model makes
   each one's decisions in the same order as the program did, nothing is
-  called impossible. Paths that could not be followed, and loops after 16
-  rounds, are kept account of: if one could lead to the outcome, it is not
-  called impossible either.
+  called impossible. Paths that could not be followed are kept account of: if
+  one could lead to the outcome, it is not called impossible either.
+- **Loops without an end.** A loop whose end depends on inputs (read until
+  the end of the file) is run for 16 rounds. Then one more is run from a
+  state that stands for all further ones: each byte a round changes is any of
+  the values it is ever given, when those are a few known ones (a flag, a
+  switch), and any byte at all when not. Which bytes those are is found by
+  running the round until no more of them turn up. What cannot be reached from
+  there cannot be reached after any number of rounds; what can is not used as
+  an answer, because the state may be one that never comes about.
 - **When all outcomes are covered or impossible the search ends.** For most
   CardDemo programs that is after one or two seconds.
 
@@ -879,6 +902,8 @@ no run can have: the reason such findings are counted apart.
 
 Limits of the method as built:
 
+- Records are not checked against each other (order of keys, what was written
+  before), nor SQL results against the statement.
 - The solver does not follow `SEARCH`, `UNSTRING`, pointers, or an item
   addressed by a number that can be anything. There the search is on its
   own, and it traces a value to an input only when a field holds the
@@ -979,7 +1004,7 @@ writing and replaying tapes).
 ## Tests
 
 ```
-cd cobul/tests && pytest -q        # about eleven minutes, 1194 tests
+cd cobul/tests && pytest -q        # about a quarter of an hour, 1219 tests
 python3 memcheck.py                # macOS: the runtime under Guard Malloc
 python3 bench.py                   # speed
 ```
@@ -998,6 +1023,7 @@ python3 bench.py                   # speed
 | `test_parafuzz.py` | the paragraph fuzzer and the field-use lists, named operands and collected events it uses; copied and joined values, many-part conditions, function values, pieces of an item, texts compared for order, threads |
 | `test_witgen.py` | the witness generator, with 1 and with 4 threads: 29 of the 30 outcomes of `programs/WITDEMO.cbl` from nothing, its `READ` through three edits that pass in one run, and the one outcome only a paragraph reaches; from the source alone, for a CICS program as they are usually written (`WITCOMM.cbl`) and one that is not CICS; what it says when it cannot; with the solver, without Z3, and with a model that strays |
 | `test_witgen_corpus.py` | the 138 tapes found for `COACTUPC`: each plays back with the outcomes recorded, 736 of 774 together; the solver's model retraces each, and finds the other 38 impossible; the 21 paragraph-only findings tried again |
+| `test_files.py` | files: all 50 outcomes of `programs/FILEDEMO.cbl` covered (47) or impossible (3); that an outcome which needs forty records is never called impossible, with loops cut to 2 and to 5 rounds; ten CardDemo batch programs, each outcome covered or impossible; the solver's model against runs on CardDemo's real data; tapes written by hand, a `USE` procedure, a VSAM status, an abend; a program that never ends with nothing set; what is refused |
 | `test_sql.py` | `EXEC SQL`: what each statement becomes; `WHENEVER`, SQL in copybooks, a missing `SQLCA`; all 36 outcomes of `programs/SQLDEMO.cbl`; a tape of rows written by hand; CardDemo's three CICS programs with SQL, each outcome covered or impossible |
 | `test_solve.py` | the solver, on `programs/SOLVE.cbl`: with known inputs its model makes the real program's decisions in the same order (150 runs), with unknown ones its conditions give the outcomes of any run; every outcome is found, and works, or is impossible; its formulas against the runtime and against Z3 |
 | `test_witness_corpus.py` | Specter's witnesses from the corpus: stock against cobul on 511 inputs |
@@ -1064,7 +1090,8 @@ What is run of spec section 10:
   `CBACT01C` a stand-in replaces the assembler routine `COBDATFT`. The other
   seven need several files and the JCL's set-up (`CBACT04C`, `CBTRN01C`,
   `CBTRN02C`, `CBTRN03C`), are subprograms (`CBSTM03B`, `CSUTLDTC`) or wait
-  on an assembler routine (`COBSWAIT`); they are not run.
+  on an assembler routine (`COBSWAIT`); they are not run on real files. From
+  tapes the first five of them are (`test_files.py`).
 - **Specter samples (3)**: their mock builds are compared with stock on
   Specter's witnesses and on its witness search, above.
 

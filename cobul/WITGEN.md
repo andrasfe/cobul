@@ -76,18 +76,23 @@ compiler will not do; the program has to be compiled by this fork, which
 ## 2. Which programs it works for
 
 A witness is made of two kinds of input: **values the program is entered
-with**, and **the result of every `CALL` it makes**. Programs whose
+with**, and **the result of everything it asks of the outside**: each
+`CALL`, each CICS command, each SQL statement, each file statement. Programs
+whose
 behaviour depends on those and nothing else are the ones witgen can work
 on.
 
 | Program | Works? | How |
 |---|---|---|
 | CICS program (`EXEC CICS` in the source) | yes | detected by itself. The entry values are the EIB (`EIBCALEN`, `EIBAID`) and the communication area; every `EXEC CICS` command is a call whose result the witness gives |
-| Program with no files, whose inputs are working-storage items | yes | name the items that are inputs with `--entry NAME` (one each) |
+| Program whose inputs are working-storage items | yes | name the items that are inputs with `--entry NAME` (one each) |
+| Program with parameters (`PROCEDURE DIVISION USING`) that is not CICS | yes | detected by itself. The parameters are inputs: a driver made for the program, `WITRUN`, passes them |
 | Program that calls subprograms | yes | each `CALL` is answered from the witness, whether the subprogram exists or not. The subprogram is not run |
-| Program that reads or writes files (`READ`, `WRITE`, `OPEN`) | **no** | witgen stops at once and says so. Records of files are not an input it knows |
+| Program that reads or writes files | yes | detected by itself. Every file statement is answered from the witness: its file status and, for a `READ`, the record. No file is needed and none is made. Section 7b |
+| Program with `SORT ... USING` or `GIVING`, or `MERGE` | no | witgen says so: these read and write whole files without a statement to answer |
 | Program with `EXEC SQL` (embedded Db2), with or without CICS | yes | detected by itself. Every SQL statement is a call whose result the witness gives: the SQLCODE and the values it returns. Add `-I` for the directory of the DCLGEN members. Section 7a |
-| Program with `EXEC DLI` (IMS) | no | there is no preprocessor for it here |
+| Program with `EXEC DLI` (IMS) | no | there is no preprocessor for it here. IMS through `CALL 'CBLTDLI'` works: it is a `CALL` |
+| Program that looks at z/OS control blocks (`SET ADDRESS OF ... TO` a system pointer) | no | there are none here |
 | Program that stock GnuCOBOL 3.2 cannot compile | no | the compile error is shown |
 
 ## 3. Running it
@@ -100,6 +105,7 @@ cobul/witgen.py --source PROG.cbl [-I DIR]... --out DIR [options]
 `EXEC CICS` or `EXEC SQL`, it is first rewritten (each command becomes a
 `CALL 'CICS'` or `CALL 'SQL'`, in its copybooks too)
 and a small driver, `CICSRUN`, is compiled to enter it the way CICS would.
+A program with parameters gets a driver of its own, `WITRUN`.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -109,7 +115,8 @@ and a small driver, `CICSRUN`, is compiled to enter it the way CICS would.
 | `--seconds N` | 600 | when to stop. The search stops earlier by itself when it has nothing left to try |
 | `--threads N` | processors less two, at most 8 | runs made at the same time |
 | `--solvers N` | half of `--threads` | processes that work out inputs from the code, beside the search. 0: none |
-| `--entry NAME` | for CICS: `EIBCALEN`, `EIBAID` | an item of the main program that is an input. Not needed for CICS programs |
+| `--entry NAME` | for CICS: `EIBCALEN`, `EIBAID` | an item of the main program that is an input. Not needed for CICS programs, nor for parameters |
+| `--ends NAME` | `CEE3ABD`, `ILBOABN0` | a program whose `CALL` does not return, such as an abend routine: the run ends there. Repeatable; adds to the two |
 | `--bufsize N` | 2000 | CICS: how many bytes of the communication area are an input. Make it at least the length of the program's `DFHCOMMAREA` |
 | `--program NAME` | the `PROGRAM-ID` in the source | |
 | `--cobc PATH`, `--cobc-flag FLAG` | | another compiler; one more compiler flag (repeatable) |
@@ -284,6 +291,7 @@ COBUL_TRACE=/tmp/w0009.trace.jsonl \
 |---|---|
 | `COBUL_TAPE` | the tape |
 | `COBUL_TAPE_CALLS='!PROG'` | every call is answered from the tape except the driver's call of the program itself. Always give it as shown |
+| `COBUL_TAPE_OPS=call,file` | for a program with files: file statements are answered from the tape too. `report.txt.json` has it under `replay` when it is needed. Without it the program opens real files |
 | `COBUL_TRACE` | optional: every event of the run is written here, one JSON object a line |
 | `COB_LIBRARY_PATH` | where the compiled program is (GnuCOBOL's own variable) |
 
@@ -335,6 +343,7 @@ for wid in rep["witnesses_needed"]:
     env = {**os.environ, "COB_LIBRARY_PATH": rep["replay"]["cwd"],
            "COBUL_TAPE": str(out / wits[wid]["tape"]),
            "COBUL_TAPE_CALLS": "!" + rep["program"],
+           "COBUL_TAPE_OPS": rep["replay"]["env"].get("COBUL_TAPE_OPS", "call"),
            "COBUL_TRACE": str(trace)}
     p = subprocess.run(rep["replay"]["command"], cwd=rep["replay"]["cwd"],
                        env=env, capture_output=True)
@@ -417,7 +426,7 @@ what it found out, in `solver`:
 | `solver` | `impossible` | Meaning |
 |---|---|---|
 | `impossible` | `true` | no entry values and no call results make the program do this. It needs no test. Typical: a paragraph nothing performs; a test for a value that an earlier check has already ruled out |
-| `loops` | `false` | none do within 16 rounds of a loop that can go on for any number of them. As good as impossible, usually; not proved |
+| `loops` | `false` | none do within 16 rounds of a loop that can go on for any number of them, and what further rounds could do was not ruled out |
 | `not followed` | `false` | none do as far as the program could be followed. The log names the statements that could not |
 | `time`, `computations` | `false` | not decided: the question was too hard |
 | `wrong` | `false` | an answer was found and did not work in the program |
@@ -426,7 +435,8 @@ what it found out, in `solver`:
 Take `impossible` with these conditions, which are the solver's picture of
 the world: a command's RESP is between 0 and 128; the communication area is
 not longer than `--bufsize`; a command changes the items it delivers into
-(`INTO`, `RESP` and so on) and no others; a HANDLE label is taken once in a
+(`INTO`, `RESP` and so on) and no others; a file statement gives one of the
+statuses it can give (section 7b); a HANDLE label is taken once in a
 run; today's date is today's. Every witness is checked against the model
 (`model_strays`), and if one differs nothing is called impossible.
 
@@ -550,9 +560,82 @@ Nothing has to be done beyond `-I` for the members the program includes.
 |---|---|---|---|---|---|---|---|---|
 | `COPAUS2C` | 244 | 2 | 2 of 2 | 6 of 6 | 0 | 0 | 4 | 1 |
 | `COTRTUPC` | 1,702 | 4 | 63 of 65 | 257 of 282 | 25 | 0 | 61 | 11 |
-| `COTRTLIC` | 2,098 | 10 | 59 of 63 | 317 of 328 | 11 | 0 | 66 | 197 |
+| `COTRTLIC` | 2,098 | 10 | 59 of 63 | 317 of 328 | 11 | 0 | 68 | 169 |
 
-The fourth, `COBTUPDT`, reads a file and is refused.
+The fourth, `COBTUPDT`, reads a file as well: it is in the next section.
+
+## 7b. Programs with files
+
+Nothing has to be done for them, and no file is needed.
+
+- **Each file statement is answered from the tape**: `OPEN`, `CLOSE`, `READ`,
+  `WRITE`, `REWRITE`, `DELETE`, `START`. Its result is the file status and,
+  for a `READ` that works, the record:
+
+  ```
+  {"op": "file", "file": "TRAN-FILE", "stmt": "OPEN", "status": "00"}
+  {"op": "file", "file": "TRAN-FILE", "stmt": "READ", "status": "00", "record": "D000017..."}
+  {"op": "file", "file": "TRAN-FILE", "stmt": "READ", "status": "00", "fields": {"ITEM-ACCT": "000018"}}
+  {"op": "file", "file": "TRAN-FILE", "stmt": "READ", "status": "10"}
+  {"op": "file", "file": "TRAN-FILE", "stmt": "CLOSE", "status": "00"}
+  ```
+
+  Two ways to give a record: `record` is all of it as text, spaces to the
+  end; `fields` sets items of the record, and the rest stays what the record
+  area held before. witgen writes the second. `file` is the name in the
+  `SELECT`. `AT END`, `INVALID KEY`, `READ ... INTO` and `USE` procedures do
+  what they do after a real operation with that status.
+- **Statuses are ones the statement can give**: a sequential `READ` gives
+  00, 04, 10, 30, 46, 47, not 23. On top of them any 9: `"9"` and a
+  second digit, or `"9"` and any byte, which is how VSAM's code arrives on
+  z/OS and what `IF STATUS NOT NUMERIC` looks for. The list is
+  `cobul/files.py`.
+- **A record read by its key has that key.** Otherwise records are what the
+  branch needs: **they are not checked against each other**. A sequential
+  read of an indexed file may return keys out of order, a record written may
+  not be there when it is read, a `READ` may work on a file whose `OPEN`
+  failed. To run the program against real files, make them from the records
+  on the tape and look at these three things.
+- **Programs that end in an abend routine** end there: the tape has
+  `{"name": "CEE3ABD", "stop": true}`, and the exit status is
+  `return_code`, or 1. Without that, the run would go on after the abend as
+  it never does on z/OS.
+- **More records.** When a branch needs many (a page of a report is full, a
+  counter reaches a number), the search repeats a record of a run, as often
+  as the numbers the program compares things with suggest.
+- **Impossible, with loops that have no end.** A program that reads to the
+  end of a file can go round any number of times. The solver follows 16
+  rounds; all further ones it takes together, as one round from a state in
+  which everything the loop changes has any value it could have. What is
+  impossible from there too is impossible.
+
+| Program (CardDemo) | Lines | Paragraphs reached | Outcomes in whole runs | Impossible | Left open | Tapes needed | Seconds |
+|---|---|---|---|---|---|---|---|
+| `CBACT01C` | 430 | 16 of 16 | 45 of 46 | 1 | 0 | 12 | 1 |
+| `CBACT02C` | 178 | 5 of 5 | 23 of 24 | 1 | 0 | 4 | 1 |
+| `CBACT03C` | 178 | 5 of 5 | 23 of 24 | 1 | 0 | 4 | 1 |
+| `CBACT04C` (parameters) | 652 | 22 of 22 | 93 of 94 | 1 | 0 | 19 | 2 |
+| `CBCUS01C` | 178 | 5 of 5 | 23 of 24 | 1 | 0 | 4 | 1 |
+| `CBSTM03B` (parameters) | 230 | 14 of 14 | 32 of 32 | 0 | 0 | 17 | 1 |
+| `CBTRN01C` | 494 | 18 of 18 | 71 of 72 | 1 | 0 | 16 | 1 |
+| `CBTRN02C` | 731 | 26 of 26 | 105 of 106 | 1 | 0 | 25 | 6 |
+| `CBTRN03C` | 649 | 26 of 26 | 91 of 92 | 1 | 0 | 20 | 15 |
+| `COBTUPDT` (SQL) | 237 | 9 of 9 | 32 of 32 | 0 | 0 | 11 | 1 |
+| `PAUDBLOD` (IMS calls) | 369 | 16 of 17 | 37 of 38 | 1 | 0 | 8 | 2 |
+| `PAUDBUNL` (IMS calls) | 317 | 10 of 11 | 26 of 26 | 0 | 0 | 6 | 4 |
+| all 12 | | 172 of 174 | 601 of 610 | 9 | 0 | | 36 |
+
+An impossible branch can be a bug. Eight of the nine are the `ELSE` of `IF
+END-OF-FILE = 'N'` inside `PERFORM UNTIL END-OF-FILE = 'Y'`. In seven programs
+nothing is in it. In `CBACT04C` it is where the last account would be updated:
+a tape with one account shows its interest written as a transaction and the
+account never rewritten. The ninth, in `PAUDBLOD`, is a check of a status that
+a missing `END-IF` put inside `IF PAUT-PCB-STATUS = SPACES`: a child record
+whose parent is not found is dropped without a word.
+
+Three CardDemo programs with files are not here. `CBEXPORT` and `CBIMPORT`
+name a record key that is not in the record, which GnuCOBOL does not compile;
+`CBSTM03A` looks at z/OS control blocks.
 
 ## 8. How it works, and how long it takes
 
@@ -577,6 +660,7 @@ search is over.
 | `tests/programs/WITDEMO.cbl` | 5 paragraphs, 15 decisions | 1 s | 29 of 30 outcomes; 1 impossible |
 | CardDemo `COSGN00C` | 6 paragraphs, 10 decisions | 1 s | 20 of 20 |
 | CardDemo `COCRDUPC` | 47 paragraphs, 144 decisions, 1,560 lines | 4 s | 273 of 288; 15 impossible |
+| CardDemo `CBTRN02C`, batch, six files | 26 paragraphs, 53 decisions, 731 lines | 6 s | 105 of 106; 1 impossible |
 | CardDemo `COACTUPC` | 101 paragraphs, 387 decisions, 4,236 lines | 2 min 15 s | 736 of 774; 38 impossible. 700 after 78 s |
 
 With `--solvers 0` most of these take the whole time they are given:
@@ -601,8 +685,9 @@ thousands. `--threads` spreads them over processors.
 | `witgen: PROG does not compile` followed by `error: NAME: No such file or directory` | a copybook was not found | add its directory with `-I`. Map copybooks are often in a directory of their own |
 | `... does not compile` with other errors | GnuCOBOL does not accept the source | the whole compiler output is in `found/build/PROG.cobc.log`. `--cobc-flag` adds a flag (for example another `-std=`) |
 | `cicspp: line N: command needs 6 lines, has 5; later lines move` | an `EXEC CICS` or `EXEC SQL` command was too dense to rewrite in place | harmless, but line numbers after line N are off by the difference |
-| `witgen: PROG does a file operation (line N ...)` | the program reads or writes a file | not a program witgen can work on (section 2) |
-| `witgen: the run with nothing set does not end` | the program loops when entered with nothing, or needs more than 50,000 events | check the loop at the paragraph the trace ends in; a program that waits for input it never gets is the usual cause |
+| `witgen: PROG sorts whole files` | `SORT ... USING` or `GIVING`, or `MERGE` | not a program witgen can work on (section 2) |
+| The program fails opening a file when a tape is replayed | `COBUL_TAPE_OPS` was not set | set it to `call,file`, as `replay` in `report.txt.json` says |
+| `the run with nothing set does not end: the solver is asked for one that does` | the program loops until a call returns something, and no call does | nothing. If it then stops with `... and no other was found`, the loop needs something the solver cannot work out, or more than 50,000 events |
 | `real run of wNNNN differs from its copy` in the log, `real_mismatch` above 0 | a replay did not take the outcomes the search saw | should not happen; the witness is still recorded with what the replay took. Report it |
 | `solver: not used: ...` | there is no solver, and why: `z3-solver` is not installed, the program was not compiled with `-fcobul-code`, or the place of an input in it is not known | install it as the line says, or use `--source`. The search itself is not affected |
 | `solver: not followed: line N: ...` | a statement the solver has no model for; what comes after it on that path is left out | nothing. What it says is `impossible` takes that into account |
@@ -667,8 +752,8 @@ returns `(None, run)` with `run.events`, every event of the run.
 ## 11. Limits
 
 - **Inputs are entry values and call results, nothing else.** A branch
-  that depends on the date (`FUNCTION CURRENT-DATE`), on a file, or on
-  working storage that nothing in the run sets cannot be taken by a
+  that depends on the date (`FUNCTION CURRENT-DATE`), on what `ACCEPT` gets,
+  or on working storage that nothing in the run sets cannot be taken by a
   witness. It may still turn up in `paragraph_only.jsonl`.
 - **Called programs are not run.** A `CALL` is answered with what the
   witness says it returns. What the real subprogram would return for those
@@ -680,7 +765,9 @@ returns `(None, run)` with `run.events`, every event of the run.
   unknown text, pointers and others are not: the path behind one is left to
   the search, which finds where a value comes from only when it arrives
   unchanged.
-- **Loops are followed for 16 rounds** when their end depends on inputs.
-- **SQL and other results are not checked for sense** (section 7a).
+- **Inputs are taken from the first 16 rounds of a loop** whose end depends
+  on inputs (3 for a loop inside such a loop in a large program). The search
+  can go further (section 7b).
+- **SQL results and records are not checked for sense** (sections 7a, 7b).
 - **One transaction, one program.** `XCTL` and `LINK` are calls like any
   other; the program transferred to is not entered.

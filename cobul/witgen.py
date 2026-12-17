@@ -64,6 +64,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from cobulctl import CobulError, Controller        # noqa: E402
 from parafuzz import Explorer, Table, typed_values  # noqa: E402
+import files as F                                   # noqa: E402
 import solve                                        # noqa: E402
 
 COLLECT = ["decision", "boundary", "prog_enter", "prog_exit", "external"]
@@ -76,6 +77,7 @@ VARIANTS = 1                 # other values kept for a finding that was lifted
 RESPS = (13, 20, 1, 12, 14, 15, 16, 22, 27, 36, 70)     # RESP values given
 SQLCODES = (100, -911, -803, -532, -805, -904, -305, 1)      # SQLCODEs given
 VARIED = 2                   # runs in which each call is given other results
+AGAIN = (1, 4, 24, 70)       # more rounds of a loop, see more_rounds
 MORE_TRIALS = 5              # the trials an arrival gets are raised by this,
 MOST_TRIALS = 25             # ... up to this many times the number asked for
 VALUES = 24                  # compared values kept per operand of a decision
@@ -189,7 +191,7 @@ class Solving:
 
     def __init__(self, gen, processes):
         self.gen, self.n = gen, processes
-        self.program = solve.Program(gen.cwd, gen.program)
+        self.program = solve.Program(gen.cwd, gen.program, gen.ends)
         p = self.program
         solve.calc(p.truncate)      # in the main thread, see there
         own = gen.driver.program == gen.program
@@ -202,7 +204,7 @@ class Solving:
             self.entry[name] = f["id"]
         self.buffer = None
         if gen.buffer:
-            f = p.by_name.get("DFHCOMMAREA")
+            f = p.by_name.get("DFHCOMMAREA") or p.by_name.get(gen.buffer)
             if not f or f["storage"] != "LINKAGE":
                 raise ValueError(f"where {gen.buffer} is in {gen.program} "
                                  f"is not known")
@@ -223,7 +225,7 @@ class Solving:
             gen.shut(c)
         self.pool = _processes(processes, solve.work_init, (
             gen.cwd, gen.program, self.start, list(self.entry.values()),
-            self.buffer, gen.bufsize))
+            self.buffer, gen.bufsize, gen.ends))
         with hidden():
             self.about = [self.pool.submit(solve.work_about)
                           for _ in range(processes)]
@@ -277,12 +279,16 @@ class Solving:
         if not found:
             self.answers[x] = why
             return
-        wit = self.witness(*found)
-        run, = g.plays([wit]) if g.procs is None else \
-            list(g.procs.map(_worker_play, [(wit.entry, wit.results, [])]))
-        self.answers[x] = "found" if x in run["cov"] else "wrong"
+        for proposal in found:
+            wit = self.witness(*proposal)
+            run, = g.plays([wit]) if g.procs is None else \
+                list(g.procs.map(_worker_play, [(wit.entry, wit.results, [])]))
+            if x in run["cov"] and run["end"]:
+                break
+        worked = x in run["cov"] and run["end"]
+        self.answers[x] = "found" if worked else "wrong"
         d = self.program.decisions[x[0]]
-        if x not in run["cov"]:
+        if not worked:
             g.stats["solver_wrong"] += 1
             g.log(f"solver: its inputs for {d['stmt']} at line {d['line']} "
                   f"{'true' if x[1] else 'false'} did not work")
@@ -307,11 +313,15 @@ class Solving:
         for line, name, text, fields in calls:
             values = {}
             for fid, items in fields.items():
-                if fid != "return_code":
+                if fid not in ("return_code", "status"):
                     values |= {HANDLE if self.program.fields[i]["name"] == HANDLE
                                else f"#{i}": v for i, v in items.items()}
             w.results.append({"_cmd": f"{line}:{name} {text}", "_name": name,
                               "fields": values})
+            if name in self.program.files:
+                w.results[-1]["_op"] = "file"
+                w.results[-1]["status"] = fields["status"].decode("latin-1")
+                continue
             if "return_code" in fields:
                 w.results[-1]["return_code"] = fields["return_code"][0]
         return w
@@ -334,7 +344,8 @@ class Solving:
                 got = solve.deep(lambda: solve.retrace(
                     p, self.start, entry,
                     [{**r.get("fields", {}),
-                      "return_code": r.get("return_code", 0)}
+                      "return_code": r.get("return_code", 0),
+                      **({"status": r["status"]} if "status" in r else {})}
                      for r in g.answers(w)],
                     buffer=self.buffer, bufsize=g.bufsize))
             except Exception:       # noqa: BLE001
@@ -357,12 +368,13 @@ class Gen:
     def __init__(self, argv, cwd, env, program, outdir, *,
                  buffer=None, bufsize=2000, buflen=None, entry_scalars=(),
                  budget=300, seed=1, timeout=5.0, max_events=50000,
-                 jobs_per_para=4, threads=1, solvers=0):
+                 jobs_per_para=4, threads=1, solvers=0, ends=solve.ENDS):
         self.args = dict(argv=[str(a) for a in argv], cwd=str(cwd), env=env,
                          program=program, outdir=str(outdir), buffer=buffer,
                          bufsize=bufsize, buflen=buflen,
                          entry_scalars=list(entry_scalars), timeout=timeout,
-                         max_events=max_events)
+                         max_events=max_events, ends=list(ends))
+        self.ends = list(ends)
         self.procs = None
         self.argv = [str(a) for a in argv]
         self.cwd, self.env, self.program = cwd, env, program
@@ -431,6 +443,9 @@ class Gen:
         self.driver = Table(self.root.hello["fields"])
         self.table = Table(Path(self.cwd) / f"{self.program}.cobul.json")
         self.m0 = self.root.mark()
+        self.files = self.file_list()
+        self.ops = "call,file" if self.files else "call"
+        self.read_keys = self.keyed_reads() if self.files else {}
         self.own = {}
         for d in self.table.decisions:
             if d.get("para") is not None:
@@ -452,6 +467,54 @@ class Gen:
             self.scratch, _ = self.play(Witness(), until=(FIRST_BOUNDARY, (0, 0)))
         if self.solvers:
             self.open_solver()
+
+    def file_list(self):
+        """The program's files: name -> {"records": [field numbers],
+        "organization"}"""
+        code = Path(self.cwd) / f"{self.program}.cobul.code.json"
+        if code.exists():
+            text = code.read_text()
+            if any(f'"cob_file_sort_{x}"' in text for x in ("using", "giving")):
+                self.close()
+                raise SystemExit(
+                    f"witgen: {self.program} sorts whole files (SORT ... "
+                    f"USING or GIVING).  That reads and writes them without "
+                    f"a statement a tape could answer: this program is not "
+                    f"one it can make witnesses for.")
+            return {f["name"]: f for f in json.loads(text).get("files", ())}
+        out = {}
+        for f in self.table.fields:
+            if f["parent"] is None and "file" in f:
+                out.setdefault(f["file"], {
+                    "name": f["file"], "records": [],
+                    "organization": "indexed"})["records"].append(f["id"])
+        return out
+
+    def keyed_reads(self):
+        """Line of each READ by a key -> the key, when it is in the record"""
+        out, code = {}, Path(self.cwd) / f"{self.program}.cobul.code.json"
+        areas = {i for f in self.files.values() for i in f["records"]}
+
+        def root(i):
+            while self.table.fields[i]["parent"] is not None:
+                i = self.table.fields[i]["parent"]
+            return i
+
+        def walk(x):
+            if isinstance(x, list):
+                for y in x:
+                    walk(y)
+            elif isinstance(x, dict):
+                if x.get("stmt") == "READ" and x.get("body") \
+                        and x["body"][-1].get("do") == "cob_read":
+                    k = (x["body"][-1]["args"][1] or {}).get("f")
+                    if k is not None and root(k) in areas:
+                        out[x["line"]] = k
+                for y in x.values():
+                    walk(y)
+        if code.exists():
+            walk(json.loads(code.read_text())["code"])
+        return out
 
     def open_solver(self):
         try:
@@ -501,14 +564,38 @@ class Gen:
     # ------------------------------------------------------------ plays
 
     def is_outbound(self, e):
-        """A CALL the program under test makes: its result comes from
-        the witness, whatever is called."""
-        return e.get("op") == "call" and e.get("prog") == self.program
+        """A CALL or a file statement of the program under test: its
+        result comes from the witness, whatever is called."""
+        return e.get("op") in ("call", "file") \
+            and e.get("prog") == self.program
+
+    def items_of(self, e):
+        """The items an outbound operation can fill: the arguments of a
+        CALL, the records of the file of a READ"""
+        if e.get("op") != "file":
+            return e.get("arg_fields", [])
+        if e.get("stmt") != "READ":
+            return []
+        line = e["at"]["line"] if "at" in e else e["line"]
+        key = self.read_keys.get(line)
+        at = None
+        if key is not None:
+            # a record read by its key has the key that was asked for
+            k = self.table.fields[key]
+            at = range(k["offset"], k["offset"] + k["size"])
+        return [f"#{f['id']}"
+                for i in self.files.get(e["file"], {}).get("records", ())
+                for f in self.table.elementary(i)
+                if not self.table.dims(f) and not (
+                    at and f["offset"] in at and f["id"] != i)]
 
     @staticmethod
     def cmd_text(e):
         """What tells one outbound call from another: where it is made
         and its leading literal arguments (the command text)."""
+        if e.get("op") == "file":
+            return f"{e['at']['line']}:{e['file']} {e['stmt']}" + \
+                (" NEXT" if e.get("next") else "")
         words = []
         for a, f in zip(e.get("args", []), e.get("arg_fields", [])):
             if isinstance(a, dict):         # the event after the call
@@ -559,6 +646,11 @@ class Gen:
             if r.get("_cmd"):
                 line, _, rest = r["_cmd"].partition(":")
                 e["line"], e["name"] = int(line), rest.split(" ")[0]
+                if r.get("_op") == "file":
+                    e["op"], e["file"] = "file", e.pop("name")
+                    e["stmt"] = rest.split(" ")[1]
+                    e.setdefault("status", "00" if e.get("fields") else
+                                 F.usual(e["stmt"], rest.endswith(" NEXT")))
             out.append(e)
         return out
 
@@ -574,12 +666,18 @@ class Gen:
             text = self.cmd_text(e)
             if k < len(given) and self.same_call(wit.results[k].get("_cmd"), text):
                 result = {a: v for a, v in given[k].items()
-                          if a not in ("line", "name")}
+                          if a not in ("line", "name", "op", "file", "stmt")}
             else:
-                result = {"fields": {HANDLE: "0"}} if jumped else {}
+                result = {"fields": {HANDLE: "0"}} \
+                    if jumped and e["op"] == "call" else {}
+            if e["op"] == "file":
+                # what the program had in the end, when nobody said
+                result["status"] = e.get("status") or result.get("status", "00")
+            elif e.get("name") in self.ends:
+                result["stop"] = True
             jumped = str(result.get("fields", {}).get(HANDLE, "0")) != "0"
-            out.append({"_cmd": text, "_name": e.get("name"),
-                        "arg_fields": e.get("arg_fields", []),
+            out.append({"_cmd": text, "_name": e.get("name") or e.get("file"),
+                        "_op": e["op"], "arg_fields": self.items_of(e),
                         "result": result})
         return out
 
@@ -626,7 +724,8 @@ class Gen:
                    **(v if isinstance(v, dict) else {"value": v})}
                   for n, v in wit.entry.items()),
                 {"cmd": "answers", "results": self.answers(wit),
-                 "calls": "!" + self.program, "otherwise": otherwise},
+                 "calls": "!" + self.program, "otherwise": otherwise,
+                 "ops": self.ops, "ends": self.ends},
                 {"cmd": "continue"}]
         c = self.root.rerun(self.m0, max_events=self.max_events, then=then)
         c.conn.settimeout(self.timeout)
@@ -933,8 +1032,12 @@ class Gen:
         if wit.entry:
             lines.append({"op": "entry", "fields": wit.entry})
         for r in wit.results:
-            lines.append({"name": r.get("_name"),
-                          **{k: v for k, v in r.items() if k[0] != "_"}})
+            e = {"name": r.get("_name")}
+            if r.get("_op") == "file":
+                e = {"op": "file", "file": r["_name"],
+                     "stmt": r["_cmd"].split(" ")[1]}
+            lines.append({**e, **{k: v for k, v in r.items()
+                                  if k[0] != "_" and (k != "fields" or v)}})
         return "".join(json.dumps(x) + "\n" for x in lines)
 
     def real_run(self, wit, name):
@@ -946,6 +1049,7 @@ class Gen:
         env = dict(self.env)
         env.update({"COBUL_TAPE": str(tape),
                     "COBUL_TAPE_CALLS": "!" + self.program,
+                    "COBUL_TAPE_OPS": self.ops,
                     "COBUL_TRACE": str(trace)})
         p = subprocess.run(self.argv, cwd=self.cwd, env=env,
                            capture_output=True, timeout=60)
@@ -960,7 +1064,8 @@ class Gen:
         if not dg["end"] or not self.shows_new(dg):
             return None
         cov = dg["cov"]
-        wit.results = [{**x["result"], "_cmd": x["_cmd"], "_name": x["_name"]}
+        wit.results = [{**x["result"], "_cmd": x["_cmd"], "_name": x["_name"],
+                        **({"_op": "file"} if x["_op"] == "file" else {})}
                        for x in dg["externals"]]
         if wit.key() in self.seen_keys:
             return None
@@ -1111,7 +1216,9 @@ class Gen:
             while len(w.results) <= k:
                 x = externals[len(w.results)] if len(w.results) < len(externals) \
                     else {}
-                w.results.append({"_cmd": x["_cmd"]} if x else {})
+                w.results.append({} if not x else {
+                    "_cmd": x["_cmd"], **({"_op": "file"}
+                                          if x["_op"] == "file" else {})})
             r = dict(w.results[k])
             fields = dict(r.get("fields", {}))
             if part:
@@ -1126,6 +1233,8 @@ class Gen:
             else:
                 fields[f"#{fid}"] = {"hex": payload} if kind == "hex" else payload
             r["fields"] = fields
+            if r.get("_op") == "file" and not str(r.get("status", "0"))[0] == "0":
+                r["status"] = "00"          # it has to return the record
             w.results[k] = r
         return w
 
@@ -1268,6 +1377,7 @@ class Gen:
                 else:
                     r[a] = v
             r.pop("_cmd", None)
+            r.pop("_op", None)
             w.results[k] = r
             delta.append(["result", k, result])
         return w, unlifted, delta
@@ -1345,6 +1455,20 @@ class Gen:
         get each value the program was seen to compare them with: the
         severity a date routine returns, a flag in a record."""
         out = []
+        where, _, stmt = cmd.partition(" ")
+        if where.partition(":")[2] in self.files:
+            f = self.files[where.partition(":")[2]]
+            out = [{"status": v} for v in (*F.statuses(
+                stmt.split(" ")[0], stmt.endswith(" NEXT"),
+                f["organization"]), *F.OTHER)]
+            for name in arg_fields:
+                r = self.table.field(name)
+                for e in ([r] if r["type"] != "group"
+                          else self.table.elementary(r["id"])):
+                    en = self.table.name_of(e)
+                    out += [{"status": "00", "fields": {f"#{e['id']}": v}}
+                            for v in sorted(self.compared.get(en, ()))[:8]]
+            return out
         cics = cmd.split(" ")[0].endswith(":CICS")
         resp = self.resp_field(cmd, arg_fields) if cics else None
         if resp:
@@ -1397,6 +1521,7 @@ class Gen:
                 what = next(iter(r.get("fields", r).items()))
                 out.append((w, f"w{wit.id:04d} with {cmd.split('(')[0].strip()} "
                                f"({what[0]} {what[1]!r})"))
+        out += self.more_rounds(wit)
         for i in range(0, len(out), 64):
             some = out[i:i + 64]
             for (w, why), dg in zip(some, self.plays(w for w, _ in some)):
@@ -1404,6 +1529,51 @@ class Gen:
                     self.consider(w, dg, why, "vary")
             if self.deadline and time.time() > self.deadline:
                 return
+
+    def more_rounds(self, wit):
+        """Runs with more records, or rows: what was returned between two
+        times the same statement was run, again and again.  A report's
+        second page needs as many lines as the first has; no change of
+        one value gets there.  How many: a few numbers, and as many as
+        make up a number the program compares something with."""
+        last, pairs, times = {}, {}, {}
+        wanted = {int(v) for vs in self.compared.values() for v in vs
+                  if len(v) < 10 and v.isdigit() and 2 < int(v) <= 500}
+        for k, r in enumerate(wit.results):
+            cmd = r.get("_cmd")
+            if cmd in last:
+                pairs[cmd] = last[cmd], k
+            last[cmd] = k
+            times[cmd] = times.get(cmd, 0) + (
+                str(r.get("status", "0"))[0] == "0")
+        out = []
+        for cmd, (i, k) in pairs.items():
+            aim = {v - times[cmd] + d for v in sorted(wanted)[:12]
+                   for d in (-1, 0, 1)}
+            for n in sorted({*AGAIN, *(n for n in aim if n > 0)}):
+                key = (cmd, n)
+                if self.varied.get(key, 0) >= VARIED or \
+                        len(wit.results) + n * (k - i) > 2000:
+                    continue
+                self.varied[key] = self.varied.get(key, 0) + 1
+                w = wit.clone()
+                w.results = [dict(r) for r in (
+                    wit.results[:k] + wit.results[i:k] * n + wit.results[k:])]
+                out.append((w, f"w{wit.id:04d} with {n} more rounds of "
+                               f"{cmd.split('(')[0].strip()}"))
+        return out
+
+    def first_run(self, seconds):
+        """The run with nothing set does not end.  One that does, from the
+        solver."""
+        if self.solving is None:
+            return
+        self.log("the run with nothing set does not end: the solver is "
+                 "asked for one that does")
+        while not self.witnesses and time.time() - self.t0 < seconds:
+            if not self.solving.step(wait=1.0) \
+                    and not self.solving.open_goals():
+                break
 
     def learn_compared(self, literals):
         """Values the fuzzer saw the program compare items with.  When
@@ -1612,16 +1782,16 @@ class Gen:
                        and e.get("how") == "blocked_io"), {})
             raise SystemExit(
                 f"witgen: {self.program} does a file operation (line "
-                f"{at.get('line')}, paragraph {at.get('para')}).  witgen "
-                f"gives a run its entry values and the results of its "
-                f"CALLs, not the records of files: this program is not one "
-                f"it can make witnesses for.  parafuzz.py fuzzes a "
-                f"paragraph with file results; the tape (COBUL_TAPE_OPS) "
-                f"replays them.")
+                f"{at.get('line')}, paragraph {at.get('para')}) that a "
+                f"tape cannot answer: this program is not one it can make "
+                f"witnesses for.")
         if r.end is None:
-            raise SystemExit(
-                f"witgen: the run with nothing set does not end "
-                f"({r.error or 'more than %d events' % self.max_events}).")
+            self.first_run(seconds)
+            if not self.witnesses:
+                raise SystemExit(
+                    f"witgen: the run with nothing set does not end "
+                    f"({r.error or 'more than %d events' % self.max_events}"
+                    f"), and no other was found.")
         self.consider(zero, r, "nothing set")
         while time.time() - self.t0 < seconds:
             if self.solving:
@@ -1897,6 +2067,8 @@ class WExplorer(Explorer):
         return super().attempt(sets, plan, why, focus)
 
     def default_result(self, desc):
+        if desc["op"] == "file":
+            return {"status": F.usual(desc["stmt"], desc.get("next"))}
         return {} if desc["op"] == "call" else None
 
     given = ()              # the run's own results from here on
@@ -1913,12 +2085,16 @@ class WExplorer(Explorer):
         fuzzed any further than the date routine.)  An item the trial
         set and the answer sets too gets the trial's value: what the
         trial varies is then the call's result."""
-        if desc["op"] != "call":
+        if desc["op"] not in ("call", "file"):
             return super().result_for(slot, desc, t)
-        own = {}
+        if desc.get("name") in self.gen.ends:
+            return {"stop": True}
+        desc["arg_fields"] = self.gen.items_of(desc)
+        own = self.default_result(desc) if desc["op"] == "file" else {}
         if slot < len(self.given):
             r = self.given[slot]
-            if Gen.same_call(r.get("_cmd"), f"{desc['line']}:{desc['name']}"):
+            if Gen.same_call(r.get("_cmd"), f"{desc['line']}:"
+                             f"{desc.get('name') or desc.get('file')}"):
                 own = {k: v for k, v in r.items() if k[0] != "_"}
         fields = dict(own.get("fields", {}))
         if fields:
@@ -1971,9 +2147,14 @@ class WExplorer(Explorer):
         return out
 
     def external_results(self, desc):
-        if desc["op"] != "call":
+        if desc["op"] not in ("call", "file"):
             return super().external_results(desc)
         out = []
+        if desc["op"] == "file":
+            f = self.gen.files.get(desc["file"], {})
+            out = [{"status": v} for v in (*F.statuses(
+                desc["stmt"], desc.get("next"),
+                f.get("organization", "indexed")), *F.OTHER)]
         for name in desc.get("arg_fields", []):
             f = self.table.field(name) if name else None
             if not f:
@@ -1987,13 +2168,15 @@ class WExplorer(Explorer):
             for s in subs:
                 sn = self.table.name_of(s)
                 values = [("value", v) for v in sorted(self.literals.get(sn, ()))]
+                ok = {"status": "00"} if desc["op"] == "file" else {}
                 for kind, v in values + typed_values(s):
                     if kind == "cond":
-                        out.append({"fields": {v: True}})
+                        out.append({**ok, "fields": {v: True}})
                     else:
-                        out.append({"fields": {
-                            sn: {"hex": v} if kind == "hex" else v}})
-        if self.table.field(HANDLE):
+                        out.append({**ok, "fields": {
+                            f"#{s['id']}" if ok else sn:
+                            {"hex": v} if kind == "hex" else v}})
+        if self.table.field(HANDLE) and desc["op"] == "call":
             out.append({"fields": {HANDLE: "1"}})   # the call abends
         return out
 
@@ -2032,6 +2215,7 @@ def report(g: Gen, path):
         "replay a tape      cd " + g.cwd + " && COB_LIBRARY_PATH="
         + g.env.get("COB_LIBRARY_PATH", "") + " COBUL_TAPE=" + str(g.out)
         + "/w0000.tape.jsonl COBUL_TAPE_CALLS='!" + g.program + "' "
+        + ("COBUL_TAPE_OPS=call,file " if g.files else "")
         + " ".join(g.argv),
         "", "paragraph: own outcomes in whole runs + only inside the "
         "paragraph / possible"]
@@ -2051,6 +2235,7 @@ def report(g: Gen, path):
         "env": {"COB_LIBRARY_PATH": g.env.get("COB_LIBRARY_PATH", ""),
                 "COBUL_TAPE": "<a tape of this directory>",
                 "COBUL_TAPE_CALLS": "!" + g.program,
+                **({"COBUL_TAPE_OPS": g.ops} if g.files else {}),
                 "COBUL_TRACE": "<optional: a file for the events>"}}
     summary = {
         "program": g.program, "table": str(Path(g.cwd) / f"{g.program}.cobul.json"),
@@ -2086,12 +2271,23 @@ def find_cobc(given=None) -> str:
                      "or give --cobc PATH")
 
 
+def parameters(where, program):
+    """The items a program is called with: [(name, size)]"""
+    table = json.loads((Path(where) / f"{program}.cobul.json").read_text())
+    using = json.loads(
+        (Path(where) / f"{program}.cobul.code.json").read_text())["using"]
+    return [(f["name"], f["size"] * f.get("occurs", {}).get("max", 1))
+            for f in (table["fields"][i] for i in using)]
+
+
 def build(source, includes, where, *, cobc=None, flags=(), program=None):
     """Compile a program for witgen.  Returns (command, program, is_cics).
 
     EXEC CICS and EXEC SQL are turned into CALLs (cics/cicspp.py), in the
     copybooks too.  A program with EXEC CICS is compiled as a module and run
-    by the driver cics/CICSRUN; any other is compiled as the main program.
+    by the driver cics/CICSRUN; one with PROCEDURE DIVISION USING as a module
+    and run by a driver made for it, WITRUN, which has the parameters in its
+    storage; any other is compiled as the main program.
     Everything goes to the directory `where`."""
     import re
     here = Path(__file__).resolve().parent
@@ -2144,8 +2340,22 @@ def build(source, includes, where, *, cobc=None, flags=(), program=None):
         compile_(["-x", "-fcobul", "-o", "CICSRUN",
                   str(here / "cics" / "CICSRUN.cbl")], "CICSRUN")
         return [str(where / "CICSRUN"), program], program, True
-    compile_(["-x", *traced, "-o", program, str(src)], program)
-    return [str(where / program)], program, False
+    if not re.search(r"\bPROCEDURE\s+DIVISION\s+USING\b", code, re.I):
+        compile_(["-x", *traced, "-o", program, str(src)], program)
+        return [str(where / program)], program, False
+    compile_(["-m", *traced, "-o", program, str(src)], program)
+    given = parameters(where, program)
+    driver = ["IDENTIFICATION DIVISION.", "PROGRAM-ID. WITRUN.",
+              "DATA DIVISION.", "WORKING-STORAGE SECTION."]
+    for name, size in given:
+        driver += [f"01  {name}", f"    PIC X({size}) VALUE LOW-VALUES."]
+    driver += ["PROCEDURE DIVISION.", f"    CALL '{program}' USING"]
+    driver += [f"        {name}" for name, _ in given]
+    driver += ["    END-CALL", "    GOBACK."]
+    drv = where / "WITRUN.cbl"
+    drv.write_text("".join(f"       {x}\n" for x in driver))
+    compile_(["-x", "-fcobul", "-o", "WITRUN", str(drv)], "WITRUN")
+    return [str(where / "WITRUN")], program, False
 
 
 def main(argv=None) -> int:
@@ -2204,6 +2414,10 @@ def main(argv=None) -> int:
                     help="processes that work out inputs from the code "
                     "beside the search (solve.py; needs the Python module "
                     "z3-solver); 0: none (default: half of --threads)")
+    ap.add_argument("--ends", action="append", default=[], metavar="NAME",
+                    help="a program whose CALL does not return, like an "
+                    "abend routine (may be repeated; CEE3ABD and ILBOABN0 "
+                    "are known)")
     ap.add_argument("command", nargs=argparse.REMAINDER)
     a = ap.parse_args(argv)
     command = [x for x in a.command if x != "--"]
@@ -2215,6 +2429,12 @@ def main(argv=None) -> int:
             a.source, a.include, out / "build", cobc=a.cobc,
             flags=a.cobc_flag, program=a.program)
         a.cics = a.cics or cics
+        if Path(command[0]).name == "WITRUN" and not a.entry \
+                and not a.buffer:
+            # the longest one is the buffer, the others are entry values
+            given = parameters(out / "build", a.program)
+            a.buffer, a.bufsize = max(given, key=lambda x: x[1])
+            a.entry = [n for n, _ in given if n != a.buffer]
     elif not command or not a.program:
         ap.error("give --source PROG.cbl, or --program NAME and a COMMAND")
     if a.cics:
@@ -2233,7 +2453,8 @@ def main(argv=None) -> int:
     g = Gen(command, where, env, a.program, out, buffer=a.buffer,
             bufsize=a.bufsize, buflen=a.buflen, entry_scalars=a.entry,
             budget=a.budget, seed=a.seed, jobs_per_para=a.jobs,
-            threads=a.threads, solvers=a.solvers)
+            threads=a.threads, solvers=a.solvers,
+            ends=(*solve.ENDS, *(x.upper() for x in a.ends)))
 
     def stop(signum, frame):
         raise KeyboardInterrupt

@@ -12588,6 +12588,11 @@ cobul_code_expr (cb_tree x)
 		fputs ("]}", cobul_cf);
 		break;
 	}
+	case CB_TAG_FILE:
+		fputs ("{\"file\":", cobul_cf);
+		cobul_json_text (cobul_cf, CB_FILE (x)->name);
+		fputc ('}', cobul_cf);
+		break;
 	case CB_TAG_LIST:
 		fputs ("{\"list\":1", cobul_cf);
 		cobul_code_list (x, "v");
@@ -12841,14 +12846,23 @@ cobul_code_stmt (cb_tree x)
 		fputs (",\"stmt\":", cobul_cf);
 		cobul_json_text (cobul_cf, cb_statement_name[p->statement]);
 		if (p->file) {
-			fputs (",\"file\":1", cobul_cf);
+			fputs (",\"file\":", cobul_cf);
+			cobul_json_text (cobul_cf, CB_FILE (p->file)->name);
 		}
 		fputs (",\"body\":", cobul_cf);
 		cobul_code_body (p->body);
+		if (p->handler3) {
+			/* READ ... INTO: done when the READ worked */
+			fputs (",\"into\":", cobul_cf);
+			cobul_code_body (p->handler3);
+		}
 		if (p->ex_handler || p->not_ex_handler) {
 			fprintf (cobul_cf, ",\"id\":%d,\"handler\":%d,\"on\":",
 				 x->cobul_id - 1, (int)p->handler_type);
 			cobul_code_body (p->ex_handler);
+			if (!p->ex_handler) {
+				fputs (",\"only_not\":1", cobul_cf);
+			}
 			fputs (",\"not_on\":", cobul_cf);
 			cobul_code_body (p->not_ex_handler);
 		}
@@ -13050,9 +13064,59 @@ cobul_code_attr (struct cb_field *f)
 	fputc (']', cobul_cf);
 }
 
+/* The files: what a tool has to know to say what a READ can return */
 static void
-cobul_write_code (struct cb_program *prog, const char *path)
+cobul_code_file (const struct cb_file *f)
 {
+	const struct cb_field	*r;
+	const struct cb_alt_key	*k;
+	int			n = 0;
+
+	fputs ("\n {\"name\":", cobul_cf);
+	cobul_json_text (cobul_cf, f->name);
+	fprintf (cobul_cf, ",\"organization\":\"%s\",\"access\":\"%s\"",
+		 f->organization == COB_ORG_INDEXED ? "indexed"
+		 : f->organization == COB_ORG_RELATIVE ? "relative"
+		 : f->organization == COB_ORG_LINE_SEQUENTIAL ? "line sequential"
+		 : f->organization == COB_ORG_SORT ? "sort" : "sequential",
+		 f->access_mode == COB_ACCESS_DYNAMIC ? "dynamic"
+		 : f->access_mode == COB_ACCESS_RANDOM ? "random" : "sequential");
+	fprintf (cobul_cf, ",\"min\":%d,\"max\":%d,\"records\":[",
+		 f->record_min, f->record_max);
+	for (r = f->record ? f->record->sister : NULL; r; r = r->sister) {
+		if (cobul_field_index (r) >= 0) {
+			fprintf (cobul_cf, "%s%d", n++ ? "," : "",
+				 cobul_field_index (r));
+		}
+	}
+	fputs ("],\"status\":", cobul_cf);
+	cobul_code_expr (f->file_status);
+	fputs (",\"key\":", cobul_cf);
+	cobul_code_expr (f->key);
+	fputs (",\"alternate\":[", cobul_cf);
+	for (k = f->alt_key_list; k; k = k->next) {
+		cobul_code_expr (k->key);
+		if (k->next) {
+			fputc (',', cobul_cf);
+		}
+	}
+	fputs ("],\"depending\":", cobul_cf);
+	cobul_code_expr (f->record_depending);
+	/* the USE procedure for its errors */
+	fputs (",\"handler\":", cobul_cf);
+	if (f->handler && f->handler != CB_LABEL (cb_standard_error_handler)) {
+		fprintf (cobul_cf, "%d", f->handler->id);
+	} else {
+		fputs ("null", cobul_cf);
+	}
+	fputc ('}', cobul_cf);
+}
+
+static void
+cobul_write_code (struct cb_program *prog, const char *path,
+		  cb_tree parameter_list)
+{
+	cb_tree	l;
 	int	i;
 
 	cobul_cf = fopen (path, "w");
@@ -13065,6 +13129,21 @@ cobul_write_code (struct cb_program *prog, const char *path)
 	fprintf (cobul_cf, ",\"binary_truncate\":%d,\"perform_osvs\":%d",
 		 cb_binary_truncate ? 1 : 0,
 		 cb_perform_osvs && prog->prog_type == COB_MODULE_TYPE_PROGRAM);
+	fputs (",\n\"files\":[", cobul_cf);
+	for (l = prog->file_list; l; l = CB_CHAIN (l)) {
+		cobul_code_file (CB_FILE (CB_VALUE (l)));
+		if (CB_CHAIN (l)) {
+			fputc (',', cobul_cf);
+		}
+	}
+	fputs ("]", cobul_cf);
+	/* what the program is given: PROCEDURE DIVISION USING */
+	fputs (",\n\"using\":[", cobul_cf);
+	for (i = 0, l = parameter_list; l; l = CB_CHAIN (l)) {
+		fprintf (cobul_cf, "%s%d", i++ ? "," : "",
+			 cobul_field_index (cb_code_field (CB_VALUE (l))));
+	}
+	fputs ("]", cobul_cf);
 	fputs (",\n\"attrs\":[", cobul_cf);
 	for (i = 0; i < cobul_nflds; i++) {
 		if (i) {
@@ -13405,7 +13484,7 @@ output_cobul_tables (struct cb_program *prog, cb_tree parameter_list)
 
 		snprintf (code, (size_t)COB_MEDIUM_MAX, "%s%c%s.cobul.code.json",
 			  cobc_cobul_dir (), SLASH_CHAR, prog->orig_program_id);
-		cobul_write_code (prog, code);
+		cobul_write_code (prog, code, parameter_list);
 	}
 }
 
@@ -13420,7 +13499,7 @@ static const struct {
 	{"cob_open",			COB_COBUL_OP_OPEN, -1, NULL, 3},
 	{"cob_close",			COB_COBUL_OP_CLOSE, -1, NULL, 1},
 	{"cob_read",			COB_COBUL_OP_READ, -1, NULL, 2},
-	{"cob_read_next",		COB_COBUL_OP_READ, -1, NULL, 1},
+	{"cob_read_next",		COB_COBUL_OP_READ_NEXT, -1, NULL, 1},
 	{"cob_write",			COB_COBUL_OP_WRITE, 1, NULL, 3},
 	{"cob_rewrite",			COB_COBUL_OP_REWRITE, 1, NULL, 3},
 	{"cob_delete",			COB_COBUL_OP_DELETE, -1, NULL, 1},

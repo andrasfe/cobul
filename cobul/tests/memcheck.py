@@ -125,6 +125,17 @@ def main():
             s.run()
             check("controller FLOW with copies", s.wait())
 
+            # files and calls answered by the program itself, twice
+            for name in ("FILES", "CALLS"):
+                s = start(ctl, exes[name], d)
+                for ends in ([], ["SUBPROG", "NO-SUCH", "X" * 300]):
+                    s.cmd("answers", ops="call,file", ends=ends, results=[
+                        {"op": "file", "file": "OUT-FILE", "line": 1},
+                        {"status": "9x", "record": "R" * 900},
+                        {"file": "Z" * 400, "status": "00"}, {}])
+                s.run()
+                check(f"answers {name}", s.wait())
+
             # a copy told everything in the message that starts it
             s = start(ctl, exes["CALLS"], d)
             m = s.mark()
@@ -208,6 +219,9 @@ def main():
                                 + '",3,null,{"value":"q"}],"value":"'
                                 + "v" * 900 + '"}\n'] * 40,
                 "not JSON": ["{\n", "[1,2]\n"],
+                "a VSAM status": ['{"status":"9\\u0000"}\n'] * 40,
+                "a call that does not return": [
+                    '{"stop":true,"fields":{"WS-EOF":"Y"}}\n'] * 3,
             }
             for what, content in tapes.items():
                 t = d / "t.tape"

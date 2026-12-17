@@ -214,10 +214,7 @@ def test_a_program_that_is_not_cics_from_its_source(tmp_path):
 
 
 def test_what_witgen_says_when_it_cannot(tmp_path, capsys):
-    # a program that reads a file
-    with pytest.raises(SystemExit, match="FUZZ does a file operation"):
-        witgen.main(["--source", str(own_program("FUZZ")),
-                     "--out", str(tmp_path / "a"), "--threads", "1"])
+    # (a program that sorts whole files: test_files.py)
     # a copybook that is not found
     src = tmp_path / "NOCOPY.cbl"
     src.write_text(own_program("WITDEMO").read_text().replace(

@@ -113,6 +113,8 @@ class Table:
         return name
 
     def field(self, name: str):
+        if name[:1] == "#" and name[1:].isdigit():
+            return self.fields[int(name[1:])]
         found = self.by_name.get(name.partition("(")[0].upper(), [])
         return found[0] if found else None
 
@@ -423,7 +425,7 @@ class Explorer:
                 e = stop["event"]
                 if e["ev"] != "external_pending":
                     break
-                desc = {k: e[k] for k in ("op", "file", "stmt", "name",
+                desc = {k: e[k] for k in ("op", "file", "stmt", "next", "name",
                                           "arg_fields", "source", "field")
                         if k in e}
                 desc["line"] = e["at"]["line"]
@@ -792,14 +794,14 @@ class Explorer:
             hot.appendleft(self.directed(t, frontier=True))
             first.append(self.directed(t))
             first.append(self.external(t))
-            later.append(self.typed(t, self.table.symbols(sorted(paragraphs))))
+            later.append(self.typed(t, self.table.symbols(sorted(paragraphs, key=str))))
             return new
 
         zero = self.run({}, {}, "the values the run holds here")
         zero.origin = "real"
         yield zero, consider(zero)
         later.appendleft(self.tracing(
-            zero, self.table.symbols(sorted(paragraphs), reads_only=True)))
+            zero, self.table.symbols(sorted(paragraphs, key=str), reads_only=True)))
 
         def again(place):
             """The other way of a decision, for every kept trial, through
@@ -864,7 +866,7 @@ class Explorer:
                     yield t, new
 
         # what is left of the budget: two symbols at once
-        symbols = self.table.symbols(sorted(paragraphs))
+        symbols = self.table.symbols(sorted(paragraphs, key=str))
         while self.trials < self.budget and len(symbols) >= 2 and kept \
                 and in_time():
             batch = []
