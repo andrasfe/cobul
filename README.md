@@ -80,8 +80,9 @@ cobul/witgen.py --method both \
     --out /path/to/witnesses --logs /path/to/logs
 ```
 
-`both` runs the new search for half the time, then lets the first way go on
-from the witnesses it found. `--method direct` runs the new search alone.
+`both` runs the new search for up to four fifths of the time, then lets the
+first way go on from the witnesses it found. `--method direct` runs the new
+search alone.
 
 What it does, in order:
 

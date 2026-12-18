@@ -2264,7 +2264,7 @@ class Gen:
         return shown | {x for x, a in self.solving.answers.items()
                         if a == what and x not in self.covered}
 
-    def find_unreachable(self):
+    def find_unreachable(self, seconds=None):
         """Ask reach.py which outcomes no input can take.  Inputs are
         what the program is called with, the items named as its inputs,
         and its files' records; everything else starts as the program
@@ -2302,7 +2302,10 @@ class Gen:
         finally:
             self.shut(c)
         t0 = time.time()
-        r = reach.Reach(p, init)
+        # (a twentieth of the time at most: on a large program it may
+        # not get done)
+        limit = max(20, min(120, int(0.05 * (seconds or 2400))))
+        r = reach.Reach(p, init, seconds=limit)
         try:
             found = r.impossible()
         except Exception as e:                      # noqa: BLE001
@@ -2860,9 +2863,11 @@ def main(argv=None) -> int:
         try:
             if a.method in ("direct", "both"):
                 from direct import Direct
-                g.find_unreachable()
+                g.find_unreachable(a.seconds)
                 both = a.method == "both"
-                Direct(g).run(a.seconds * (0.5 if both else 1.0))
+                # (it stops by itself when a round of its pursuits takes
+                # nothing; with `both` it leaves the other search some time)
+                Direct(g).run(a.seconds * (0.8 if both else 1.0))
                 left = 2 * len(g.table.decisions) - len(g.covered) \
                     - len(g.impossible())
                 if both and left > 0 and time.time() - g.t0 < a.seconds:
@@ -2873,7 +2878,7 @@ def main(argv=None) -> int:
             else:
                 g.run(a.seconds)
                 if a.unreachable:
-                    g.find_unreachable()
+                    g.find_unreachable(a.seconds)
         except KeyboardInterrupt:
             interrupted = True
             g.log("interrupted: writing what was found so far")

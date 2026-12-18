@@ -26,6 +26,8 @@ Only what a whole run of the real program shows counts.
 """
 from __future__ import annotations
 
+import bisect
+import collections
 import heapq
 import itertools
 import json
@@ -43,6 +45,7 @@ PER_TARGET = 400    # runs for one target in one round
 KNOWN = 12          # values of one item that are remembered
 KEYS = 8000         # keys of one table that are tried
 VARIED = 2          # runs in which each call is given each other result
+CACHED = 1500       # runs kept as nodes for the pursuits
 DIGITS = 800        # values one digit from a known one, for one item
 CLASSES = {"NUMERIC": (b"0", b"A"), "ALPHABETIC": (b"A", b"1"),
            "ALPHABETIC-UPPER": (b"A", b"a"), "ALPHABETIC-LOWER": (b"a", b"A")}
@@ -77,8 +80,13 @@ class Static:
     """What the code says without being run: which decision encloses
     which, and which items the statements under a decision write."""
 
-    def __init__(self, code, table, files=()):
+    def __init__(self, code, table, files=(), ends=()):
         self.t = table
+        self.enders = {str(x).upper() for x in ends}    # calls that end the run
+        self.performs = []      # (label it is in, place, outermost arm, range)
+        self.exits = {}         # label -> arms under which the program ends
+                                # while it runs (its own, and of what it performs)
+        self.always = set()     # labels the program never comes back from
         self.files = {f["name"]: f for f in files or ()}
         self.status = {}        # file -> (record, from, to) of its status item
         for f in self.files.values():
@@ -101,7 +109,8 @@ class Static:
         self.own_p = {}         # ... -> PERFORMs right under it
         self.label_w = {}       # label -> ranges written by its statements
         self.label_p = {}       # label -> PERFORMs in it
-        self.sites = {}         # label -> arms it is performed or jumped to from
+        self.sites = {}         # label -> [(arm it is performed or jumped to
+                                #            under, from which label, place)]
         self._above = {}
         self.order = []         # labels in order
         self.defs = []          # (range written, ids of the items read for it)
@@ -138,6 +147,54 @@ class Static:
                 self.label_p.setdefault(cur, set())
             elif "stmt" in x and cur is not None:
                 self.statement(x, [], cur, None)
+        self.settle()
+
+    def settle(self):
+        """After the walk.  A paragraph that nothing performs or jumps
+        to is come to from the one before it.  And what ends the program
+        in a performed paragraph ends it for whoever performed it: what
+        comes after the PERFORM is reached only when that did not
+        happen, all the way up."""
+        at = {lab: i for i, lab in enumerate(self.order)}
+        for i, lab in enumerate(self.order[1:], 1):
+            if lab not in self.sites:
+                self.sites[lab] = [(None, self.order[i - 1], float("inf"))]
+
+        def labels(rng):
+            i, j = at.get(rng[0]), at.get(rng[1])
+            if i is None:
+                return []
+            return self.order[i:j + 1] if j is not None and j >= i \
+                else [rng[0]]
+        for _ in range(60):
+            changed = False
+            for label, place, arm, rng in self.performs:
+                labs = labels(rng)
+                got = set()
+                for x in labs:
+                    got |= self.exits.get(x, set())
+                if any(x in self.always for x in labs):
+                    if arm is None:
+                        if label not in self.always:
+                            self.always.add(label)
+                            changed = True
+                    else:
+                        got.add(arm)
+                mine = self.exits.setdefault(label, set())
+                if got - mine:
+                    mine |= got
+                    changed = True
+            if not changed:
+                break
+        for label, place, arm, rng in self.performs:
+            got = set()
+            for x in labels(rng):
+                got |= self.exits.get(x, set())
+                if x in self.always and arm is not None:
+                    got.add(arm)
+            have = self.leaves.setdefault(label, [])
+            for a in sorted(got):
+                have.append((place, a))
 
     # ..................................................... the walk
 
@@ -341,13 +398,17 @@ class Static:
         self.seq.setdefault(d, self._n)
         self.fields_of.setdefault(d, set()).update(self.items_in(cond, set()))
 
-    def leaving(self, stack, label):
+    def leaving(self, stack, label, end=False):
         """A GO TO or the end of the program under these arms: what
         comes after the outermost of them in the paragraph is reached
-        only when that arm is not taken."""
+        only when that arm is not taken.  end: the program ends there."""
         if stack:
             self._n += 1
             self.leaves.setdefault(label, []).append((self._n, stack[0]))
+            if end:
+                self.exits.setdefault(label, set()).add(stack[0])
+        elif end:
+            self.always.add(label)
 
     def body(self, items, stack, label, search):
         for x in items or []:
@@ -407,15 +468,18 @@ class Static:
                     self.arm_p.setdefault(arm, set()).add(rng)
                 if inner:
                     self.own_p.setdefault(inner[-1], set()).add(rng)
+                self._n += 1
+                self.performs.append((label, self._n,
+                                      inner[0] if inner else None, rng))
                 self.sites.setdefault(b["from"], []).append(
-                    (inner[-1] if inner else None, label))
+                    (inner[-1] if inner else None, label, self._n))
             self.body(b.get("body"), inner, label, search)
         elif "goto" in b:
             out = [to for to in (b["goto"] if isinstance(b["goto"], list)
                                  else [b["goto"]]) if to not in self.local]
             for to in out:
                 self.sites.setdefault(to, []).append(
-                    (stack[-1] if stack else None, label))
+                    (stack[-1] if stack else None, label, self._n + 1))
             if out:
                 self.leaving(stack, label)
         elif b.get("op") in ("move", "compute", "arith"):
@@ -451,8 +515,11 @@ class Static:
                     self.wrote(a.get("v"), stack, label)
             self.body(b.get("on"), stack, label, search)
             self.body(b.get("not_on"), stack, label, search)
-        elif "leave" in b:
-            self.leaving(stack, label)
+            name = b["call"].get("s") if isinstance(b["call"], dict) else None
+            if name and str(name).upper() in self.enders:
+                self.leaving(stack, label, end=True)    # an abend routine
+        elif "leave" in b or b.get("do") == "cob_stop_run":
+            self.leaving(stack, label, end=True)    # GOBACK, STOP RUN
             return
         else:
             # a call of the runtime (STRING, INSPECT ...): whatever it
@@ -610,47 +677,46 @@ class Static:
         return got
 
     def above_(self, d):
-        out, seen, todo = [], set(), [self.parent.get(d)]
-        labels = [self.label_of.get(d)]
-        # the outermost decision around it, and what leaves before that
-        top = d
-        while self.parent.get(top) is not None:
-            top = self.parent[top][0]
-        before = sorted((n, arm) for n, arm in
-                        self.leaves.get(self.label_of.get(d), ())
-                        if n < self.seq.get(top, 0) and arm[0] != top)
-        skip = [(a, not o) for _, (a, o) in reversed(before)]
-        while todo or labels:
-            if todo:
-                arm = todo.pop(0)
-                if arm is None or arm in seen:
-                    continue
+        """See above().  The arms around it; then, paragraph by
+        paragraph outwards: the other side of every decision before it
+        that has a GO TO or the end of the program under it (also in a
+        paragraph performed before it), and the arms around the places
+        the paragraph is performed or jumped to from."""
+        out, seen = [], set()
+
+        def add(arm):
+            if arm not in seen and len(out) < 240:
                 seen.add(arm)
                 out.append(arm)
-                up = self.parent.get(arm[0])
-                if up is not None:
-                    todo.append(up)
-                else:
-                    labels.append(self.label_of.get(arm[0]))
-            else:
-                lab = labels.pop(0)
-                if lab is None or ("L", lab) in seen:
-                    continue
-                seen.add(("L", lab))
-                for arm, from_label in self.sites.get(lab, ()):
-                    if arm is not None:
-                        todo.append(arm)
-                    else:
-                        labels.append(from_label)
-        # (the arms around it first: they are nearer)
-        lexical = [x for x in out if self.label_of.get(x[0]) == self.label_of.get(d)]
-        rest = [x for x in out if x not in lexical]
-        done, merged = set(), []
-        for x in lexical + skip + rest:
-            if x not in done:
-                done.add(x)
-                merged.append(x)
-        return merged
+
+        def climb(arm):
+            top = None
+            while arm is not None:
+                add(arm)
+                top = arm[0]
+                arm = self.parent.get(top)
+            return top
+        top = climb(self.parent.get(d))
+        if top is None:
+            top = d
+        todo = collections.deque(
+            [(self.label_of.get(d), self.seq.get(top, 0), top)])
+        places = set()
+        while todo and len(places) < 400:
+            lab, place, top = todo.popleft()
+            if lab is None or (lab, place) in places:
+                continue
+            places.add((lab, place))
+            # what leaves the paragraph, or ends the program, before
+            for n, (a, o) in sorted(self.leaves.get(lab, ()), reverse=True):
+                if n < place and a != top and a != d:
+                    add((a, not o))
+            # where the paragraph is come to from
+            for arm, from_label, n in self.sites.get(lab, ()):
+                t2 = climb(arm)
+                todo.append((from_label,
+                             self.seq.get(t2, n) if t2 is not None else n, t2))
+        return out
 
 
 def parts_sig(e):
@@ -665,7 +731,7 @@ class Node:
     it asked of the outside (externals: as witgen's externals_of has
     them) and how many of those came before each decision."""
     __slots__ = ("wit", "trail", "events", "ext", "externals", "lines",
-                 "last", "froms")
+                 "last", "froms", "fill")
 
     def __init__(self, wit, events, ext=None, externals=None, lines=None):
         self.wit = wit
@@ -679,6 +745,7 @@ class Node:
         self.lines = lines or []        # line of each external
         # ... and the line its routine was performed from
         self.froms = [x.get("_from") for x in self.externals]
+        self.fill = None                # see Direct.filled
 
 
 class Src:
@@ -713,7 +780,8 @@ class Direct:
         self.g, self.t = g, g.table
         code = json.loads((Path(g.cwd) / f"{g.program}.cobul.code.json")
                           .read_text())
-        self.static = Static(code["code"], self.t, code.get("files"))
+        self.static = Static(code["code"], self.t, code.get("files"),
+                             getattr(g, "ends", ()) or ())
         self.places = {}            # name of an item -> where it is
         self.buf_at = None          # record -> [(offset, size, place in buffer)]
         # records the program is called with that the driver holds: their
@@ -739,6 +807,8 @@ class Direct:
         self.tried = set()
         self.shown = {}             # inputs (key) -> (outcomes, decisions in order)
         self.heap, self.count = [], 0
+        self.pending = collections.deque()  # changes made, not yet run
+        self.cache = collections.OrderedDict()  # inputs (key) -> node
         self.aim = None             # the outcome a pursuit is for
         self.effort = 0             # goals a pursuit may still look at
         self.visiting = set()
@@ -895,29 +965,71 @@ class Direct:
                     if x["_op"] == "file" and x["_name"] == name:
                         return Src("status", n, enc, k=k, node=node)
                 return None
-        got = []                    # (k, pieces, was something given?)
-        for k in range(upto):
-            x = node.externals[k]
-            pieces = []
-            for iname in x.get("arg_fields") or ():
-                for pr, po, pn, pf in self.place_of(iname):
-                    a, b = max(po, lo), min(po + pn, lo + n)
-                    if pr == r and a < b:
-                        pieces.append((pf["id"], a - po, a - lo, b - a, pn))
-            if pieces:
-                st = str((x.get("result") or {}).get("status", "00"))
-                got.append((k, pieces, x["_op"] != "file" or st[:1] == "0"))
-        if feed is not None:
-            there = [g for g in got if node.lines[g[0]] == feed
-                     or node.froms[g[0]] == feed]
-            got = there or got
+        ks, rows = self.filled(node).get(r, ((), ()))
+        hi = bisect.bisect_left(ks, upto)
+
+        def pieces(row):
+            out = []
+            for po, pn, fid in row[2]:
+                a, b = max(po, lo), min(po + pn, lo + n)
+                if a < b:
+                    out.append((fid, a - po, a - lo, b - a, pn))
+            return out
+
+        def there(k):
+            return feed is not None and (node.lines[k] == feed
+                                         or node.froms[k] == feed)
         if nth is not None:
-            got = [g for g in got if g[2]]
-            got = got[nth - 1:nth]
-        if not got:
+            # the nth time it was filled: with what was asked at `feed`
+            # when anything was, else with anything
+            for only in ((True, False) if feed is not None else (False,)):
+                seen = 0
+                for row in rows[:hi]:
+                    if not row[1] or only and not there(row[0]):
+                        continue
+                    got = pieces(row)
+                    if got:
+                        seen += 1
+                        if seen == nth:
+                            return Src("res", n, enc, k=row[0], pieces=got,
+                                       node=node)
+                if seen:
+                    return None
             return None
-        k, pieces, _ = got[-1]
-        return Src("res", n, enc, k=k, pieces=pieces, node=node)
+        # the last time: at `feed` if there was one, else the last at all
+        last = None
+        for j in range(hi - 1, max(hi - 4000, -1), -1):
+            row = rows[j]
+            got = pieces(row)
+            if not got:
+                continue
+            if feed is None or there(row[0]):
+                return Src("res", n, enc, k=row[0], pieces=got, node=node)
+            if last is None:
+                last = (row[0], got)
+        if last is not None:
+            return Src("res", n, enc, k=last[0], pieces=last[1], node=node)
+        return None
+
+    def filled(self, node):
+        """What each thing a run asked of the outside can fill, by
+        record: {record: ([k ...], [(k, was something given?, [(offset,
+        size, item)])])}, in the order they were asked"""
+        if node.fill is None:
+            idx = {}
+            for k, x in enumerate(node.externals):
+                per = {}
+                for iname in x.get("arg_fields") or ():
+                    for pr, po, pn, pf in self.place_of(iname):
+                        per.setdefault(pr, []).append((po, pn, pf["id"]))
+                st = str((x.get("result") or {}).get("status", "00"))
+                ok = x["_op"] != "file" or st[:1] == "0"
+                for pr, layout in per.items():
+                    ks, rows = idx.setdefault(pr, ([], []))
+                    ks.append(k)
+                    rows.append((k, ok, layout))
+            node.fill = idx
+        return node.fill
 
     @staticmethod
     def padded(w, externals, k):
@@ -1343,34 +1455,40 @@ class Direct:
 
     def played(self, w):
         """Any inputs as a node: run once more, to see what is compared."""
+        key = w.key()
+        got = self.cache.get(key)
+        if got is not None:
+            self.cache.move_to_end(key)
+            return got
         r = self.play(w)
         if r.end is None:
             return None
-        return self.as_node(w, r.events, r.externals)
+        node = self.as_node(w, r.events, r.externals)
+        # (a pursuit comes to the same runs again and again)
+        self.cache[key] = self.cache[w.key()] = node
+        while len(self.cache) > CACHED:
+            self.cache.popitem(last=False)
+        return node
 
     def expand(self, node):
-        """Every change this run suggests goes on the list."""
+        """Every decision of this run goes on the list: what could be
+        changed for it is worked out when its turn comes (most of them
+        never get one in a large program, and working it all out at
+        once was most of the time)."""
         g, w = self.g, node.wit
         seen = {}
+        wid = w.id if w.id is not None else -1
+        why = "w%04d" % wid if wid >= 0 else "a run"
         for i, e in enumerate(node.events):
             k = seen.get(e["id"], 0)
             seen[e["id"]] = k + 1
             if k >= OCCURRENCES:
                 continue
             target = (e["id"], not e["outcome"])
-            for w2, how, _, _ in self.changes(node, i):
-                key = w2.key()
-                if key in self.tried:
-                    continue
-                self.tried.add(key)
-                self.count += 1
-                self.stats["candidates"] += 1
-                wid = w.id if w.id is not None else -1
-                why = (f"{'w%04d' % wid if wid >= 0 else 'a run'} with {how}, "
-                       f"for decision {e['id']} at line {e['at']['line']}")
-                heapq.heappush(self.heap, (
-                    0 if target not in g.covered else 1,
-                    -wid, self.count, target, w2, why))
+            self.count += 1
+            heapq.heappush(self.heap, (
+                0 if target not in g.covered else 1,
+                -wid, self.count, target, (node, i), why))
 
     def vary(self, node):
         """Each thing a witness asked of the outside with each other
@@ -1422,18 +1540,41 @@ class Direct:
         g = self.g
         while time.time() < g.deadline:
             self.absorb()
+            if not self.open_targets():
+                return              # every outcome is taken or out of reach
             batch = []
-            while self.heap and len(batch) < BATCH:
-                prio, _, _, target, w2, why = heapq.heappop(self.heap)
-                if prio == 0 and target in g.covered:
+            while len(batch) < BATCH:
+                if self.pending:
+                    batch.append(self.pending.popleft())
+                    continue
+                if not self.heap:
+                    break
+                prio, _, _, target, what, why = heapq.heappop(self.heap)
+                if prio == 0 and target is not None and target in g.covered:
                     self.count += 1
-                    heapq.heappush(self.heap, (1, 0, self.count, target, w2, why))
+                    heapq.heappush(self.heap,
+                                   (1, 0, self.count, target, what, why))
                     continue
                 if prio == 1 and (only_new or batch and batch[0][0] == 0):
                     self.count += 1
-                    heapq.heappush(self.heap, (prio, 0, self.count, target, w2, why))
+                    heapq.heappush(self.heap,
+                                   (prio, 0, self.count, target, what, why))
                     break
-                batch.append((prio, target, w2, why))
+                if not isinstance(what, tuple):
+                    batch.append((prio, target, what, why))
+                    continue
+                # a decision of a run: what could be changed for it
+                node, i = what
+                e = node.events[i]
+                for w2, how, _, _ in self.changes(node, i):
+                    key = w2.key()
+                    if key in self.tried:
+                        continue
+                    self.tried.add(key)
+                    self.stats["candidates"] += 1
+                    self.pending.append((
+                        prio, target, w2, f"{why} with {how}, for decision "
+                        f"{e['id']} at line {e['at']['line']}"))
             if not batch:
                 return
             self.stats["runs"] += len(batch)
@@ -2071,7 +2212,7 @@ class Direct:
         at a time when it did not."""
         g = self.g
         self.left = budget
-        self.effort = budget * 20
+        self.effort = budget * 6
         self.visiting = set()
         d, want = target
         why = f"towards decision {d} {'true' if want else 'false'}"

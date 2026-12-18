@@ -105,6 +105,29 @@ def test_one_routine_that_reads_for_all(oneread):
     assert len(reached) == 14
 
 
+def test_an_early_end_stands_in_front_of_what_comes_later(tmp_path_factory):
+    """programs/EARLYEND.cbl: a first paragraph ends the program when
+    what it reads is not right, itself (STOP RUN) or through a routine
+    that gives up.  The decisions of the paragraphs performed after it
+    are reached only when both of its tests go the other way."""
+    out, summary = search(tmp_path_factory, "earlyend",
+                          own_program("EARLYEND"))
+    assert summary["outcomes_covered"] == summary["outcomes_possible"] == 14
+    from direct import Static
+    from parafuzz import Table
+    build = out / "build" / "EARLYEND"
+    code = json.loads((build.parent / "EARLYEND.cobul.code.json").read_text())
+    table = Table(str(build.parent / "EARLYEND.cobul.json"))
+    st = Static(code["code"], table, code.get("files"))
+    work = [d["id"] for d in table.decisions if d["line"] > 42
+            and d["stmt"] == "IF"]
+    # the first two decisions are those of CHECK-HEAD
+    for d in work:
+        assert (0, False) in st.above(d) and (1, False) in st.above(d)
+    assert (0, False) in st.above(1)        # PERFORM GIVE-UP never returns
+    assert st.above(0) == []
+
+
 @pytest.fixture(scope="module")
 def cbtrn01c(tmp_path_factory):
     return search(tmp_path_factory, "cbtrn01c",

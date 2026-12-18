@@ -1045,11 +1045,30 @@ left open, by kind, and writes `blocked.jsonl` (`blockers`).
   not by going through all of them for every outcome that is left: with
   thousands of outcomes that was most of the time.
 
+- **What ends the program stands in front of what comes later**
+  (`settle`, `above`). `STOP RUN`, `GOBACK` or the call of an abend routine
+  under a decision, in a paragraph that is performed: what follows the
+  `PERFORM`, in that paragraph and in every paragraph it goes on to
+  perform, is reached only when the decision goes the other way. This is
+  passed up through the PERFORMs, and a paragraph that nothing performs
+  is taken to be come to from the one before it. Without it a program
+  that gives up early left thousands of outcomes with "no run comes near".
+- **Changes are worked out when their turn comes** (`expand`, `sweep`):
+  each decision of a run goes on the list, and what could be changed for
+  it is made only when it is taken off. Working it all out for every run
+  was most of the time on a large program (`CBTRN02C`: done in 1 second,
+  before 84). The sweep ends when nothing is left open, and the runs a
+  pursuit comes back to are kept (`cache`).
+
+`--method both` gives this search four fifths of the time (it ends before
+that when a round of its pursuits takes nothing), then the first search.
+
 Tests: `tests/test_direct.py` (`programs/TABFILL.cbl`: a table filled from
 one file and looked up for each record of another; `programs/ONEREAD.cbl`:
 all input through one routine with one READ, 14 of 14 where the first
-search has 12; `CBTRN01C`, `COSGN00C`, `CBTRN03C` and `COADM01C` with
-`--method both`).
+search has 12; `programs/EARLYEND.cbl`: a first paragraph that ends the
+program; `CBTRN01C`, `COSGN00C`, `CBTRN03C` and `COADM01C` with `--method
+both`).
 
 ### What no input reaches (`reach.py`)
 
