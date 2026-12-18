@@ -114,6 +114,9 @@ decision outcomes  20 of 20 in whole runs
 witnesses          12 found, 10 needed for the same coverage
 ```
 
+The number found can differ by one or two from run to run; the number
+needed stays the same.
+
 ## Anything else?
 
 Usually not. Three cases need one more argument:
