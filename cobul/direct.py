@@ -1,0 +1,1116 @@
+#!/usr/bin/env python3
+"""Whole runs, changed where a decision turned them away.
+
+witgen.py's first search fuzzes a paragraph and then has to find out
+which inputs of the run give the paragraph the values that worked.  This
+one never leaves the whole run, and it looks ahead in the program's code
+instead of trying values blindly.
+
+1. Every decision of a run reports the two values it compared and the
+   items they were in.  When such an item is an input of the run (a field
+   of a record the program is called with, or a copy of the entry buffer)
+   the input is given a value that may make the decision go the other
+   way, and the program is run again from its start.
+
+2. An outcome nobody has taken is a target.  The compiler's account of
+   the code (PROG.cobul.code.json) says which decisions enclose it.  In a
+   known run the innermost of those that went the wrong way is what
+   blocks it.  When that decision tests an item no input fills (a return
+   code, a switch), the code also says which earlier decisions have a
+   statement under them that writes the item: the last of those the run
+   took is changed instead.  A run that gets a step further without
+   showing anything new is still kept, for that target only, and the
+   next step is taken from it.
+
+Only what a whole run of the real program shows counts.
+"""
+from __future__ import annotations
+
+import heapq
+import itertools
+import json
+import time
+from pathlib import Path
+
+from cobulctl import CobulError
+
+OCCURRENCES = 6     # times one decision is flipped in one run
+ROUNDS = 6          # times of one decision in a run that are told apart
+EXTRA = 600         # runs kept for the round a decision went a way in
+BATCH = 48          # runs asked for at a time
+DEPTH = 60          # steps towards one target without it being taken
+PER_TARGET = 400    # runs for one target in one round
+KNOWN = 12          # values of one item that are remembered
+CLASSES = {"NUMERIC": (b"0", b"A"), "ALPHABETIC": (b"A", b"1"),
+           "ALPHABETIC-UPPER": (b"A", b"a"), "ALPHABETIC-LOWER": (b"a", b"A")}
+MIRROR = {"=": "=", "<>": "<>", "<": ">", ">": "<", "<=": ">=", ">=": "<="}
+
+
+def as_number(text):
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def step_text(text, by):
+    """The text next to this one: one more or less, as a number when it
+    is written with digits only, else by its last character."""
+    if text.isdigit():
+        n = int(text) + by
+        if n < 0:
+            return None
+        s = str(n).zfill(len(text))
+        return s if len(s) == len(text) else None
+    raw = bytearray(text.encode("latin-1", "replace"))
+    for i in range(len(raw) - 1, -1, -1):
+        if 0 <= raw[i] + by <= 255:
+            raw[i] += by
+            return raw.decode("latin-1")
+    return None
+
+
+class Static:
+    """What the code says without being run: which decision encloses
+    which, and which items the statements under a decision write."""
+
+    def __init__(self, code, table):
+        self.t = table
+        self.parent = {}        # decision -> (decision, outcome) around it
+        self.label_of = {}      # decision -> label of its paragraph
+        self.fields_of = {}     # decision -> ids of the items it tests
+        self.arm_w = {}         # (decision, outcome) -> ranges written under it
+        self.arm_p = {}         # ... -> (from, thru) of the PERFORMs under it
+        self.label_w = {}       # label -> ranges written by its statements
+        self.label_p = {}       # label -> PERFORMs in it
+        self.sites = {}         # label -> arms it is performed or jumped to from
+        self.order = []         # labels in order
+        self.defs = []          # (range written, ids of the items read for it)
+        self._range_w = {}
+        cur = None
+        for x in code:
+            if "label" in x:
+                cur = x["label"]
+                self.order.append(cur)
+                self.label_w.setdefault(cur, set())
+                self.label_p.setdefault(cur, set())
+            elif "stmt" in x and cur is not None:
+                for b in x.get("body", []):
+                    self.node(b, [], cur, None)
+
+    # ..................................................... the walk
+
+    def ranges(self, operand):
+        """Byte range (record, from, to) of an operand that is an item;
+        a table item stands for the whole table."""
+        if not isinstance(operand, dict) or "f" not in operand:
+            return None
+        f = self.t.fields[operand["f"]]
+        lo, hi = f["offset"], f["offset"] + f["size"]
+        x = f
+        root = f
+        while x is not None:
+            if "occurs" in x:
+                lo = x["offset"]
+                hi = x["offset"] + x["size"] * int(x["occurs"].get("max") or 1)
+            root = x
+            x = self.t.fields[x["parent"]] if x["parent"] is not None else None
+        return root["id"], lo, hi
+
+    def items_in(self, x, out):
+        if isinstance(x, list):
+            for y in x:
+                self.items_in(y, out)
+        elif isinstance(x, dict):
+            if "f" in x and isinstance(x["f"], int):
+                out.add(x["f"])
+            for v in x.values():
+                self.items_in(v, out)
+        return out
+
+    def wrote(self, operand, stack, label):
+        r = self.ranges(operand)
+        if r is None:
+            return
+        self.label_w[label].add(r)
+        for arm in stack:
+            self.arm_w.setdefault(arm, set()).add(r)
+
+    def decision(self, d, cond, stack, label):
+        self.parent[d] = stack[-1] if stack else None
+        self.label_of[d] = label
+        self.fields_of.setdefault(d, set()).update(self.items_in(cond, set()))
+
+    def body(self, items, stack, label, search):
+        for x in items or []:
+            if isinstance(x, dict) and "stmt" in x:
+                for b in x.get("body", []):
+                    self.node(b, stack, label, search)
+
+    def node(self, b, stack, label, search):
+        if not isinstance(b, dict):
+            return
+        if "if" in b:
+            d = b.get("id", -1)
+            if d is None or d < 0:
+                d = search          # a WHEN: the SEARCH's decision
+            if d is None:
+                return
+            self.decision(d, b["if"], stack, label)
+            self.body(b.get("then"), stack + [(d, True)], label, search)
+            self.body(b.get("else"), stack + [(d, False)], label, search)
+        elif "search" in b:
+            d = b.get("id")
+            self.wrote(b.get("index"), stack, label)
+            if d is not None:
+                self.parent[d] = stack[-1] if stack else None
+                self.label_of[d] = label
+                self.fields_of.setdefault(d, set())
+            for w in b.get("whens", []):
+                self.node(w, stack, label, d)
+            self.body(b.get("at_end"), stack + ([(d, False)] if d is not None
+                                                else []), label, search)
+        elif "perform" in b:
+            inner = stack
+            for v in b.get("varying") or []:
+                if "name" in v:
+                    self.wrote(v["name"], stack, label)
+                for s in v.get("step") or []:
+                    self.node(s, stack, label, search)
+                if "id" in v and "until" in v:
+                    self.decision(v["id"], v["until"], stack, label)
+                    inner = stack + [(v["id"], False)]
+            if "from" in b:
+                rng = (b["from"], b.get("thru", b["from"]))
+                self.label_p[label].add(rng)
+                for arm in inner:
+                    self.arm_p.setdefault(arm, set()).add(rng)
+                self.sites.setdefault(b["from"], []).append(
+                    (inner[-1] if inner else None, label))
+            self.body(b.get("body"), inner, label, search)
+        elif "goto" in b:
+            for to in b["goto"] if isinstance(b["goto"], list) else [b["goto"]]:
+                self.sites.setdefault(to, []).append(
+                    (stack[-1] if stack else None, label))
+        elif b.get("op") in ("move", "compute", "arith"):
+            reads = self.items_in(b.get("from"), set())
+            for o in b.get("to") or []:
+                self.wrote(o, stack, label)
+                r = self.ranges(o)
+                if r is not None:
+                    self.defs.append((r, reads | self.items_in(
+                        o.get("subs") if isinstance(o, dict) else None, set())))
+        elif "init" in b:
+            self.wrote(b["init"], stack, label)
+        elif "call" in b:
+            for a in b.get("args") or []:
+                if isinstance(a, dict) and a.get("by") == "reference":
+                    self.wrote(a.get("v"), stack, label)
+        elif "leave" in b:
+            return
+        else:
+            # a call of the runtime (STRING, INSPECT ...): whatever it
+            # names may be written
+            for fid in self.items_in(b, set()):
+                self.wrote({"f": fid}, stack, label)
+
+    # .................................................... questions
+
+    def range_writes(self, rng, busy=()):
+        """Everything a performed range may write."""
+        if rng in self._range_w:
+            return self._range_w[rng]
+        if rng in busy:
+            return set()
+        out = set()
+        try:
+            i, j = self.order.index(rng[0]), self.order.index(rng[1])
+        except ValueError:
+            return out
+        for lab in self.order[i:j + 1]:
+            out |= self.label_w.get(lab, set())
+            for r in self.label_p.get(lab, ()):
+                out |= self.range_writes(r, (*busy, rng))
+        if not busy:
+            self._range_w[rng] = out
+        return out
+
+    def writes(self, arm):
+        out = set(self.arm_w.get(arm, ()))
+        for r in self.arm_p.get(arm, ()):
+            out |= self.range_writes(r)
+        return out
+
+    def touches(self, arm, ranges):
+        for root, lo, hi in self.writes(arm):
+            for r2, lo2, hi2 in ranges:
+                if root == r2 and lo < hi2 and lo2 < hi:
+                    return True
+        return False
+
+    def feeders(self, fids, depth=4):
+        """The items whose values go into these items, by any statement
+        of the program, nearest first: [(steps away, item id)]."""
+        seen = {f: 0 for f in fids}
+        ranges = {f: self.ranges({"f": f}) for f in fids}
+        layer = list(fids)
+        for step in range(1, depth + 1):
+            nxt = []
+            for wr, reads in self.defs:
+                if not any(r is not None and r[0] == wr[0] and r[1] < wr[2]
+                           and wr[1] < r[2]
+                           for r in (ranges[f] for f in layer)):
+                    continue
+                for f in reads:
+                    if f not in seen:
+                        seen[f] = step
+                        ranges[f] = self.ranges({"f": f})
+                        nxt.append(f)
+            if not nxt:
+                break
+            layer = nxt
+        return sorted((s, f) for f, s in seen.items() if s > 0)
+
+    def above(self, d):
+        """The arms around a decision, innermost first; beyond its
+        paragraph, those around the places it is performed from."""
+        out, seen, todo = [], set(), [self.parent.get(d)]
+        labels = [self.label_of.get(d)]
+        while todo or labels:
+            if todo:
+                arm = todo.pop(0)
+                if arm is None or arm in seen:
+                    continue
+                seen.add(arm)
+                out.append(arm)
+                up = self.parent.get(arm[0])
+                if up is not None:
+                    todo.append(up)
+                else:
+                    labels.append(self.label_of.get(arm[0]))
+            else:
+                lab = labels.pop(0)
+                if lab is None or ("L", lab) in seen:
+                    continue
+                seen.add(("L", lab))
+                for arm, from_label in self.sites.get(lab, ()):
+                    if arm is not None:
+                        todo.append(arm)
+                    else:
+                        labels.append(from_label)
+        return out
+
+
+class Node:
+    """A run that is known: its inputs and its decisions in order."""
+    __slots__ = ("wit", "trail", "events")
+
+    def __init__(self, wit, events):
+        self.wit = wit
+        self.events = events
+        self.trail = [(e["id"], e["outcome"]) for e in events]
+
+
+class Direct:
+    def __init__(self, g):
+        self.g, self.t = g, g.table
+        code = json.loads((Path(g.cwd) / f"{g.program}.cobul.code.json")
+                          .read_text())
+        self.static = Static(code["code"], self.t)
+        # records the program is called with that the driver holds: their
+        # bytes are inputs as they stand
+        self.params = {}
+        if g.driver.program != g.program:
+            for f in self.t.fields:
+                if f["parent"] is None and f.get("storage") == "LINKAGE":
+                    d = g.driver.field(f["name"])
+                    if d:
+                        self.params[f["id"]] = (f["name"], d["size"])
+        self.enc = {}
+        self.known = {}             # item -> values it was compared with
+        for f in self.t.fields:
+            for c in f.get("conditions") or []:
+                for v in c.get("values") or []:
+                    for key in ("value", "from", "to"):
+                        if key in v and isinstance(v[key], (str, int, float)):
+                            seen = self.known.setdefault(f["name"], [])
+                            if str(v[key]) not in seen and len(seen) < KNOWN * 2:
+                                seen.append(str(v[key]))
+        self.shaped = {}            # length -> values of that length compared anywhere
+        self.tried = set()
+        self.shown = {}             # inputs (key) -> (outcomes, decisions in order)
+        self.heap, self.count = [], 0
+        self.aim = None             # the outcome a pursuit is for
+        self.verbose = False
+        self.rounds = set()         # (decision, outcome, which time in the run)
+        self.extra = 0
+        self.nodes = []             # the witnesses, as nodes
+        self.expanded = 0
+        self.stats = dict(candidates=0, runs=0, kept=0, no_source=0,
+                          pursuits=0, steps=0, taken=0)
+        g.stats.setdefault("by_direct", 0)
+
+    # ------------------------------------------------------- inputs
+
+    def locate(self, name):
+        """(field, root record, offset in the record) of an operand"""
+        base, _, subs = name.partition("(")
+        f = self.t.field(base.strip())
+        if f is None:
+            return None
+        try:
+            subs = [int(x) for x in subs.rstrip(")").split(",")] if subs else []
+        except ValueError:
+            return None
+        chain, x = [], f
+        while x is not None:
+            chain.append(x)
+            x = self.t.fields[x["parent"]] if x["parent"] is not None else None
+        chain.reverse()
+        off, k = f["offset"], 0
+        for a in chain:
+            if "occurs" in a:
+                if k >= len(subs):
+                    return None
+                off += (subs[k] - 1) * a["size"]
+                k += 1
+        return f, chain[0], off
+
+    def source(self, name):
+        """Where the run's input has the bytes of this item:
+        (entry item, its size, offset, size, field), or None."""
+        loc = self.locate(name)
+        if loc is None:
+            return None
+        f, root, off = loc
+        if root["id"] in self.params:
+            item, size = self.params[root["id"]]
+            return item, size, off, f["size"], f
+        if f["id"] in self.g.bufmap and "(" not in name:
+            boff, bsize = self.g.bufmap[f["id"]]
+            return self.g.buffer, self.g.bufsize, boff, bsize, f
+        return None
+
+    def encode(self, f, text):
+        """The bytes the item holds after MOVE text TO it; None when
+        the runtime will not have it."""
+        key = (f["id"], text)
+        if key not in self.enc:
+            g = self.g
+            n = self.t.dims(f)
+            ref = f"#{f['id']}" + (f"({','.join(['1'] * n)})" if n else "")
+            data = None
+            if g.scratch is not None:
+                with g.lock:
+                    try:
+                        g.scratch.set(ref, text, prog=g.program)
+                        got = g.scratch.get(ref, raw=True, prog=g.program)
+                        data = bytes.fromhex(got[0]["hex"])
+                    except (CobulError, KeyError, IndexError, ValueError):
+                        data = None
+            self.enc[key] = data
+        return self.enc[key]
+
+    @staticmethod
+    def record(w, item, size):
+        v = w.entry.get(item)
+        if v is None:
+            return bytearray(size)
+        if isinstance(v, dict):
+            return bytearray(bytes.fromhex(v["hex"]).ljust(size, b"\0")[:size])
+        return bytearray(v.encode("latin-1").ljust(size, b" ")[:size])
+
+    def with_bytes(self, w, src, data):
+        item, size, off, n, _ = src
+        rec = self.record(w, item, size)
+        rec[off:off + n] = data[:n].ljust(n, b" ")
+        w2 = w.clone()
+        w2.entry[item] = rec.decode("latin-1")
+        return w2
+
+    # ------------------------------------------------------ changes
+
+    def values(self, op, result, other, f):
+        """What to give an item so that `item op other` is no longer
+        `result`: [("value", text) | ("raw", bytes)]"""
+        want = not result
+        n = f["size"]
+        if op in CLASSES:
+            yes, no = CLASSES[op]
+            if op == "NUMERIC" and want:
+                return [("value", "0"), ("raw", b"0" * n)]
+            return [("raw", (yes if want else no) * n)]
+        if other is None:
+            return []
+        num = as_number(other) if f["type"] == "numeric" else None
+        if num is not None:
+            unit = 10.0 ** -max(int(f.get("scale") or 0), 0)
+            digits = max(int(f.get("scale") or 0), 0)
+
+            def fmt(x):
+                return f"{x:.{digits}f}"
+            same, more, less = fmt(num), fmt(num + unit), fmt(num - unit)
+        else:
+            same, more, less = other, step_text(other, 1), step_text(other, -1)
+        table = {
+            ("=", True): [same], ("=", False): [more, less],
+            ("<>", True): [more, less], ("<>", False): [same],
+            ("<", True): [less], ("<", False): [same, more],
+            (">", True): [more], (">", False): [same, less],
+            ("<=", True): [same, less], ("<=", False): [more],
+            (">=", True): [same, more], (">=", False): [less],
+        }
+        return [("value", v) for v in table.get((op, want), []) if v is not None]
+
+    def fills(self, f):
+        """Values that say nothing of what an item was compared with:
+        the plainest ones of each class."""
+        n = f["size"]
+        out = [("raw", b"1" * n), ("raw", b"0" * n), ("raw", b" " * n),
+               ("raw", b"A" * n)]
+        if f["type"] == "numeric":
+            out = [("value", "1"), ("value", "0")] + out[:1] + out[3:]
+        return out
+
+    def learn(self, events):
+        """What each item is compared with, anywhere: a value that one
+        decision asks of an item is often what another one needs."""
+        for e in events:
+            for part in e.get("parts", []):
+                for side, other in (("left", "right"), ("right", "left")):
+                    name, v = part.get(side + "_field"), part.get(other)
+                    if name and isinstance(v, str) \
+                            and not part.get(other + "_field"):
+                        seen = self.known.setdefault(
+                            name.partition("(")[0], [])
+                        if v not in seen and len(seen) < KNOWN * 2:
+                            seen.append(v)
+                        # ... and what items of that length are compared
+                        # with: a date for one item is a date for another
+                        if len(v) >= 4 and v.strip(" \0"):
+                            alike = self.shaped.setdefault(len(v), [])
+                            if v not in alike and len(alike) < KNOWN:
+                                alike.append(v)
+
+    def changes(self, w, e, pinned=()):
+        """Witnesses like w in which a decision may go the other way:
+        (witness, what was done, the item changed, rank).
+
+        A condition of several parts over one item (IF X = ZERO OR X NOT
+        NUMERIC) goes the other way only for a value that suits all of
+        them.  So each item the decision names is tried with every value
+        that any of its parts suggests, either way, with the values it
+        is compared with elsewhere, and with the plain fills; which of
+        them takes the branch the run tells.  Rank 0: a value the program
+        itself compares the item with; 1: one next to such a value; 2: a
+        fill.  Items in `pinned` are left as they are."""
+        per = {}                    # item -> (source, [(rank, kind, value)])
+        for part in e.get("parts", []):
+            op = part["op"]
+            for side, other in (("left", "right"), ("right", "left")):
+                name = part.get(side + "_field")
+                if not name or name in pinned:
+                    continue
+                if name not in per:
+                    src = self.source(name)
+                    if src is None:
+                        self.stats["no_source"] += 1
+                    per[name] = (src, [])
+                src, vals = per[name]
+                if src is None:
+                    continue
+                rel = op if side == "left" else MIRROR.get(op, op)
+                exact = part.get(other)
+                # first what flips this part, then what keeps it
+                for result in (part["result"], not part["result"]):
+                    for kind, v in self.values(rel, result, exact, src[4]):
+                        rank = 0 if kind == "value" and (
+                            v == exact or as_number(v) is not None
+                            and as_number(v) == as_number(exact)) else 1
+                        if not any(x[1:] == (kind, v) for x in vals):
+                            vals.append((rank, kind, v))
+        out = []
+        for name, (src, vals) in per.items():
+            if src is None:
+                continue
+            f = src[4]
+            base = name.partition("(")[0]
+            for v in self.known.get(base, ()):
+                if not any(x[1:] == ("value", v) for x in vals):
+                    vals.append((0, "value", v))
+            for v in self.shaped.get(f["size"], ()):
+                if not any(x[1:] == ("raw", v.encode("latin-1", "replace"))
+                           for x in vals):
+                    vals.append((2, "raw", v.encode("latin-1", "replace")))
+            for kind, v in self.fills(f):
+                if not any(x[1:] == (kind, v) for x in vals):
+                    vals.append((2, kind, v))
+            for rank, kind, v in vals:
+                if kind == "raw":
+                    data = v
+                else:
+                    data = self.encode(f, v)
+                    if data is None:
+                        data = v.encode("latin-1", "replace")
+                out.append((self.with_bytes(w, src, data),
+                            f"{name} {'=' if kind == 'value' else 'bytes'} "
+                            f"{v!r}", name, rank))
+        return out
+
+    # ------------------------------------------------- known runs
+
+    def node_of(self, w):
+        """A witness as a node: its decisions from its trace."""
+        g = self.g
+        trace = g.logs / f"w{w.id:04d}.trace.jsonl"
+        try:
+            events = [json.loads(x) for x in trace.read_text().splitlines()]
+        except OSError:
+            events = []
+        events = [e for e in events if e.get("ev") == "decision"
+                  and e.get("prog") == g.program]
+        self.learn(events)
+        return Node(w, events)
+
+    def played(self, w):
+        """Any inputs as a node: run once more, to see what is compared."""
+        _, r = self.g.play(w, closed=set())
+        if r.end is None:
+            return None
+        events = [e for e in r.events if e.get("ev") == "decision"
+                  and e.get("prog") == self.g.program]
+        self.learn(events)
+        return Node(w, events)
+
+    def expand(self, node):
+        """Every change this run suggests goes on the list."""
+        g, w = self.g, node.wit
+        seen = {}
+        for e in node.events:
+            k = seen.get(e["id"], 0)
+            seen[e["id"]] = k + 1
+            if k >= OCCURRENCES:
+                continue
+            target = (e["id"], not e["outcome"])
+            for w2, how, _, _ in self.changes(w, e):
+                key = w2.key()
+                if key in self.tried:
+                    continue
+                self.tried.add(key)
+                self.count += 1
+                self.stats["candidates"] += 1
+                wid = w.id if w.id is not None else -1
+                why = (f"{'w%04d' % wid if wid >= 0 else 'a run'} with {how}, "
+                       f"for decision {e['id']} at line {e['at']['line']}")
+                heapq.heappush(self.heap, (
+                    0 if target not in g.covered else 1,
+                    -wid, self.count, target, w2, why))
+
+    def absorb(self):
+        g = self.g
+        while self.expanded < len(g.witnesses):
+            node = self.node_of(g.witnesses[self.expanded])
+            self.rounds |= self.in_rounds(node.trail)
+            self.nodes.append(node)
+            self.expand(node)
+            self.expanded += 1
+
+    def sweep(self, only_new=False):
+        """Run what is on the list; with only_new, only the changes
+        that aim at an outcome nobody has taken."""
+        g = self.g
+        while time.time() < g.deadline:
+            self.absorb()
+            batch = []
+            while self.heap and len(batch) < BATCH:
+                prio, _, _, target, w2, why = heapq.heappop(self.heap)
+                if prio == 0 and target in g.covered:
+                    self.count += 1
+                    heapq.heappush(self.heap, (1, 0, self.count, target, w2, why))
+                    continue
+                if prio == 1 and (only_new or batch and batch[0][0] == 0):
+                    self.count += 1
+                    heapq.heappush(self.heap, (prio, 0, self.count, target, w2, why))
+                    break
+                batch.append((prio, target, w2, why))
+            if not batch:
+                return
+            self.stats["runs"] += len(batch)
+            digests = g.plays([w2 for _, _, w2, _ in batch])
+            for (_, _, w2, why), dg in zip(batch, digests):
+                self.remember(w2, dg)
+                if dg["end"] and g.shows_new(dg):
+                    if g.consider(w2, dg, why, how="direct") is not None:
+                        self.stats["kept"] += 1
+                self.step_stone(w2, dg)
+
+    def remember(self, w, dg):
+        self.shown[w.key()] = (
+            frozenset(tuple(x) for x in dg["cov"]) if dg["end"] else None,
+            tuple(tuple(x) for x in dg.get("trail", ())))
+
+    def in_rounds(self, trail):
+        """The decisions of a run with the time each was taken: the
+        second element of a table found valid is not the first found
+        valid.  Returns what no run has shown yet."""
+        count, out = {}, set()
+        for d, o in trail:
+            k = count.get(d, 0)
+            count[d] = k + 1
+            if k < ROUNDS:
+                out.add((d, o, k))
+        return out - self.rounds
+
+    def step_stone(self, w, dg):
+        """A run that shows nothing new but takes a decision a way at a
+        time in the run no other did (in a loop: for another element)
+        is kept to go on from, though not as a witness."""
+        if not dg["end"]:
+            return
+        new = self.in_rounds([tuple(x) for x in dg.get("trail", ())])
+        if not new:
+            return
+        self.rounds |= new
+        if self.extra >= EXTRA or w.id is not None:
+            return
+        node = self.played(w)
+        if node is not None:
+            self.extra += 1
+            self.nodes.append(node)
+            self.expand(node)
+
+    def tell(self, cands, why):
+        """What each change shows: [(witness, how, outcomes, decisions
+        in order)], from memory when it was run before."""
+        g = self.g
+        new = [(w2, how) for w2, how in cands if w2.key() not in self.shown]
+        for k in range(0, len(new), BATCH):
+            part = new[k:k + BATCH]
+            if self.left <= 0 or time.time() >= g.deadline:
+                break
+            self.left -= len(part)
+            self.stats["runs"] += len(part)
+            for (w2, how), dg in zip(part, g.plays([w2 for w2, _ in part])):
+                self.tried.add(w2.key())
+                self.remember(w2, dg)
+                if dg["end"] and g.shows_new(dg) and g.consider(
+                        w2, dg, f"{why}: {how}", how="direct") is not None:
+                    self.stats["kept"] += 1
+        out = []
+        for w2, how in cands:
+            got = self.shown.get(w2.key())
+            if got is not None and got[0] is not None:
+                out.append((w2, how, got[0], got[1]))
+        return out
+
+    # ------------------------------------------------- one target
+
+    def block(self, trail, target):
+        """What keeps a run from a target: (level, place in the run of
+        the decision to change).  Level 0: the target's own decision,
+        which went the other way; n: the nth arm around it."""
+        d, want = target
+        last = {}
+        for i, (x, o) in enumerate(trail):
+            last[x] = i
+        if d in last:
+            return 0, last[d]
+        for level, (a, o) in enumerate(self.static.above(d), 1):
+            if a in last and trail[last[a]][1] != o:
+                return level, last[a]
+        return None
+
+    def culprits(self, trail, at):
+        """Earlier decisions of the run under which the item tested at
+        `at` is written: the nearest first.  Those the run took (it must
+        not be written), then those it did not (it must be)."""
+        st = self.static
+        d = trail[at][0]
+        ranges = [r for r in (st.ranges({"f": fid})
+                              for fid in st.fields_of.get(d, ())) if r]
+        if not ranges:
+            return []
+        took, other, seen = [], [], {}
+        around = {a for a, _ in st.above(d)}
+        for j in range(at - 1, -1, -1):
+            x, o = trail[j]
+            if x == d or seen.get(x, 0) >= 3:
+                continue
+            if x in around and not any(y[0] == x for y in trail[j + 1:at]):
+                continue        # the decision is under this arm right now
+            # (in a loop the same decision sets the item round after
+            # round: the last three times are looked at)
+            if st.touches((x, o), ranges):
+                seen[x] = seen.get(x, 0) + 1
+                took.append(j)
+            elif st.touches((x, not o), ranges):
+                seen[x] = seen.get(x, 0) + 1
+                other.append(j)
+            if len(took) >= 4 and len(other) >= 6:
+                break
+        return took[:4] + other[:6]
+
+    def one(self, w, why):
+        """One more whole run: (node, digest); what it shows that is new
+        is kept."""
+        g = self.g
+        if self.left <= 0 or time.time() >= g.deadline:
+            return None, None
+        self.left -= 1
+        self.stats["runs"] += 1
+        _, r = g.play(w, closed=set())
+        if r.end is None:
+            return None, None
+        dg = g.digest(r, closed=set())
+        if g.shows_new(dg) and g.consider(w, dg, why, how="direct") is not None:
+            self.stats["kept"] += 1
+        events = [e for e in r.events if e.get("ev") == "decision"
+                  and e.get("prog") == g.program]
+        self.learn(events)
+        return Node(w, events), dg
+
+    def many(self, cands, want, why):
+        """Runs of several changes at once; the first that takes the
+        outcome `want`, as a node."""
+        g = self.g
+        hit = None
+        for k in range(0, len(cands), BATCH):
+            part = [c for c in cands[k:k + BATCH]]
+            if self.left <= 0 or time.time() >= g.deadline:
+                break
+            self.left -= len(part)
+            self.stats["runs"] += len(part)
+            digests = g.plays([w2 for w2, _ in part])
+            for (w2, how), dg in zip(part, digests):
+                if not dg["end"]:
+                    continue
+                if g.shows_new(dg) and g.consider(
+                        w2, dg, f"{why}: {how}", how="direct") is not None:
+                    self.stats["kept"] += 1
+                if hit is None and want in {tuple(x) for x in dg["cov"]}:
+                    hit = w2
+            if hit is not None:
+                break
+        return self.played(hit) if hit is not None else None
+
+    # .................................... a number worked towards
+
+    def number_in(self, w, src):
+        """The number an input item holds now, as far as it is one"""
+        item, size, off, n, f = src
+        raw = bytes(self.record(w, item, size)[off:off + n])
+        text = raw.decode("latin-1").replace("\0", "0").strip() or "0"
+        if not text.isdigit():
+            return None
+        scale = max(int(f.get("scale") or 0), 0)
+        return int(text) / (10 ** scale) if scale else int(text)
+
+    def with_number(self, w, src, v):
+        f = src[4]
+        scale = max(int(f.get("scale") or 0), 0)
+        if v < 0 and not f.get("signed"):
+            return None
+        text = f"{v:.{scale}f}"
+        data = self.encode(f, text)
+        if data is None:
+            return None
+        return self.with_bytes(w, src, data)
+
+    @staticmethod
+    def gap(node, d, n):
+        """How far the two sides of a comparison are apart in a run (at
+        its last time there), or None"""
+        for e in reversed(node.events):
+            if e["id"] != d:
+                continue
+            for p in e.get("parts", []):
+                if p["n"] == n:
+                    a, b = as_number(p.get("left")), as_number(p.get("right"))
+                    return None if a is None or b is None else a - b
+            return None
+        return None
+
+    def numeric(self, node, at, why):
+        """The decision compares a number that is worked out.  The code
+        says which inputs go into it: each is moved, a step at first and
+        then as far as the effect of the step says, until the comparison
+        goes the other way."""
+        e = node.events[at]
+        d, o = node.trail[at]
+        want = (d, not o)
+        st = self.static
+        for part in e.get("parts", []):
+            g0 = self.gap(node, d, part["n"])
+            if g0 is None:
+                continue
+            names = [part.get("left_field"), part.get("right_field")]
+            fids = [loc[0]["id"] for loc in (self.locate(x) for x in names if x)
+                    if loc]
+            inputs = []
+            for _, fid in st.feeders(fids):
+                f = self.t.fields[fid]
+                if self.t.dims(f):
+                    continue
+                parts = self.t.elementary(fid) if f["type"] == "group" else [f]
+                for x in parts:
+                    if self.t.dims(x):
+                        continue
+                    src = self.source(x["name"])
+                    if src is not None and src not in inputs:
+                        inputs.append(src)
+            cur, gap = node, g0
+            for src in inputs[:16]:
+                v = self.number_in(cur.wit, src)
+                if v is None:
+                    continue
+                f = src[4]
+                unit = 10.0 ** -max(int(f.get("scale") or 0), 0)
+                whole = max(int(f.get("digits") or f["size"])
+                            - max(int(f.get("scale") or 0), 0), 1)
+                found = None
+                # a step of one, of ten, of a hundred ...: a year of 1111
+                # is no date, one of 2111 is
+                for k in range(min(whole, 6)):
+                    for sign in (1, -1):
+                        step = sign * unit * 10 ** k
+                        w2 = self.with_number(cur.wit, src, v + step)
+                        if w2 is None:
+                            continue
+                        n2, dg = self.one(w2, why)
+                        if n2 is None:
+                            continue
+                        if want in n2.trail:
+                            return n2
+                        g2 = self.gap(n2, d, part["n"])
+                        if g2 is not None and g2 != gap:
+                            found = (step, g2, n2)
+                            break
+                    if found:
+                        break
+                if not found:
+                    continue
+                step, g2, n2 = found
+                # the step moved the gap by so much: the rest at once, and
+                # a little either side of that
+                per = (g2 - gap) / step
+                need = -gap / per
+                tries = []
+                for extra in (0, 1, -1, 2, -2, 5, -5, 50, -50):
+                    x = v + (round(need / unit) + extra) * unit
+                    if x not in tries:
+                        tries.append(x)
+                cands = [(w3, f"{f['name']} = {x:g}") for x, w3 in
+                         ((x, self.with_number(cur.wit, src, x))
+                          for x in tries) if w3 is not None]
+                hit = self.many(cands, want, why)
+                if hit is not None:
+                    return hit
+                if abs(g2) < abs(gap):
+                    cur, gap = n2, g2     # nearer: go on from there
+        return None
+
+    # ........................................ towards one outcome
+
+    def achieve(self, node, goal, pinned, depth, why, at=None):
+        """Runs like this one in which a decision goes a given way, one
+        after the other: whoever asks takes the next when the first is
+        no use for what it wanted the decision for.
+
+        The decision is not reached: the innermost decision around it
+        that went the wrong way is made to go the other way first.  It
+        is reached: its own items are given other values.  A value that
+        changes the run without taking the outcome (another check now
+        fails, a flag is no longer set) is not thrown away: the same
+        goal is pursued in that run, with the item left as it now is.
+        Then the inputs a computed number is made of are moved.  Last,
+        the earlier decisions that set what this one tests are made to
+        go the other way, the nearest first.  at: the time the decision
+        is taken that is meant (in a loop), else the last."""
+        g = self.g
+        d, want = goal
+        if self.verbose:
+            print("  " * (40 - depth), "achieve", goal, "at", at,
+                  "pinned", sorted(pinned), "left", self.left, flush=True)
+        if at is None and goal in node.trail:
+            yield node
+            return
+        if depth <= 0 or self.left <= 0 or time.time() >= g.deadline \
+                or self.aim in g.covered:
+            return
+        if at is None:
+            b = self.block(node.trail, goal)
+            if b is None:
+                return
+            level, at = b
+            if level > 0:
+                x, o = node.trail[at]
+                for n2 in itertools.islice(self.achieve(
+                        node, (x, not o), pinned, depth - 1, why, at=at), 3):
+                    if n2 is not node:
+                        yield from self.achieve(n2, goal, pinned, depth - 1, why)
+                return
+        key = (goal, at, node.wit.key(), frozenset(pinned))
+        if key in self.visiting:
+            return
+        self.visiting.add(key)
+        base = tuple(node.trail)
+        nth = sum(1 for x in node.trail[:at] if x[0] == d)
+
+        def took(trail):
+            """Did that time of the decision go the wanted way?"""
+            times = [o for x, o in trail if x == d]
+            return len(times) > nth and times[nth] == want
+
+        def place(trail):
+            times = [i for i, x in enumerate(trail) if x[0] == d]
+            return times[nth] if len(times) > nth else None
+
+        cands = self.changes(node.wit, node.events[at], pinned)
+        told = self.tell([(w2, how) for w2, how, _, _ in cands], why)
+        by_key = {w2.key(): (cov, trail) for w2, _, cov, trail in told}
+        hits, moved = [], []
+        for w2, how, item, rank in cands:
+            got = by_key.get(w2.key())
+            if got is None:
+                continue
+            cov, trail = got
+            if took(trail):
+                hits.append((rank, len(hits), w2))
+            elif trail != base:
+                lv = (self.block(list(trail), goal) or (99, 0))[0]
+                moved.append((rank, lv, len(moved), w2, item))
+        for _, _, w2 in sorted(hits, key=lambda x: x[:2])[:6]:
+            n2 = self.played(w2)
+            if n2 is not None:
+                yield n2
+        for _, _, _, w2, item in sorted(moved, key=lambda x: x[:3])[:5]:
+            n2 = self.played(w2)
+            if n2 is None:
+                continue
+            self.stats["steps"] += 1
+            k = place(n2.trail)
+            for r in itertools.islice(self.achieve(
+                    n2, goal, {*pinned, item}, depth - 1, why, at=k), 2):
+                yield r
+        n2 = self.numeric(node, at, why)
+        if n2 is not None and took(n2.trail):
+            yield n2
+        for j in self.culprits(node.trail, at):
+            x, o = node.trail[j]
+            for n2 in itertools.islice(self.achieve(
+                    node, (x, not o), pinned, depth - 1, why, at=j), 4):
+                if n2 is node:
+                    continue
+                self.stats["steps"] += 1
+                if took(n2.trail):
+                    yield n2
+                    continue
+                # what set the item is changed, the decision still goes
+                # the old way: something else sets it now
+                k = place(n2.trail)
+                if k is not None:
+                    yield from itertools.islice(self.achieve(
+                        n2, goal, pinned, depth - 1, why, at=k), 2)
+
+    def pursue(self, target, budget):
+        """Towards one outcome, from the known runs nearest to it.  True
+        when it was taken.
+
+        In a loop a decision is taken many times.  The outcome may be
+        had by changing any of those times, or by getting the decision
+        looked at once more: by making an arm around it go the right way
+        at a time when it did not."""
+        g = self.g
+        self.left = budget
+        self.visiting = set()
+        d, want = target
+        why = f"towards decision {d} {'true' if want else 'false'}"
+        near = []
+        for node in self.nodes:
+            b = self.block(node.trail, target)
+            if b is not None:
+                near.append((b[0], -(node.wit.id if node.wit.id is not None
+                                     else len(near)), node))
+        if not near:
+            return False
+        self.stats["pursuits"] += 1
+        self.aim = target
+        near.sort(key=lambda x: x[:2])
+        todo = [node for _, _, node in near[:3]]
+        done = 0
+        while todo and done < 8 and target not in g.covered \
+                and self.left > 0 and time.time() < g.deadline:
+            node = todo.pop(0)
+            done += 1
+            points = []
+            own = [i for i, x in enumerate(node.trail) if x == (d, not want)]
+            if not own:
+                points.append((target, None))
+            for i in reversed(own[-3:]):
+                points.append((target, i))
+            for a, o in self.static.above(d)[:2]:
+                wrong = [i for i, x in enumerate(node.trail) if x == (a, not o)]
+                for i in wrong[-4:]:
+                    points.append(((a, o), i))
+            for goal, at in points:
+                for r in itertools.islice(self.achieve(
+                        node, goal, frozenset(), 40, why, at=at), 3):
+                    if target in g.covered:
+                        break
+                    # a run that got an arm around the target right, or
+                    # changed how the target's decision is come to, is a
+                    # place to go on from
+                    if r is not node and tuple(r.trail) != tuple(node.trail):
+                        todo.append(r)
+                if target in g.covered or self.left <= 0 \
+                        or time.time() >= g.deadline:
+                    break
+        self.aim = None
+        self.absorb()
+        if target in g.covered:
+            self.stats["taken"] += 1
+        return target in g.covered
+
+    def open_targets(self):
+        g = self.g
+        out = []
+        for d in self.t.decisions:
+            for o in (True, False):
+                if (d["id"], o) not in g.covered:
+                    out.append((d["id"], o))
+        return out
+
+    # --------------------------------------------------------- loop
+
+    def run(self, seconds):
+        g = self.g
+        g.deadline = g.t0 + seconds
+        self.left = 0
+        from witgen import Witness
+        zero = Witness(origin="nothing set")
+        _, r = g.play(zero)
+        g.consider(zero, r, "nothing set", how="direct")
+        self.sweep()
+        failed = {}
+        while time.time() < g.deadline:
+            # the targets nearest to a known run first
+            ranked = []
+            for t in self.open_targets():
+                lv = min((b[0] for b in (self.block(n.trail, t)
+                                         for n in self.nodes) if b), default=None)
+                if lv is not None:
+                    ranked.append((failed.get(t, 0), lv, t))
+            if not ranked:
+                break
+            ranked.sort()
+            before = len(g.covered)
+            for fails, _, t in ranked:
+                if t in g.covered or time.time() >= g.deadline:
+                    continue
+                if not self.pursue(t, PER_TARGET):
+                    failed[t] = fails + 1
+                self.sweep(only_new=True)
+            if len(g.covered) == before:
+                break
+        self.sweep()
+        g.log(f"direct: {self.stats}")

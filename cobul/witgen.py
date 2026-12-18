@@ -988,7 +988,11 @@ class Gen:
                         vals.add((e["id"], p["n"], side, v))
         return {"end": run.end is not None, "cov": self.coverage(run.events),
                 "ctx": self.contexts(run.events), "vals": vals,
-                "externals": run.externals}
+                "externals": run.externals,
+                # the decisions in order: direct.py follows a run by them
+                "trail": [(e["id"], e["outcome"]) for e in run.events
+                          if e["ev"] == "decision"
+                          and e.get("prog") == self.program]}
 
     def shows_new(self, dg):
         if dg["ctx"] - self.ctx_covered:
@@ -2676,6 +2680,12 @@ def main(argv=None) -> int:
                     "beside the search (solve.py; needs the Python module "
                     "z3-solver); 0: none (default: half of --threads, "
                     "and no more than one for every 6 GB of memory)")
+    ap.add_argument("--method", choices=("paragraph", "direct"),
+                    default="paragraph",
+                    help="how to search: paragraph (fuzz a paragraph, then "
+                    "find the inputs that give it those values) or direct "
+                    "(change the inputs of whole runs where a decision "
+                    "turned them away; direct.py)")
     ap.add_argument("--ends", action="append", default=[], metavar="NAME",
                     help="a program whose CALL does not return, like an "
                     "abend routine (may be repeated; CEE3ABD and ILBOABN0 "
@@ -2734,7 +2744,11 @@ def main(argv=None) -> int:
     g.open()
     try:
         try:
-            g.run(a.seconds)
+            if a.method == "direct":
+                from direct import Direct
+                Direct(g).run(a.seconds)
+            else:
+                g.run(a.seconds)
         except KeyboardInterrupt:
             interrupted = True
             g.log("interrupted: writing what was found so far")
