@@ -29,16 +29,23 @@ DECISION_FLAGS = ["-fcobul", "-fcobul-decisions"]
 
 
 def llvm_tool(name):
-    r = subprocess.run(["xcrun", "-f", name], capture_output=True, text=True)
-    if r.returncode == 0:
-        return r.stdout.strip()
+    """A tool of clang's: where Xcode has it (macOS), or on the path."""
+    if shutil.which("xcrun"):
+        r = subprocess.run(["xcrun", "-f", name], capture_output=True,
+                           text=True)
+        if r.returncode == 0:
+            return r.stdout.strip()
     return shutil.which(name)
 
 
 LLVM_COV = llvm_tool("llvm-cov")
 LLVM_PROFDATA = llvm_tool("llvm-profdata")
-needs_llvm = pytest.mark.skipif(not (LLVM_COV and LLVM_PROFDATA),
-                                reason="llvm-cov and llvm-profdata needed")
+# the branch counts are clang's: with gcc alone (the usual Linux set-up)
+# these tests are skipped
+CLANG = shutil.which("clang")
+needs_llvm = pytest.mark.skipif(
+    not (LLVM_COV and LLVM_PROFDATA and CLANG),
+    reason="clang, llvm-cov and llvm-profdata needed")
 
 DECISION = re.compile(r'cob_cobul_decision \(&cobul_p, (\d+), ')
 PROGRAM = re.compile(r"/\* PROGRAM-ID '([^']+)' \*/")
@@ -53,7 +60,7 @@ def build_with_coverage(src, d):
     assert r.rc == 0, r.err.decode()
     cflags = subprocess.check_output([COB_CONFIG, "--cflags"], text=True).split()
     libs = subprocess.check_output([COB_CONFIG, "--libs"], text=True).split()
-    r = run(["cc", *cflags, "-w", "-fprofile-instr-generate",
+    r = run([CLANG, *cflags, "-w", "-fprofile-instr-generate",
              "-fcoverage-mapping", "-o", d / "prog", c, *libs], cwd=d)
     assert r.rc == 0, r.err.decode()
     return d / "prog", c

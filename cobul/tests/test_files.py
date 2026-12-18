@@ -177,6 +177,13 @@ def test_what_needs_more_rounds_is_not_called_impossible(
 def test_carddemo_batch_programs(tmp_path, name, covered, impossible):
     """CBACT04C and CBSTM03B are called with parameters, COBTUPDT has SQL
     as well."""
+    # one solver process, measured: 35 GB for CBTRN02C, 7 GB for CBTRN03C,
+    # a few hundred MB for the others
+    need = {"CBTRN02C": 40, "CBTRN03C": 7}.get(name, 0)
+    have = witgen.memory_gb()
+    if have is not None and have < need:
+        pytest.skip(f"the solver needs about {need} GB for {name}; this "
+                    f"machine has {have:.0f}")
     src = next(x for d in ("cbl", "db2/cbl") for x in
                (CARDDEMO_DIR / d).iterdir() if x.stem == name)
     inc = [*carddemo_includes(), CARDDEMO_DIR / "db2" / "dcl"]

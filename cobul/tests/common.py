@@ -35,6 +35,21 @@ CARDDEMO_DIR = Path(os.environ.get("COBUL_CARDDEMO_DIR", CORPUS / "carddemo"))
 # The flags SPEC.md section 7 gives.
 BASE_FLAGS = ["-std=ibm", "-Wno-dialect", "-frelax-syntax-checks"]
 
+
+def nesting_flags(cobc) -> list:
+    """Flags for IFs nested deeper than clang's default limit, as two
+    CardDemo programs have them: for clang only, gcc refuses them."""
+    try:
+        info = subprocess.run([str(cobc), "--info"], capture_output=True,
+                              text=True, timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    cc = " ".join(line for line in info.splitlines()
+                  if line.strip().startswith(("COB_CC", "C version"))).lower()
+    if "clang" in cc or "llvm" in cc:
+        return ["-A", "-fbracket-depth=1024"]
+    return []
+
 COBUL_ENV = ("COBUL_TRACE", "COBUL_TRACE_STATE", "COBUL_CTL",
              "COBUL_MAX_EVENTS")
 

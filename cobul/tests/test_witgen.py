@@ -199,6 +199,39 @@ def test_a_cics_program_from_its_source(tmp_path):
     assert r.rc == 0 and r.out.strip() in (b"MANY", b"FEW")
 
 
+def test_the_logs_go_where_they_are_told(tmp_path):
+    """--logs names the directory for witgen.log and, for each witness,
+    the events of its real run and what the program displayed.  Nothing
+    of them is left among the tapes; without --logs they are in OUT/logs."""
+    logs = tmp_path / "logs"
+    out, rep = from_source(tmp_path, "WITCOMM", "--bufsize", "20",
+                           "--logs", str(logs))
+    kept = {json.loads(line)["tape"].split(".")[0]
+            for line in (out / "witnesses.jsonl").open()}
+    assert kept
+    log = (logs / "witgen.log").read_text()
+    assert f"logs in            {logs.resolve()}" in log
+    assert f"witnesses in       {out.resolve()}" in log
+    assert "decision outcomes" in log           # the report is in it too
+    for name in kept:
+        events = [json.loads(line)
+                  for line in (logs / f"{name}.trace.jsonl").open()]
+        assert events[0]["ev"] == "prog_enter"
+        assert events[-1]["ev"] == "prog_exit"
+    shown = {f.read_bytes().strip() for f in logs.glob("w[0-9]*.stdout")}
+    assert {b"MANY", b"FEW"} <= shown         # what WITCOMM displays
+    # only of witnesses that were kept, and none among the tapes
+    assert {f.name.split(".")[0] for f in logs.glob("w[0-9]*")} <= kept
+    assert not list(out.glob("*.trace.jsonl")) and not (out / "logs").exists()
+    # the default
+    out2 = tmp_path / "found2"
+    assert witgen.main(["--source", str(own_program("WITCOMM")), "--out",
+                        str(out2), "--seconds", "60", "--threads", "1",
+                        "--bufsize", "20"]) == 0
+    assert (out2 / "logs" / "witgen.log").stat().st_size
+    assert list((out2 / "logs").glob("w[0-9]*.trace.jsonl"))
+
+
 def test_a_program_that_is_not_cics_from_its_source(tmp_path):
     """Entry values are the items named with --entry."""
     out, rep = from_source(tmp_path, "FUZZ2", "--entry", "IN-SSN",

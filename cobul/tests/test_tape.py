@@ -362,7 +362,10 @@ def test_cics_run_from_its_tape(signon, tmp_path, user, password, resp,
     from test_stage5_cics import signon_answer
     answer = signon_answer(user, password, resp=resp)
     tape, tr1, tr2 = (tmp_path / n for n in ("tape", "tr1", "tr2"))
-    env = {"COB_LIBRARY_PATH": str(signon), "COBUL_TAPE_CALLS": "CICS"}
+    # the sign-on screen shows the time: with the clock as it is, the two
+    # runs differ whenever a second begins between them
+    env = {"COB_LIBRARY_PATH": str(signon), "COBUL_TAPE_CALLS": "CICS",
+           "COB_CURRENT_DATE": "2026/12/16 10:00:00"}
     seen = []
     with Controller() as ctl:
         s = ctl.start([signon / "CICSRUN", "COSGN00C"], cwd=signon,

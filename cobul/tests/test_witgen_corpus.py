@@ -23,7 +23,8 @@ import tarfile
 import pytest
 
 from common import (BASE_FLAGS, CARDDEMO_DIR, CORPUS, FORK_COBC, REPO,
-                    carddemo_includes, clean_env, read_trace, run)
+                    carddemo_includes, clean_env, read_trace, run,
+                    nesting_flags)
 
 CICS = REPO / "cobul" / "cics"
 sys.path.insert(0, str(CICS))
@@ -46,7 +47,7 @@ def built(tmp_path_factory):
     text, _ = preprocess(src.read_text(encoding="latin-1"))
     (d / "COACTUPC.cbl").write_text(text, encoding="latin-1")
     cmd = [FORK_COBC, "-m", "-fcobul", "-fcobul-decisions", "-fcobul-code",
-           *BASE_FLAGS, "-A", "-fbracket-depth=1024", "-I", CICS / "copy"]
+           *BASE_FLAGS, *nesting_flags(FORK_COBC), "-I", CICS / "copy"]
     for inc in carddemo_includes():
         cmd += ["-I", inc]
     r = run(cmd + ["-o", d / "COACTUPC", d / "COACTUPC.cbl"], cwd=d)
@@ -140,7 +141,8 @@ def test_the_model_retraces_the_tapes_and_rules_out_the_rest(built):
     g = witgen.Gen([str(d / "CICSRUN"), "COACTUPC"], str(d),
                    clean_env({"COB_LIBRARY_PATH": str(d)}), "COACTUPC",
                    d / "model", buffer="CICS-COMMAREA", buflen="EIBCALEN",
-                   entry_scalars=["EIBCALEN", "EIBAID"], solvers=4)
+                   entry_scalars=["EIBCALEN", "EIBAID"],
+                   solvers=witgen.default_solvers(8))   # 4, memory allowing
     g.open()
     try:
         s = g.solving

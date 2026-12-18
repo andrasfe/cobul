@@ -70,7 +70,8 @@ Contents: [what you need](#1-what-you-need) ·
 | The program's source | one `.cbl` file, fixed format |
 | Its copybooks | the directories they are in, one `-I` each. For a CICS program that includes the BMS map copybooks, for one with SQL the members it `INCLUDE`s (DCLGEN output, also as `.dcl`). The source's own directory is searched without being named |
 | The cobul compiler | `_inst/bin/cobc` of this repository. If it is not there, run `cobul/build.sh` once from the repository's top (a few minutes; needs a C compiler, make, GMP, Berkeley DB, json-c, libxml2, ncurses). A compiler elsewhere: `--cobc PATH` or `COBUL_COBC` |
-| Python | 3.11 or later (run with 3.11 and 3.14). Only the standard library is used, and the module `z3-solver` for what section 8 calls the solver. `cobul/build.sh` puts it into `_inst/python`; or `pip install z3-solver`. Without it witgen says so and works, but covers less and cannot tell what is impossible |
+| Memory | little for most programs. A solver process holds the whole program as formulas: a few hundred megabytes as a rule, but 7 GB for CardDemo's `CBTRN03C` and 35 GB for `CBTRN02C`, which loop over the records of several files. With too little memory the run ends and says so (section 9) |
+| Python | 3.11 or later (run with 3.11, 3.13 and 3.14). Only the standard library is used, and the module `z3-solver` for what section 8 calls the solver. `cobul/build.sh` puts it into `_inst/python`; or `pip install z3-solver`. Without it witgen says so and works, but covers less and cannot tell what is impossible |
 
 Nothing else: no CICS region, no files, no database. The stock GnuCOBOL
 compiler will not do; the program has to be compiled by this fork, which
@@ -116,10 +117,11 @@ A program with parameters gets a driver of its own, `WITRUN`.
 |---|---|---|
 | `--source FILE` | | the program |
 | `-I DIR` | | a directory of copybooks; repeat for more |
-| `--out DIR` | | where everything is written |
+| `--out DIR` | | where the witnesses and the report are written |
+| `--logs DIR` | `DIR/logs` of `--out` | where the logs are written (section 4) |
 | `--seconds N` | 600 | when to stop. The search stops earlier by itself when it has nothing left to try |
 | `--threads N` | processors less two, at most 8 | runs made at the same time |
-| `--solvers N` | half of `--threads` | processes that work out inputs from the code, beside the search. 0: none |
+| `--solvers N` | half of `--threads`, and no more than one for every 6 GB of the machine's memory | processes that work out inputs from the code, beside the search. 0: none. Each can need a lot of memory (below) |
 | `--entry NAME` | for CICS: `EIBCALEN`, `EIBAID` | an item of the main program that is an input. Not needed for CICS programs, nor for parameters |
 | `--ends NAME` | `CEE3ABD`, `ILBOABN0` | a program whose `CALL` does not return, such as an abend routine: the run ends there. Repeatable; adds to the two |
 | `--bufsize N` | 2000 | CICS: how many bytes of the communication area are an input. Make it at least the length of the program's `DFHCOMMAREA` |
@@ -127,8 +129,9 @@ A program with parameters gets a driver of its own, `WITRUN`.
 | `--cobc PATH`, `--cobc-flag FLAG` | | another compiler; one more compiler flag (repeatable) |
 | `--budget N`, `--jobs N`, `--seed N` | 400, 6, 1 | search effort: trials each time a paragraph is fuzzed, and how many runs each place is fuzzed from. Leave them alone: when the search runs out of things to try before `--seconds`, it raises the trials by itself (five times; and five times again if that found something) |
 
-The compiler flags used are `-std=ibm -Wno-dialect -frelax-syntax-checks -A
--fbracket-depth=1024`.
+The compiler flags used are `-std=ibm -Wno-dialect -frelax-syntax-checks`
+and, when the C compiler is clang (macOS), `-A -fbracket-depth=1024`: clang
+stops at 256 nested brackets, which two CardDemo programs exceed.
 
 A program that is already compiled can be given instead of `--source`:
 `witgen.py --program NAME --out DIR [--cics] -- COMMAND [ARGS]`, where
@@ -137,7 +140,8 @@ compiled with `cobc -fcobul -fcobul-decisions -fcobul-code` (without the
 last flag there is no solver).
 
 While it runs it prints one line for each witness that reaches something
-new, and at the end the report (also in `DIR/report.txt`).
+new, and at the end the report (also in `DIR/report.txt`). Everything it
+prints is also in `witgen.log` in the logs directory.
 
 ## 4. What it writes
 
@@ -151,6 +155,20 @@ found/
   not_reached.jsonl     outcomes not reached at all
   build/                the compiled program, PROG.cobul.json, compiler logs
 ```
+
+And in the logs directory (`--logs`, or `found/logs`):
+
+```
+  witgen.log            everything witgen printed: progress and the report
+  wNNNN.trace.jsonl     what witness NNNN's run did: every event, in order
+  wNNNN.stdout          what the program displayed in that run, if anything
+```
+
+A trace is the list of events `COBUL_TRACE` writes: each move between
+paragraphs, each decision with the values compared, each result taken from
+the tape. It is the record to compare a translated program against. A trace
+is some tens of kilobytes for a small program; a program with a large
+communication area has more.
 
 ### `report.txt.json`
 
@@ -787,6 +805,7 @@ thousands. `--threads` spreads them over processors.
 | The program fails opening a file when a tape is replayed | `COBUL_TAPE_OPS` was not set | set it as `replay` in `report.txt.json` says |
 | `the run with nothing set does not end: the solver is asked for one that does` | the program loops until a call returns something, and no call does | nothing. If it then stops with `... and no other was found`, the loop needs something the solver cannot work out, or more than 50,000 events |
 | `real run of wNNNN differs from its copy` in the log, `real_mismatch` above 0 | a replay did not take the outcomes the search saw | should not happen; the witness is still recorded with what the replay took. Report it |
+| `witgen: a worker process was ended by the system, most likely for lack of memory`, exit status 3 | a solver process needed more memory than the machine has. The witnesses found until then are kept, but no report is written | run it again with `--solvers 1 --threads 2`. If that is still too much, `--solvers 0`: the search alone finds most of what there is, but cannot tell what is impossible |
 | `solver: not used: ...` | there is no solver, and why: `z3-solver` is not installed, the program was not compiled with `-fcobul-code`, or the place of an input in it is not known | install it as the line says, or use `--source`. The search itself is not affected |
 | `solver: not followed: line N: ...` | a statement the solver has no model for; what comes after it on that path is left out | nothing. What it says is `impossible` takes that into account |
 | `solver: its model makes the decisions of 91 of 92 witnesses exactly (not wNNNN)` | the model differs from the program somewhere | coverage is not affected, but nothing is called impossible. Report it with the witness |

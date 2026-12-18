@@ -36,13 +36,39 @@ all it asks for.
 cobul/build.sh          # builds into ./_inst; the compiler is _inst/bin/cobc
 ```
 
-Needs a C compiler, make, GMP, Berkeley DB, json-c, libxml2 and ncurses
-(Homebrew: `gmp berkeley-db json-c`). No autotools, bison or help2man: the
-tree carries GnuCOBOL's generated files, and the script touches them so that
-make does not try to regenerate them after a git checkout.
+Needs a C compiler, make, GMP, Berkeley DB, json-c, libxml2 and ncurses.
+No autotools, bison or help2man: the tree carries GnuCOBOL's generated
+files, and the script touches them so that make does not try to regenerate
+them after a git checkout.
+
+- **macOS** (Homebrew): `gmp berkeley-db json-c`; the rest comes with Xcode's
+  command line tools.
+- **Debian, Ubuntu**: `build-essential libgmp-dev libdb-dev libjson-c-dev
+  libxml2-dev libncurses-dev python3 python3-pip`. Built and tested on
+  Debian 13 with gcc 14. Three things differ there, and the script sees to
+  them: json-c's headers are in a directory of their own, curses is
+  `ncursesw`, and compiled programs get the path of the fork's `libcob`
+  written into them (`-Wl,-rpath`), so that a stock GnuCOBOL on the machine
+  is not loaded in its place.
 
 It also installs the Z3 solver's Python module from PyPI, into
 `_inst/python`, for `solve.py` (`--no-z3` leaves that out).
+
+**Downloadable builds.** `cobul/package.sh VERSION` makes
+`dist/cobul-VERSION-SYSTEM.tar.gz` from the committed files: the compiler
+and runtime, the tools, the documentation and CardDemo's programs. The
+archive unpacks anywhere, because the `cobc` in it is a small script that
+tells the real one where it is. The build inside is made for the neutral
+place `/opt/cobul` and configured by a relative path, and the script
+refuses to finish if any file in the archive names a directory of the
+machine it was made on. What the build links to, a C compiler and the Z3
+solver are not in it; `BUILD-INFO.txt` in the archive lists them.
+
+Memory: the compiler and compiled programs need little. The solver of
+`witgen.py` can need a lot for a program that loops over the records of
+several files (35 GB a process for CardDemo's `CBTRN02C`, 7 GB for
+`CBTRN03C`, a few hundred megabytes for the other programs measured);
+`WITGEN.md` says what happens then.
 
 ## Use
 
@@ -540,7 +566,9 @@ COB_LIBRARY_PATH=build  ./CICSRUN COSGN00C        # under a controller
 - One program runs per process. `XCTL` and `RETURN TRANSID` end it; the
   controller starts the next one, passing the communication area on.
 - Two CardDemo programs nest `IF`s deeper than clang's default limit, with
-  stock GnuCOBOL as well: compile with `-A -fbracket-depth=1024`.
+  stock GnuCOBOL as well: with clang, compile with `-A -fbracket-depth=1024`.
+  gcc has no such limit and refuses the flag; `witgen.py` and the tests ask
+  the compiler which one it uses.
 
 ### EXEC SQL
 
@@ -712,7 +740,12 @@ found/report.txt               coverage per paragraph, and the smallest set of
 found/paragraph_only.jsonl     outcomes reached only inside a paragraph (below)
 found/not_reached.jsonl        outcomes not reached at all
 found/build/                   the compiled program and its field table
+found/logs/witgen.log          what was printed
+found/logs/w0000.trace.jsonl   the events of each witness's real run
+found/logs/w0000.stdout        what the program displayed in it, if anything
 ```
+
+`--logs DIR` puts the logs somewhere else.
 
 [`WITGEN.md`](WITGEN.md) is the guide for using it: what it needs, every
 option and output file, how to replay a tape, what goes wrong and what to
@@ -1043,7 +1076,7 @@ writing and replaying tapes).
 ## Tests
 
 ```
-cd cobul/tests && pytest -q        # about a quarter of an hour, 1243 tests
+cd cobul/tests && pytest -q        # 1244 tests
 python3 memcheck.py                # macOS: the runtime under Guard Malloc
 python3 bench.py                   # speed
 ```
@@ -1139,6 +1172,21 @@ The programs of spec section 10 are in `tests/corpus/`, copied from where
 the spec says they are; `tests/common.py` names the environment variables
 that point the tests elsewhere.
 The stock compiler is `/opt/homebrew/bin/cobc` (`COBUL_STOCK_COBC`).
+
+On Debian 13 the packaged stock compiler (`gnucobol3`) will not do as the
+one to compare with: every program it compiles prints a warning about its
+libxml2 version, and the comparisons count that as a difference. Build the
+untouched 3.2.0 from this repository instead, the same way as the fork:
+
+```
+git worktree add ../gnucobol-stock c3a7284    # GnuCOBOL 3.2.0 as imported
+mkdir ../gnucobol-stock/cobul && cp cobul/build.sh ../gnucobol-stock/cobul/
+../gnucobol-stock/cobul/build.sh --no-z3
+export COBUL_STOCK_COBC=$(cd .. && pwd)/gnucobol-stock/_inst/bin/cobc
+```
+
+The tests of stage 4 that compare with clang's branch counts are skipped
+where clang and its coverage tools are not installed.
 
 ## Speed
 

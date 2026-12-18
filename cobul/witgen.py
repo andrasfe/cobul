@@ -45,6 +45,7 @@ input reaches an outcome, which ends the search sooner.
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 import random
@@ -58,6 +59,7 @@ import time
 import multiprocessing
 from concurrent.futures import (FIRST_COMPLETED, ProcessPoolExecutor,
                                 ThreadPoolExecutor, wait as wait_for)
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -394,9 +396,11 @@ class Gen:
     def __init__(self, argv, cwd, env, program, outdir, *,
                  buffer=None, bufsize=2000, buflen=None, entry_scalars=(),
                  budget=300, seed=1, timeout=5.0, max_events=50000,
-                 jobs_per_para=4, threads=1, solvers=0, ends=solve.ENDS):
+                 jobs_per_para=4, threads=1, solvers=0, ends=solve.ENDS,
+                 logdir=None):
         self.args = dict(argv=[str(a) for a in argv], cwd=str(cwd), env=env,
-                         program=program, outdir=str(outdir), buffer=buffer,
+                         program=program, outdir=str(outdir),
+                         logdir=str(logdir) if logdir else None, buffer=buffer,
                          bufsize=bufsize, buflen=buflen,
                          entry_scalars=list(entry_scalars), timeout=timeout,
                          max_events=max_events, ends=list(ends))
@@ -406,6 +410,10 @@ class Gen:
         self.cwd, self.env, self.program = cwd, env, program
         self.out = Path(outdir)
         self.out.mkdir(parents=True, exist_ok=True)
+        # the logs: witgen.log, and for each witness the events of its
+        # real run and what the program displayed
+        self.logs = Path(logdir) if logdir else self.out / "logs"
+        self.logs.mkdir(parents=True, exist_ok=True)
         self.buffer, self.bufsize = buffer, bufsize
         self.buflen = buflen
         self.entry_scalars = list(entry_scalars)
@@ -628,7 +636,18 @@ class Gen:
         return list(self.pool.map(fn, items))
 
     def log(self, *a):
-        print(f"[{time.time() - self.t0:7.1f}s]", *a, flush=True)
+        self.note(f"[{time.time() - self.t0:7.1f}s] " + " ".join(map(str, a)))
+
+    def note(self, line):
+        """A line for whoever watches, and for witgen.log."""
+        print(line, flush=True)
+        with open(self.logs / "witgen.log", "a") as f:
+            f.write(line + "\n")
+
+    def log_files(self, name):
+        """The logs of one witness's real run."""
+        return (self.logs / f"{name}.trace.jsonl",
+                self.logs / f"{name}.stdout")
 
     # ------------------------------------------------------------ plays
 
@@ -1157,7 +1176,7 @@ class Gen:
         """The witness as a real run: its tape, no controller."""
         self.stats["real_runs"] += 1
         tape = self.out / f"{name}.tape.jsonl"
-        trace = self.out / f"{name}.trace.jsonl"
+        trace, shown = self.log_files(name)
         tape.write_text(self.tape_lines(wit))
         env = dict(self.env)
         env.update({"COBUL_TAPE": str(tape),
@@ -1167,7 +1186,12 @@ class Gen:
         p = subprocess.run(self.argv, cwd=self.cwd, env=env,
                            capture_output=True, timeout=60)
         events = [json.loads(line) for line in trace.read_text().splitlines()]
-        trace.unlink()
+        # kept with the witness: what the run did and, when it displayed
+        # anything, what
+        if p.stdout:
+            shown.write_bytes(p.stdout)
+        else:
+            shown.unlink(missing_ok=True)
         return p.returncode, events
 
     def consider(self, wit, run, why, how="lift"):
@@ -1199,6 +1223,8 @@ class Gen:
         values = self.new_values(events)
         if not (ctx - self.ctx_covered) and not values:
             (self.out / f"{name}.tape.jsonl").unlink()
+            for f in self.log_files(name):
+                f.unlink(missing_ok=True)
             return None
         wit.step = not (ctx - self.ctx_covered)
         if wit.step:
@@ -2440,8 +2466,47 @@ def report(g: Gen, path):
     return lines
 
 
-COBC_FLAGS = ["-std=ibm", "-Wno-dialect", "-frelax-syntax-checks",
-              "-A", "-fbracket-depth=1024"]
+COBC_FLAGS = ["-std=ibm", "-Wno-dialect", "-frelax-syntax-checks"]
+
+# A solver process holds the whole program as formulas.  For most programs
+# that is a few hundred megabytes, for one with long loops over records it
+# was 5.7 GB (CardDemo's CBTRN03C).  So by default there is one for every
+# SOLVER_GB of the machine's memory, and at least one.
+SOLVER_GB = 6
+
+
+def memory_gb():
+    """The machine's memory, or None when it cannot be told."""
+    try:
+        return (os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+                / 2 ** 30)
+    except (ValueError, OSError, AttributeError):
+        return None
+
+
+def default_solvers(threads) -> int:
+    n = max(1, threads // 2)
+    gb = memory_gb()
+    if gb is not None:
+        n = min(n, max(1, int(gb // SOLVER_GB)))
+    return n
+
+
+@functools.lru_cache(maxsize=None)
+def nesting_flags(cobc) -> tuple:
+    """What lets the C compiler take IFs nested deeper than 256, as two
+    CardDemo programs have them.  Only clang has that limit, and the
+    flag against it: gcc has neither, and refuses the flag."""
+    try:
+        info = subprocess.run([str(cobc), "--info"], capture_output=True,
+                              text=True, timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ()
+    cc = " ".join(line for line in info.splitlines()
+                  if line.strip().startswith(("COB_CC", "C version"))).lower()
+    if "clang" in cc or "llvm" in cc:
+        return ("-A", "-fbracket-depth=1024")
+    return ()
 
 
 def find_cobc(given=None) -> str:
@@ -2508,7 +2573,8 @@ def build(source, includes, where, *, cobc=None, flags=(), program=None):
         inc += ["-I", str(Path(d).resolve())]
 
     def compile_(args, what):
-        p = subprocess.run([cobc, *COBC_FLAGS, *flags, *inc, *args],
+        p = subprocess.run([cobc, *COBC_FLAGS, *nesting_flags(cobc), *flags,
+                            *inc, *args],
                            cwd=where, capture_output=True, text=True,
                            errors="replace")
         (where / f"{what}.cobc.log").write_text(p.stdout + p.stderr)
@@ -2571,7 +2637,13 @@ def main(argv=None) -> int:
                     help="PROGRAM-ID of the program the witnesses are for "
                     "(default with --source: the one in the source)")
     ap.add_argument("--out", required=True,
-                    help="directory for the tapes and the report")
+                    help="directory for the witnesses (the tapes) and the "
+                    "report")
+    ap.add_argument("--logs", metavar="DIR",
+                    help="directory for the logs: witgen.log (what is "
+                    "printed here) and, for each witness, the events of its "
+                    "run (wNNNN.trace.jsonl) and what the program displayed "
+                    "(wNNNN.stdout) (default: OUT/logs)")
     ap.add_argument("--dir", help="where the program and its .cobul.json "
                     "are (default: the directory of COMMAND)")
     ap.add_argument("--entry", action="append", default=[],
@@ -2602,7 +2674,8 @@ def main(argv=None) -> int:
     ap.add_argument("--solvers", type=int, default=-1,
                     help="processes that work out inputs from the code "
                     "beside the search (solve.py; needs the Python module "
-                    "z3-solver); 0: none (default: half of --threads)")
+                    "z3-solver); 0: none (default: half of --threads, "
+                    "and no more than one for every 6 GB of memory)")
     ap.add_argument("--ends", action="append", default=[], metavar="NAME",
                     help="a program whose CALL does not return, like an "
                     "abend routine (may be repeated; CEE3ABD and ILBOABN0 "
@@ -2611,6 +2684,9 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     command = [x for x in a.command if x != "--"]
     out = Path(a.out).resolve()
+    logs = Path(a.logs).resolve() if a.logs else out / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    (logs / "witgen.log").write_text("")
     if a.source:
         if command:
             ap.error("give --source or a COMMAND, not both")
@@ -2633,7 +2709,7 @@ def main(argv=None) -> int:
     if a.threads <= 0:
         a.threads = max(1, min(8, (os.cpu_count() or 2) - 2))
     if a.solvers < 0:
-        a.solvers = max(1, a.threads // 2)
+        a.solvers = default_solvers(a.threads)
     where = str(Path(a.dir or Path(command[0]).parent).resolve())
     env = {k: v for k, v in os.environ.items() if not k.startswith("COBUL_")}
     env["COB_LIBRARY_PATH"] = where + (
@@ -2643,7 +2719,7 @@ def main(argv=None) -> int:
             bufsize=a.bufsize, buflen=a.buflen, entry_scalars=a.entry,
             budget=a.budget, seed=a.seed, jobs_per_para=a.jobs,
             threads=a.threads, solvers=a.solvers,
-            ends=(*solve.ENDS, *(x.upper() for x in a.ends)))
+            ends=(*solve.ENDS, *(x.upper() for x in a.ends)), logdir=logs)
 
     def stop(signum, frame):
         raise KeyboardInterrupt
@@ -2662,12 +2738,26 @@ def main(argv=None) -> int:
         except KeyboardInterrupt:
             interrupted = True
             g.log("interrupted: writing what was found so far")
+        except BrokenProcessPool:
+            # nothing more can be asked of the pool, so no report either
+            gb = memory_gb()
+            g.note("witgen: a worker process was ended by the system, most "
+                   "likely for lack of memory"
+                   + (f" (this machine has {gb:.0f} GB)" if gb else "") + ".")
+            g.note(f"        It ran with --solvers {a.solvers} --threads "
+                   f"{a.threads}: run it again with fewer of each "
+                   "(--solvers 1 --threads 2), or with --solvers 0 for the "
+                   "search alone.")
+            g.note(f"        The witnesses found until then are in {out}.")
+            return 3
         for sig in before:
             signal.signal(sig, signal.SIG_IGN)
         g.check_model()
         for line in report(g, out / "report.txt"):
-            print(line)
+            g.note(line)
         g.save()
+        g.note(f"witnesses in       {out}")
+        g.note(f"logs in            {logs}")
     finally:
         g.close()
         for sig, handler in before.items():

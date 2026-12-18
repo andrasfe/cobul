@@ -1,49 +1,109 @@
 # cobul
 
-cobul is a fork of [GnuCOBOL](https://www.gnu.org/software/gnucobol/) 3.2.0,
-made to help move COBOL programs to Java or another language.
+cobul finds test inputs for a COBOL program, to help move it to Java or
+another language.
 
-It adds two things to GnuCOBOL:
+You give it the program and its copybooks. It gives back a set of complete
+runs of the program, called **witnesses**, that together take as many of the
+program's branches as can be taken, and a **log** of what each run did.
 
-1. **Programs you can watch and steer while they run.** A program compiled
-   with `-fcobul` reports every paragraph it goes through. It can be paused
-   between paragraphs, and at a pause you can read and change any variable,
-   or run the same paragraph again with other values.
-2. **A test-input finder.** `cobul/witgen.py` takes the source of a COBOL
-   program and finds inputs that, together, take as many of its branches as
-   can be taken. It needs no CICS, no database, no files and no called
-   programs.
+It needs no CICS, no database, no data files and no called programs. It is a
+fork of [GnuCOBOL](https://www.gnu.org/software/gnucobol/) 3.2.0.
 
-Compiled without `-fcobul`, a program gets the same C code as from GnuCOBOL
-3.2.0, so nothing changes for programs that do not ask for it.
+## 1. Get it
 
-## Build
+```
+git clone https://github.com/andrasfe/cobul.git
+cd cobul
+```
+
+## 2. Build it
+
+Install what the build needs, once:
+
+| System | Command |
+|---|---|
+| macOS | `xcode-select --install`, then `brew install gmp berkeley-db json-c python` |
+| Debian, Ubuntu | `sudo apt-get install git ca-certificates build-essential libgmp-dev libdb-dev libjson-c-dev libxml2-dev libncurses-dev python3 python3-pip` |
+
+Then build:
 
 ```
 cobul/build.sh
 ```
 
-This builds the compiler into `_inst/`; the compiler is `_inst/bin/cobc`.
+Python must be 3.11 or later. The build downloads one Python module, the Z3
+solver, so it needs the internet once.
 
-- **Needs:** a C compiler, make, GMP, Berkeley DB, json-c, libxml2, ncurses.
-  With Homebrew: `brew install gmp berkeley-db json-c`.
-- **Also downloads** the Z3 solver's Python module from PyPI into
-  `_inst/python`. `cobul/build.sh --no-z3` skips that; the test-input finder
-  then still works but finds less.
-- **Tested on** macOS (Apple silicon). Linux is untested.
+Built and tested on macOS (Apple silicon) and on Debian 13 (arm64).
 
-All commands below are run from the top of this repository.
-
-## 1. Find test inputs for a program
+**Or skip steps 1 and 2:** ready builds for macOS (Apple silicon) and
+Debian 13 are on the [releases page](https://github.com/andrasfe/cobul/releases).
+Unpack one anywhere and work from inside it:
 
 ```
-cobul/witgen.py --source cobul/tests/corpus/carddemo/cbl/COSGN00C.cbl \
-    -I cobul/tests/corpus/carddemo/cpy -I cobul/tests/corpus/carddemo/cpy-bms \
-    --out /tmp/found
+tar -xzf cobul-0.1.0-macos-arm64.tar.gz
+cd cobul-0.1.0-macos-arm64
 ```
 
-`COSGN00C` is the sign-on screen of AWS CardDemo, a CICS program. After about
-a second it prints:
+`BUILD-INFO.txt` in it lists the few things that must be installed.
+
+## 3. Run it
+
+```
+cobul/witgen.py \
+    --source /path/to/PROGRAM.cbl \
+    -I /path/to/copybooks \
+    --out /path/to/witnesses \
+    --logs /path/to/logs
+```
+
+| Argument | Meaning |
+|---|---|
+| `--source` | the COBOL program |
+| `-I` | a folder of copybooks; repeat `-I` for each folder |
+| `--out` | the folder for the witnesses |
+| `--logs` | the folder for the logs |
+
+Both folders are created if they do not exist. The search stops by itself
+when it has nothing left to try, or after ten minutes (`--seconds N` changes
+that).
+
+## What you get
+
+**In the witnesses folder:**
+
+| File | What |
+|---|---|
+| `w0000.tape.jsonl`, `w0001.tape.jsonl`, … | one witness each: the values the program starts with, and the result of everything it asks of the outside (each CICS command, SQL statement, file read, `CALL`) |
+| `report.txt` | the summary: how many branches were taken, which witnesses are needed, and the command that replays a witness |
+| `witnesses.jsonl` | the inputs of every witness, in one file |
+| `not_reached.jsonl` | the branches no witness takes; those marked `impossible` can be taken by no input |
+
+**In the logs folder:**
+
+| File | What |
+|---|---|
+| `witgen.log` | everything the run printed |
+| `w0000.trace.jsonl`, … | what that witness's run did, step by step: every paragraph entered, every decision with the values compared, every outside result used |
+| `w0000.stdout`, … | what the program displayed in that run, if anything |
+
+The trace is what to compare the translated program against.
+
+## Try it
+
+CardDemo's sign-on program is in this repository:
+
+```
+cobul/witgen.py \
+    --source cobul/tests/corpus/carddemo/cbl/COSGN00C.cbl \
+    -I cobul/tests/corpus/carddemo/cpy \
+    -I cobul/tests/corpus/carddemo/cpy-bms \
+    --out /tmp/witnesses \
+    --logs /tmp/logs
+```
+
+After about a second it ends with:
 
 ```
 program            COSGN00C
@@ -54,140 +114,45 @@ decision outcomes  20 of 20 in whole runs
 witnesses          12 found, 10 needed for the same coverage
 ```
 
-- **A witness** is one complete run of the program: the values it starts
-  with, and the result of everything it asks of the outside (each CICS
-  command, SQL statement, file read, `CALL`).
-- **A tape** is the small file that holds a witness. `/tmp/found/w0000.tape.jsonl`
-  and the others each replay one run exactly. `/tmp/found/report.txt` gives
-  the command to replay them.
-- **Branches no input can take** are reported as impossible, so nobody has
-  to look for a test for them.
+## Anything else?
 
-For your own program, give its source, one `-I` for each copybook directory,
-and an output directory. On CardDemo's largest screen, `COACTUPC` (4,236
-lines), it took 736 of 774 decision outcomes in about two minutes and showed
-that no input reaches the other 38.
+Usually not. Three cases need one more argument:
 
-The full guide is [`cobul/WITGEN.md`](cobul/WITGEN.md).
-
-## 2. Trace a run
-
-```
-_inst/bin/cobc -x -fcobul -std=ibm -Wno-dialect -frelax-syntax-checks \
-    -o /tmp/test04 cobul/tests/corpus/small/test04_perform.cbl
-COBUL_TRACE=/tmp/trace.jsonl /tmp/test04
-```
-
-The program runs and prints as usual. `/tmp/trace.jsonl` gets one line for
-each move between paragraphs:
-
-```json
-{"seq":1,"ev":"prog_enter","prog":"TEST04","src":"test04_perform.cbl","to":{"para":"MAIN-PARA","line":9}}
-{"seq":2,"ev":"boundary","prog":"TEST04","src":"test04_perform.cbl","kind":"perform","from":{"para":"MAIN-PARA","line":10},"to":{"para":"ADD-ONE","line":20},"depth":1}
-{"seq":3,"ev":"boundary","prog":"TEST04","src":"test04_perform.cbl","kind":"return","from":{"para":"ADD-ONE","line":21},"to":{"para":"MAIN-PARA","line":10},"depth":0}
-```
-
-Each line says which paragraph was left, which one runs next, and how
-control got there (`perform`, `return`, `fall_through`, `goto`). Calls, file
-operations and `ACCEPT` are logged too.
-
-The compiler also writes `/tmp/TEST04.cobul.json`, a list of every variable
-in the program.
-
-## 3. Pause a program, change a variable, run a paragraph again
-
-Save this as `/tmp/demo.py`:
-
-```python
-from cobulctl import Controller
-
-with Controller() as ctl:
-    s = ctl.start(["/tmp/test04"])
-    s.set("WS-COUNTER", "10")              # a value the program starts with
-    stop = s.run_to("CALC-PARA")           # pause just before this paragraph
-    print("paused before:", stop["event"]["to"]["para"])
-    print("changed so far:", [(f["name"], f["value"]) for f in s.changes()])
-
-    m = s.mark()                           # remember this point
-    for value in ("1", "500"):
-        copy = s.rerun(m)                  # a fresh copy of the run from the mark
-        copy.set("WS-COUNTER", value)
-        copy.finish()                      # run the paragraph to its end
-        print("WS-COUNTER", value, "->", copy.value("WS-COUNTER"))
-        copy.drop()
-    s.drop(m)
-    s.run()                                # the original run carries on
-```
-
-Run it with `PYTHONPATH=cobul python3 /tmp/demo.py`. Besides the program's
-own output it prints:
-
-```
-paused before: CALC-PARA
-changed so far: [('WS-COUNTER', '13'), ('WS-SUM', '15'), ('WS-I', '6')]
-WS-COUNTER 1 -> 101
-WS-COUNTER 500 -> 600
-```
-
-`CALC-PARA` adds 100 to `WS-COUNTER`. The paragraph ran twice more, each time
-from the same point with another value, and the original run was not
-disturbed.
-
-A run in which a variable was changed after the start is marked as *edited*.
-It shows what a paragraph does with those values; it does not show that the
-program can get there from its start.
-
-## What else it does
-
-| Feature | How |
+| Case | Add |
 |---|---|
-| Supply the result of a file operation, `CALL` or `ACCEPT` instead of doing it | the controller, or a tape (`COBUL_TAPE=<file>`) |
-| Report each decision with the values compared | compile with `-fcobul -fcobul-decisions` |
-| CICS programs (`EXEC CICS`) | each command becomes a call that the controller or a tape answers |
-| Embedded SQL (`EXEC SQL`) and IMS (`EXEC DLI`) | the same way |
-| Try many values for one paragraph | `cobul/parafuzz.py` |
+| The program is not CICS and takes its input from working-storage items | `--entry NAME` for each such item |
+| A CICS program's communication area is longer than 2,000 bytes | `--bufsize N` |
+| Ten minutes is too short, or too long | `--seconds N` |
+| The run ends saying a worker process was ended for lack of memory | `--solvers 1 --threads 2`; if that is still too much, `--solvers 0` |
 
-All of these are described in [`cobul/README.md`](cobul/README.md).
+Memory is the one thing to watch. Most programs need little. A program that
+loops over the records of several files can need a lot: for CardDemo's
+`CBTRN02C` one solver process took 35 GB.
 
-## What it does not do
+What it cannot do:
 
-- **Follow GnuCOBOL.** The fork is fixed at 3.2.0.
-- **Run called programs or a real CICS, Db2 or IMS.** Their results come from
-  the witness. Whether the real system would give that result is not checked.
-- **Programs with `SORT ... USING`/`GIVING` or `MERGE`** are refused by the
-  test-input finder.
-- **EBCDIC.** Everything is ASCII, one character per byte.
-- **Programs that GnuCOBOL 3.2.0 cannot compile.**
+- **Programs that GnuCOBOL 3.2.0 cannot compile.** The compile error is shown.
+- **Programs with `SORT … USING`/`GIVING` or `MERGE`.** It says so and stops.
+- **Check the outside world.** A CICS, SQL or file result in a witness is
+  what the program was given, not what a real system would return.
+- **EBCDIC.** Everything is ASCII.
 
-## Where things are
+## More
 
-| Path | What |
+| Read | For |
 |---|---|
-| [`cobul/WITGEN.md`](cobul/WITGEN.md) | guide to the test-input finder |
-| [`cobul/README.md`](cobul/README.md) | everything else: events, variables, the controller's commands, tapes, CICS, SQL, results, speed |
-| [`SPEC.md`](SPEC.md) | the design the fork was built from |
-| `cobul/*.py` | the tools: `witgen.py`, `parafuzz.py`, `solve.py`, `cobulctl.py` |
-| `cobul/tests/` | the fork's tests, and the COBOL programs they run on (`corpus/`) |
-| `libcob/cobul.c` | the runtime part of the fork |
-| `cobc/codegen.c`, `cobc/typeck.c`, `cobc/flag.def` | the compiler part: search for `cobul` |
+| [`cobul/WITGEN.md`](cobul/WITGEN.md) | the full guide to `witgen.py`: every option and file, replaying a witness, CICS, SQL, IMS and file programs |
+| [`cobul/README.md`](cobul/README.md) | what the fork adds to the compiler: tracing a run, pausing it, reading and changing variables, running a paragraph again |
+| [`SPEC.md`](SPEC.md) | the design |
 
-Everything else is GnuCOBOL 3.2.0 as released.
-
-## Tests
-
-```
-cd cobul/tests && pytest -q
-```
-
-1,243 tests, about a quarter of an hour. They need `pytest`, and a stock
-GnuCOBOL 3.2.0 to compare the fork with (`/opt/homebrew/bin/cobc`, or set
-`COBUL_STOCK_COBC`).
+To run the fork's own tests: `cd cobul/tests && pytest -q`. They need
+`pytest` and a stock GnuCOBOL 3.2.0 to compare with (`COBUL_STOCK_COBC` names
+its `cobc`; the default is Homebrew's).
 
 ## Licence
 
 As GnuCOBOL: the compiler is under the GNU General Public License, the
-runtime library (`libcob`) under the GNU Lesser General Public License. See
+runtime library (`libcob`) under the GNU Lesser General Public License; see
 `COPYING` and `COPYING.LESSER`. GnuCOBOL's own README is in the file `README`.
-
 The CardDemo programs under `cobul/tests/corpus/carddemo/` are Amazon's,
 under the Apache License 2.0.

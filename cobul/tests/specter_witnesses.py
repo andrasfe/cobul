@@ -48,6 +48,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import nesting_flags                    # noqa: E402
+
 HOME = Path.home()
 REPO = Path(__file__).resolve().parents[2]
 SPECTER = Path(os.environ.get("COBUL_SPECTER_DIR", HOME / "specter"))
@@ -131,9 +134,10 @@ def compile_three(mock: Path, d: Path, stem: str, includes, flags) -> dict:
         for inc in includes:
             cmd += ["-I", str(inc)]
         p = subprocess.run(cmd, cwd=out, capture_output=True, text=True)
-        if p.returncode != 0 and name != "stock":
+        deep = nesting_flags(cobc)
+        if p.returncode != 0 and name != "stock" and deep:
             # two CardDemo programs nest IFs deeper than clang's default
-            p = subprocess.run(cmd[:1] + ["-A", "-fbracket-depth=1024"] + cmd[1:],
+            p = subprocess.run(cmd[:1] + deep + cmd[1:],
                                cwd=out, capture_output=True, text=True)
         if p.returncode != 0:
             raise RuntimeError(f"{name}: cannot compile {mock.name}:\n"
@@ -184,6 +188,7 @@ class Comparison:
         self.witnesses = 0
         self.runs = 0
         self.timeouts = 0
+        self.crashes = 0
         self.mismatches: list[str] = []
         self.paragraph_checks = 0
         self.prefix_bytes = 0
@@ -200,18 +205,26 @@ class Comparison:
             shutil.copy(dat, self.saved / f"{self.witnesses:04d}_{name}.dat")
         stock = run_exe(self.builds["stock"], dat, self.timeout)
         self.stock = stock
-        if stock[0] is None:
-            # The witness makes the program loop until Specter's timeout.
-            # Each build is cut off somewhere else, so compare what both
-            # printed up to the shorter of the two.
-            self.timeouts += 1
+        if stock[0] is None or stock[0] < 0:
+            # The witness makes the program loop until Specter's timeout,
+            # or the system ends it with a signal: on Linux some inputs
+            # make Specter's mock of CBSTM03A reference invalid memory, in
+            # the stock build as in the fork (on macOS in neither).  Each
+            # build is cut off somewhere else, and what it had printed but
+            # not yet written out is lost, so compare what both printed up
+            # to the shorter of the two.
+            if stock[0] is None:
+                self.timeouts += 1
+            else:
+                self.crashes += 1
             got = run_exe(self.builds["cobul"], dat, self.timeout)
             n = min(len(stock[1]), len(got[1]))
-            if got[0] is not None:
-                self.note(f"{label}: stock does not end, cobul does")
+            if got[0] != stock[0]:
+                self.note(f"{label}: stock does not end by itself "
+                          f"({stock[0]}), cobul ends otherwise ({got[0]})")
             elif n == 0 or got[1][:n] != stock[1][:n]:
-                self.note(f"{label}: output of the unending runs differs "
-                          f"within the first {n} bytes")
+                self.note(f"{label}: output of the runs that were cut off "
+                          f"differs within the first {n} bytes")
             else:
                 self.prefix_bytes += n
             return stock
@@ -248,6 +261,7 @@ class Comparison:
     def report(self) -> dict:
         return {"program": self.program, "witnesses": self.witnesses,
                 "timeouts": self.timeouts,
+                "crashes": self.crashes,
                 "timeout_prefix_bytes": self.prefix_bytes,
                 "cobul_runs": self.runs,
                 "paragraph_checks": self.paragraph_checks,

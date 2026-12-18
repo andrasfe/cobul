@@ -11,7 +11,8 @@ import pytest
 
 from cobulctl import CobulError, Controller
 from common import (BASE_FLAGS, CARDDEMO_DIR, FORK_COBC, REPO, clean_env,
-                    carddemo_includes, own_program, run)
+                    carddemo_includes, own_program, run,
+                    nesting_flags)
 
 CICS = REPO / "cobul" / "cics"
 sys.path.insert(0, str(CICS))
@@ -26,7 +27,7 @@ CICS_PROGRAMS = sorted(
 
 # deeply nested IFs in two of them exceed clang's default bracket depth,
 # with stock GnuCOBOL as well
-CFLAGS = ["-A", "-fbracket-depth=1024"]
+CFLAGS = nesting_flags(FORK_COBC)
 
 
 def build_module(src, d, includes=()):
