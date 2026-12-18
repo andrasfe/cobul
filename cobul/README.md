@@ -965,10 +965,21 @@ minutes (three tables of up to 5,029 entries).
   come at by making an arm around it go the right way in another round.
 - **A table an input is looked up in** (`keys`). When a decision depends on
   which element a `SEARCH` found, the input is given every key of the table.
+- **One digit away** (`digits`). A row of range tests on one item leaves
+  values that suit them all only beyond every value they name, and a
+  program may use part of the number (the last two digits of the year).
+  Each value the program compares the item with is tried with 1, 10, 100
+  ... more and less. The driver's last branch is a date in 2105: past
+  every range, with a year whose last two digits the wage table has.
 
 Only whole runs of the real program count, as before, and the witnesses
 are tapes as before. The same program gives the same witnesses each time
 (four runs of `ESDRV212`: the same 142).
+
+On programs whose inputs are read from files or come from CICS it is
+behind the first search for now, because it does not change those:
+`COSGN00C` 8 of 20 (first search: 20), `CBACT01C` 18 of 46 (45),
+`CBTRN01C` 36 of 72 (71), `COACTVWC` 97 of 148 (134).
 
 ### What no input reaches (`reach.py`)
 
@@ -998,10 +1009,16 @@ where ways meet again:
   to the age.
 
 Whatever there is no rule for (arithmetic, a `CALL`, a statement not
-listed) makes what it writes unknown. So it errs to one side: "can be
-taken" may be wrong, "cannot" is not. As a check on itself, one outcome
-that a witness takes among those it called impossible, and all its claims
-are withdrawn and the log says so.
+listed) makes what it writes unknown, so that it errs to one side: "can
+be taken" may be wrong, "cannot" should not be. As a check on itself, one
+outcome that a witness takes among those it called impossible, and all
+its claims are withdrawn and the log says so.
+
+Known to be wrong today: file statements. What hangs on a `READ` (`AT
+END`, `INVALID KEY`, `INTO`) is passed over, so on `CBTRN01C` two outcomes
+that runs take were called impossible (and withdrawn, by the check above).
+A `GO TO ... DEPENDING ON` of one label is taken as a plain `GO TO`. Both
+are to be fixed before its claims are relied on for programs with files.
 
 On `ESCAL212` it shows all 23 outcomes that no witness takes to be
 impossible, in 8 seconds: a first check of a return code that was just set

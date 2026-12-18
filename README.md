@@ -103,9 +103,9 @@ Measured on the Medicare ESRD pricer that CMS publishes (21 programs):
 
 | Program | First way | `--method direct` |
 |---|---|---|
-| `ESDRV212`, the driver | 1 of 108 branch outcomes | 100 of 108 in 7 seconds; 7 of the other 8 proved unreachable |
-| `ESCAL212`, the 2021 calculation | 300 of 350 in 110 seconds | 327 of 350 in about 70 seconds; all other 23 proved unreachable |
-| 13 programs together | 3,438 of 4,312 (80%) | 3,958 of 4,312 (92%), before the newest changes |
+| `ESDRV212`, the driver | 1 of 108 branch outcomes | 101 of 108 in 7 seconds; the other 7 shown unreachable |
+| `ESCAL212`, the 2021 calculation | 300 of 350 in 110 seconds | 327 of 350 in 27 seconds; the other 23 shown unreachable |
+| all 21 programs together | not measured for all | 4,764 of 5,148 (92.5%); the other 384 shown unreachable |
 
 Limits for now:
 
@@ -114,10 +114,13 @@ Limits for now:
   file reads are not yet changed by this search; use the first way for
   programs that live on those.
 - **Not the default**, and it has no tests of its own yet.
-- **The unreachability check errs to one side only.** What it does not
-  understand it treats as unknown, so "can be taken" may be wrong and
-  "cannot be taken" is not. If a witness ever takes a branch it called
-  unreachable, it says so and withdraws all its claims.
+- **The unreachability check is not yet right for programs that read
+  files.** On CardDemo's `CBTRN01C` it called two branches unreachable
+  that a run takes (`READ ... INVALID KEY`). It noticed, said so in the
+  log and withdrew all its claims for that program, as it does whenever a
+  witness takes a branch it called unreachable. For programs without file
+  statements, like the pricer above, no such case has been seen; the 384
+  claims above are still being checked by other means.
 
 ## What you get
 

@@ -42,6 +42,7 @@ DEPTH = 60          # steps towards one target without it being taken
 PER_TARGET = 400    # runs for one target in one round
 KNOWN = 12          # values of one item that are remembered
 KEYS = 8000         # keys of one table that are tried
+DIGITS = 800        # values one digit from a known one, for one item
 CLASSES = {"NUMERIC": (b"0", b"A"), "ALPHABETIC": (b"A", b"1"),
            "ALPHABETIC-UPPER": (b"A", b"a"), "ALPHABETIC-LOWER": (b"a", b"A")}
 MIRROR = {"=": "=", "<>": "<>", "<": ">", ">": "<", "<=": ">=", ">=": "<="}
@@ -88,6 +89,7 @@ class Static:
         self._above = {}
         self.order = []         # labels in order
         self.defs = []          # (range written, ids of the items read for it)
+        self.indexes = set()    # items that are the index of a SEARCH
         self.seq = {}           # decision -> its place among those of its label
         self.leaves = {}        # label -> [(place, arm with a GO TO or an end)]
         self._n = 0
@@ -177,6 +179,13 @@ class Static:
         elif "search" in b:
             d = b.get("id")
             self.wrote(b.get("index"), stack, label)
+            idx = b.get("index")
+            if isinstance(idx, dict) and "f" in idx:
+                self.indexes.add(idx["f"])
+                r = self.ranges(idx)
+                if r is not None:
+                    # where it ends up depends on what the WHENs compare
+                    self.defs.append((r, self.items_in(b.get("whens"), set())))
             if d is not None:
                 self.parent[d] = stack[-1] if stack else None
                 self.label_of[d] = label
@@ -289,6 +298,12 @@ class Static:
                 break
             layer = nxt
         return sorted((s, f) for f, s in seen.items() if s > 0)
+
+    def looked_up(self, d):
+        """Does a decision test something that depends on which element
+        a SEARCH found?"""
+        fids = set(self.fields_of.get(d, ()))
+        return bool((fids | {f for _, f in self.feeders(fids)}) & self.indexes)
 
     def above(self, d):
         """The arms a decision is reached under, innermost first: those
@@ -981,6 +996,64 @@ class Direct:
                                     f"{name} = {v!r}, a key of {base}"))
         return out
 
+    def digits(self, node, at, pinned):
+        """The decision's own inputs with one digit changed.
+
+        Programs take numbers apart (the year of a date, its last two
+        digits, a code less ten), and a row of tests on one item (IF it
+        is in this range ... IF in that one ...) leaves values that suit
+        all of them only far from every value they name.  So each value
+        the program compares the item with anywhere, and the one it has,
+        is tried with 1, 10, 100 ... more and less: the nearest values
+        that differ in one part only.  [(item, [(witness, what)])]"""
+        out, seen = [], set()
+        for part in node.events[at].get("parts", []):
+            for side in ("left", "right"):
+                name = part.get(side + "_field")
+                if not name or name in pinned or name in seen:
+                    continue
+                seen.add(name)
+                src = self.source(name)
+                if src is None:
+                    continue
+                f = src[4]
+                numeric = f["type"] == "numeric"
+                scale = max(int(f.get("scale") or 0), 0) if numeric else 0
+                bases = []
+                cur = self.number_in(node.wit, src)
+                if cur is not None:
+                    bases.append(round(cur * 10 ** scale))
+                for v in self.known.get(name.partition("(")[0], ()):
+                    x = as_number(v)
+                    if x is not None and x >= 0:
+                        x = round(x * 10 ** scale)
+                        if x not in bases:
+                            bases.append(x)
+                if not bases:
+                    continue
+                width = min(f["size"] if not numeric else
+                            max(len(str(b)) for b in bases) + 1, 18)
+                cands, done = [], set(bases)
+                for b in bases:
+                    for k in range(width):
+                        for v in (b + 10 ** k, b - 10 ** k):
+                            if v < 0 or v in done or len(str(v)) > width:
+                                continue
+                            done.add(v)
+                            if numeric:
+                                w2 = self.with_number(
+                                    node.wit, src, v / 10 ** scale if scale else v)
+                            else:
+                                w2 = self.with_bytes(
+                                    node.wit, src,
+                                    str(v).zfill(f["size"]).encode())
+                            if w2 is not None:
+                                cands.append((w2, f"{name} = {v}, one digit "
+                                              f"from {b}"))
+                if cands:
+                    out.append((name, cands[:DIGITS]))
+        return out
+
     def column(self, base):
         """Every value an item of a table has, as the program starts"""
         if base not in self.columns:
@@ -1087,6 +1160,28 @@ class Direct:
         n2 = self.numeric(node, at, why)
         if n2 is not None and took(n2.trail):
             yield n2
+
+        def all_of(cands):
+            """Many values of one kind, on their own account: the
+            first runs that take the outcome"""
+            cands = [(w2, how) for w2, how in cands
+                     if w2.key() not in self.shown]
+            if not cands:
+                return
+            room, self.left = self.left, len(cands)
+            told = self.tell(cands, why)
+            self.left = room
+            for w2, how, cov, trail in [x for x in told if took(x[3])][:2]:
+                n2 = self.played(w2)
+                if n2 is not None:
+                    yield n2
+
+        # its own inputs, one digit from what the program names: once
+        # for each item and outcome all this is for
+        for name, cands in self.digits(node, at, pinned):
+            if (self.aim, goal, name) not in self.swept:
+                self.swept.add((self.aim, goal, name))
+                yield from all_of(cands)
         for j in self.culprits(node.trail, at):
             x, o = node.trail[j]
             for n2 in itertools.islice(self.achieve(
@@ -1105,19 +1200,9 @@ class Direct:
                         n2, goal, pinned, depth - 1, why, at=k), 2)
         # which element of a table a SEARCH found: every key there is,
         # once for the outcome all this is for
-        if (self.aim, goal) not in self.swept:
+        if (self.aim, goal) not in self.swept and self.static.looked_up(d):
             self.swept.add((self.aim, goal))
-            cands = [(w2, how) for w2, how in self.keys(node, at)
-                     if w2.key() not in self.shown]
-            if cands:
-                room, self.left = self.left, max(self.left, len(cands))
-                for w2, how, cov, trail in self.tell(cands, why):
-                    if took(trail):
-                        n2 = self.played(w2)
-                        if n2 is not None:
-                            yield n2
-                            break
-                self.left = min(room, self.left)
+            yield from all_of(self.keys(node, at))
 
     def pursue(self, target, budget):
         """Towards one outcome, from the known runs nearest to it.  True
@@ -1143,9 +1228,18 @@ class Direct:
         self.stats["pursuits"] += 1
         self.aim = target
         near.sort(key=lambda x: x[:2])
-        todo = [node for _, _, node in near[:3]]
+        # the nearest runs, and one for each decision that blocks it in
+        # some run: what is easy from one of them is hard from another
+        todo, kinds = [node for _, _, node in near[:2]], set()
+        for _, _, node in near:
+            b = self.block(node.trail, target)
+            kind = node.trail[b[1]]
+            if kind not in kinds and len(kinds) < 10:
+                kinds.add(kind)
+                if node not in todo:
+                    todo.append(node)
         done = 0
-        while todo and done < 8 and target not in g.covered \
+        while todo and done < 14 and target not in g.covered \
                 and self.left > 0 and time.time() < g.deadline:
             node = todo.pop(0)
             done += 1
