@@ -87,6 +87,10 @@ What it does, in order:
 2. **Change the input where a decision turned the run away.** The item gets
    the value it was compared with, or one next to it, and the program is run
    again from its start. A run that takes a new branch is kept as a witness.
+   Inputs are the records the program is called with, **and what its file
+   reads, `CALL`s and CICS commands give back**: the record of the last
+   `READ` before the decision, a file status, a screen field. An item that
+   was copied (`MOVE`, `READ ... INTO`) is traced back to where it came from.
 3. **For a branch nobody has taken, look ahead in the code.** The compiler
    writes down the program's statements. From that list the search sees
    which decisions stand in front of the branch, and which earlier checks
@@ -109,18 +113,21 @@ Measured on the Medicare ESRD pricer that CMS publishes (21 programs):
 
 Limits for now:
 
-- **Inputs** are the records a program is called with (`PROCEDURE DIVISION
-  USING`) and copies of the CICS communication area. Results of `CALL`s and
-  file reads are not yet changed by this search; use the first way for
-  programs that live on those.
+- **Tables filled from files.** A record that is read and then moved into
+  a table element chosen at run time (`MOVE REC TO ENTRY(IDX)`) is not yet
+  traced back to the read. More records of a file (a second, a tenth) are
+  not yet added by this search either. The first way does add them.
 - **Not the default**, and it has no tests of its own yet.
-- **The unreachability check is not yet right for programs that read
-  files.** On CardDemo's `CBTRN01C` it called two branches unreachable
-  that a run takes (`READ ... INVALID KEY`). It noticed, said so in the
-  log and withdrew all its claims for that program, as it does whenever a
-  witness takes a branch it called unreachable. For programs without file
-  statements, like the pricer above, no such case has been seen; the 384
-  claims above are still being checked by other means.
+- **"Unreachable" means: by no input, from a fresh start, with every
+  subscript inside its table.** On the 21 CardDemo programs every branch the
+  check calls unreachable is one the exact solver calls unreachable too, and
+  none is taken by a witness. If a witness ever takes one, the log says so
+  and all its claims for that program are withdrawn.
+
+On CardDemo's file and CICS programs it now reaches what the first way
+reaches, mostly faster (`CBACT01C` 45 of 46, `CBTRN01C` 71 of 72, `CBTRN02C`
+105 of 106, `COSGN00C` 20 of 20, `COTRN02C` 92 of 96 against 93), and is
+behind on one (`COCRDLIC` 215 of 228 against 224).
 
 ## What you get
 

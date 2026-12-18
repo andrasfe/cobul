@@ -976,10 +976,33 @@ Only whole runs of the real program count, as before, and the witnesses
 are tapes as before. The same program gives the same witnesses each time
 (four runs of `ESDRV212`: the same 142).
 
-On programs whose inputs are read from files or come from CICS it is
-behind the first search for now, because it does not change those:
-`COSGN00C` 8 of 20 (first search: 20), `CBACT01C` 18 of 46 (45),
-`CBTRN01C` 36 of 72 (71), `COACTVWC` 97 of 148 (134).
+What a run gets from outside is input too (`Src`, `sources`):
+
+- **What a READ, a CALL or a command gave back.** The item a decision
+  tests is looked for among the items that the last such statement before
+  the decision can fill; the witness's result for that statement is given
+  the value. The status of a file statement likewise (`FILE STATUS`).
+- **Copies.** `MOVE A TO B` and `READ F INTO B` are in the code: an item
+  is traced back through them, bytes for bytes, to a record or a result.
+  A MOVE under a decision counts only in a run that took that side; then
+  it comes before the item itself (a field of the communication area that
+  the program overwrites from the screen).
+- **Parts of an item** (`FIELD(11:2)`) are those bytes of its source.
+- **A decision that hangs on a statement** (`AT END`, `INVALID KEY`): the
+  statement is given each other result.
+- **Further into a condition.** A change after which the decision goes
+  the same way but its parts come out differently (the first of four that
+  all have to hold now does) is followed, and such a run is kept to go on
+  from.
+
+On CardDemo, 120 seconds, against the first search: `CBACT01C` 45 of 46
+(45), `CBACT04C` 93 of 94 (93), `CBTRN01C` 71 of 72 (71), `CBTRN02C` 105 of
+106 (105), `COSGN00C` 20 of 20 (20), `COUSR00C` 137 of 142 (137), `COTRN00C`
+137 of 142 (137), `COTRN02C` 92 of 96 (93), `COCRDLIC` 215 of 228 (224).
+
+Not done: an item copied into a table element chosen at run time (a table
+filled from a file) is not traced back; more records of a file are not
+added (`more_rounds` of the first search does that).
 
 ### What no input reaches (`reach.py`)
 
@@ -1014,11 +1037,16 @@ be taken" may be wrong, "cannot" should not be. As a check on itself, one
 outcome that a witness takes among those it called impossible, and all
 its claims are withdrawn and the log says so.
 
-Known to be wrong today: file statements. What hangs on a `READ` (`AT
-END`, `INVALID KEY`, `INTO`) is passed over, so on `CBTRN01C` two outcomes
-that runs take were called impossible (and withdrawn, by the check above).
-A `GO TO ... DEPENDING ON` of one label is taken as a plain `GO TO`. Both
-are to be fixed before its claims are relied on for programs with files.
+A file statement's status and records, and what a CALL leaves besides its
+arguments (`RETURN-CODE`, the blocks of CICS, SQL and DL/I), are unknown
+afterwards; what hangs on a statement may or may not be done. Three faults
+of this kind were found by running it against the first search and the
+solver on CardDemo, and fixed: every outcome it calls impossible on those
+21 programs the solver calls impossible too (three on `COCRDLIC` only as
+long as no subscript goes outside its table), and no witness takes one.
+`witgen.py --unreachable` runs it after the first search, for such checks.
+Its claims are for one fresh start of the program: storage a program keeps
+from an earlier call in the same run unit is not thought of.
 
 On `ESCAL212` it shows all 23 outcomes that no witness takes to be
 impossible, in 8 seconds: a first check of a return code that was just set

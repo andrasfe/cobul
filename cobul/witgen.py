@@ -101,6 +101,13 @@ NO_MORE = [
 ]
 
 
+def parts_sig(e):
+    """Which parts of a decision's condition were looked at and how
+    each came out, as in "1T2F"."""
+    return "".join(f"{p['n']}{'T' if p['result'] else 'F'}"
+                   for p in e.get("parts", ()))
+
+
 class Witness:
     def __init__(self, entry=None, results=None, origin=""):
         self.entry = dict(entry or {})
@@ -641,8 +648,15 @@ class Gen:
 
     def note(self, line):
         """A line for whoever watches, and for witgen.log."""
-        print(line, flush=True)
-        with open(self.logs / "witgen.log", "a") as f:
+        # (a value in it may be any bytes, and the terminal or the
+        # locale may know only ASCII)
+        try:
+            print(line, flush=True)
+        except UnicodeEncodeError:
+            print(line.encode("ascii", "backslashreplace").decode(),
+                  flush=True)
+        with open(self.logs / "witgen.log", "a", encoding="utf-8",
+                  errors="backslashreplace") as f:
             f.write(line + "\n")
 
     def log_files(self, name):
@@ -993,7 +1007,12 @@ class Gen:
                 # the decisions in order: direct.py follows a run by them
                 "trail": [(e["id"], e["outcome"]) for e in run.events
                           if e["ev"] == "decision"
-                          and e.get("prog") == self.program]}
+                          and e.get("prog") == self.program],
+                # ... and which parts of each condition were looked at,
+                # and how they came out
+                "sigs": [parts_sig(e) for e in run.events
+                         if e["ev"] == "decision"
+                         and e.get("prog") == self.program]}
 
     def shows_new(self, dg):
         if dg["ctx"] - self.ctx_covered:
@@ -2511,7 +2530,8 @@ def report(g: Gen, path):
     for w in chosen:
         lines.append(f"  w{w.id:04d} {len(w.cov):4d} outcomes, "
                      f"{len(w.results)} call results  ({w.origin})")
-    Path(path).write_text("\n".join(lines) + "\n")
+    Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8",
+                          errors="backslashreplace")
     replay = {
         "command": g.argv, "cwd": g.cwd,
         "env": {"COB_LIBRARY_PATH": g.env.get("COB_LIBRARY_PATH", ""),
