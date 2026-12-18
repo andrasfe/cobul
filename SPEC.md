@@ -1,6 +1,17 @@
 # cobul: a GnuCOBOL that can be traced, paused and edited while it runs
 
-Draft 3, December 14, 2026. Nothing is built yet.
+Written December 14, 2026 as the design. Updated December 18, 2026: everything in it is built.
+
+This document says what cobul must do and why. [`cobul/README.md`](cobul/README.md) says exactly what the code does. Where the build settled something this spec left open, or did it differently, a line marked **Built:** says so here.
+
+| Part | State |
+|---|---|
+| Stage 1: events, trace file, stops, reading and changing variables | built |
+| Stage 2: rerunning a paragraph | built |
+| Stage 3: the controller supplies external results | built |
+| Stage 4: decisions | built |
+| Stage 5: CICS | built |
+| Tools on top of the fork (section 15) | built, outside this spec |
 
 ## 1. What this is
 
@@ -14,7 +25,7 @@ A program compiled with cobul behaves exactly like the same program compiled wit
 4. **Change any variable** at a pause, then let the program carry on.
 5. **Rerun a paragraph** from the same starting point with different values, as many times as wanted (stage 2).
 
-Today the same information is obtained by rewriting the COBOL source to insert probes, and by running paragraphs on a Python translation of the program. Both introduce errors. cobul gets the information from the compiled program itself.
+Before cobul, the same information was obtained by rewriting the COBOL source to insert probes, and by running paragraphs on a Python translation of the program. Both introduce errors. cobul gets the information from the compiled program itself.
 
 ## 2. How it is used
 
@@ -55,7 +66,7 @@ The controller asks what changed since the last pause:
 {"id":3,"ok":true,"fields":[{"name":"ACCTFILE-STATUS","value":"00"},{"name":"WS-MAX-RECORDS","value":"3"}]}
 ```
 
-The program name is real; the paragraph lines and variable names are made up for illustration.
+The program name is real; the paragraph lines and variable names are made up for illustration. Real events also carry `seq` and `src`.
 
 ## 3. Terms
 
@@ -98,7 +109,7 @@ The program name is real; the paragraph lines and variable names are made up for
 
 ## 5. Events
 
-Every event carries a running number (`seq`), the program id (`prog`), and the source file and line it refers to.
+Every event carries a running number (`seq`), its type (`ev`), the program id (`prog`), the program's source file (`src`), and the line it refers to.
 
 ### 5.1 Program start and end
 
@@ -109,6 +120,8 @@ Every event carries a running number (`seq`), the program id (`prog`), and the s
 
 The main program's `prog_enter` is always the first stop when a controller is connected. Its `prog_exit` is the last, so the final values can be read before the process ends.
 
+**Built:** `how` has more values, for runs that end for a reason outside the program: `event_limit`, `killed`, `blocked_io` (stage 2), `tape_end` and `tape_mismatch` (section 15). No boundary is reported for entering the first paragraph; `prog_enter` names it.
+
 ### 5.2 Boundaries
 
 A `boundary` event fires at the moment control is about to move from one paragraph to another. It answers "what just ran, and what runs next".
@@ -116,8 +129,8 @@ A `boundary` event fires at the moment control is about to move from one paragra
 | Field | Meaning |
 |---|---|
 | `kind` | How control is moving (table below). |
-| `from` | The paragraph being left, and the line of the statement that caused the move. |
-| `to` | The paragraph that runs next, and the line where it resumes. |
+| `from` | The paragraph being left, and the line of the last statement that ran there. For a `perform` or `goto`, that is the `PERFORM` or `GO TO` itself. |
+| `to` | The paragraph that runs next, and the line where it resumes: the paragraph's header, or for a `return` the line of the `PERFORM` returned to. |
 | `depth` | How many `PERFORM`s are open after the move. |
 | `open_performs` | On request: the open `PERFORM`s, innermost first, each with the paragraph it ends at and where it returns to. |
 
@@ -133,6 +146,7 @@ Notes:
 - **Inline `PERFORM`** (`PERFORM … END-PERFORM`) stays inside one paragraph and produces no boundary.
 - **Sections:** `to.section` and `from.section` name the section when the program has sections. A `PERFORM` of a section is a `perform` to its first paragraph.
 - **`PERFORM A THRU C`** produces `perform` (to A), `fall_through` (A to B), `fall_through` (B to C), then `return`.
+- **Built:** statements before the first paragraph name are in a paragraph reported as `"para": null`.
 
 ### 5.3 External operations
 
@@ -145,6 +159,8 @@ An `external` event fires after the operation has completed. In stage 1 the oper
 | `accept` | `ACCEPT` from the console, command line, environment, date or time | the value received |
 
 A `CALL` to a COBOL program that *was* compiled with cobul produces that program's own `prog_enter` and `prog_exit` instead.
+
+**Built:** a `CALL` that fails and takes its `ON EXCEPTION` branch is an `external` event with `"exception": true`.
 
 ## 6. Variables
 
@@ -164,6 +180,8 @@ When a program is compiled, cobul also writes `<program>.cobul.json`, listing ev
 "Every variable" means every item in this table, for every cobul-compiled program currently loaded, plus `RETURN-CODE`.
 
 Unnamed `FILLER` items are in the table and can be addressed by id. Table elements are addressed with subscripts: `WS-ITEM(2)`.
+
+**Built:** the file also lists the program's source files, its paragraphs and, with stage 4, its decisions. A field can be named as `NAME`, `NAME(2)`, `NAME OF GROUP`, `GROUP.NAME` or `#12` (its id). A name that fits several fields is refused.
 
 ### 6.2 How values are written down
 
@@ -186,7 +204,7 @@ A large program has thousands of fields and passes thousands of boundaries, so r
 
 ### 6.4 Writing
 
-- **By value:** `set` with a value behaves exactly like `MOVE '<value>' TO field` in COBOL. Truncation, padding, sign and decimal alignment follow COBOL's rules.
+- **By value:** `set` with a value behaves exactly like a COBOL `MOVE` to the field. Truncation, padding, sign and decimal alignment follow COBOL's rules. **Built:** a numeric field takes a decimal number and is set as `MOVE -12.5 TO field` would; a value that is not a number is refused. Every other field is set as `MOVE 'text' TO field` would.
 - **By bytes:** `set` with hex writes the bytes as given. The length must match the field. This is how a controller creates invalid data on purpose.
 - **Groups:** setting a group sets its bytes, so the items inside it change, as in COBOL. The same holds for items that `REDEFINE` each other.
 - **88-level names:** setting one to true moves its first value into its parent. Setting one to false is refused, because no single value is the right one.
@@ -201,11 +219,15 @@ An edited run is for exploring. Only a run that is not edited can serve as a tes
 
 ## 7. Compiling and running
 
+**Build the compiler** with `cobul/build.sh`. It is then `_inst/bin/cobc`.
+
 **Compile** with one new flag:
 
 ```
 cobc -x -fcobul -std=ibm -Wno-dialect -frelax-syntax-checks -I <copybooks> PROG.cbl
 ```
+
+Two more flags came with stage 4: `-fcobul-decisions`, and `-fcobul-code`, which writes what each statement does to a file for tools.
 
 Without `-fcobul`, cobul must produce the same C code as stock GnuCOBOL 3.2.0.
 
@@ -220,6 +242,8 @@ Without `-fcobul`, cobul must produce the same C code as stock GnuCOBOL 3.2.0.
 | `COBUL_MAX_EVENTS=<n>` | End the run with exit status 98 after n events. Guards against endless loops. |
 
 Tracing and control can be on together.
+
+**Built:** four more variables, `COBUL_TAPE`, `COBUL_TAPE_OUT`, `COBUL_TAPE_OPS` and `COBUL_TAPE_CALLS`, take the results of external operations from a file (section 15).
 
 ## 8. Controller protocol
 
@@ -247,6 +271,8 @@ Messages are JSON, one per line, over the Unix socket.
 
 **Failure.** If the connection closes, or a message cannot be parsed, the program ends with exit status 97. The program has no timeouts of its own; a controller that wants one kills the process.
 
+**Built:** two more commands: `performs` returns the open `PERFORM`s, and `flush` flushes the program's output so the controller can read what it has displayed. The main program's `prog_enter` and `prog_exit` are stops whatever `stops` says. The later stages add `mark`, `rerun`, `finish`, `drop`, `supply` and `answers`. `cobul/cobulctl.py` is a controller in Python.
+
 ## 9. What must be true before it can be trusted
 
 Each test runs on the programs in section 10.
@@ -268,32 +294,47 @@ Each test runs on the programs in section 10.
 
 Speed is not a pass or fail criterion yet. It is measured at each stage and recorded. The one design rule is that nothing reads all storage unless the controller asks for it.
 
+**Built:** each test is a file in `cobul/tests/`:
+
+| Test | File | Runs on |
+|---|---|---|
+| T1 | `test_t1_no_flag.py` | 82 programs |
+| T2 | `test_t2_same_behaviour.py`, `test_controller.py`, `test_carddemo_runs.py` | the small and control-flow programs, and four CardDemo batch programs with real files |
+| T3 | `test_t3_paragraph_order.py` | 71 programs against stock `-ftraceall`; the 13 hand-written references are in `cobul/tests/reference/` |
+| T4 | `test_t4_set_like_move.py` | 253 cases |
+| T5 | `test_t5_field_table.py` | all programs |
+| T6 | `test_t6_edited.py` | |
+
+Speed, as measured on December 14, 2026 on Apple silicon (`cobul/tests/bench.py`): a program compiled with `-fcobul` and no `COBUL_` variable set takes 1.1 times as long as the stock build; with tracing on, 7 times; a stop that the controller continues at once costs 17 microseconds.
+
 ## 10. Test programs
 
-All paths are on this machine. Results are from stock GnuCOBOL 3.2.0 on December 14, 2026.
+The programs are in this repository, under `cobul/tests/corpus/`. Its `README.md` says where each came from.
 
-| Set | Location | Count | Checked | Use |
+| Set | Location | Count | State | Use |
 |---|---|---|---|---|
-| Small programs | `~/specter/tests/cobol_validation/` | 58 | All build and exit with status 0. All print output, and print the same output on a second run. | T1, T2, T4, T5. Start here. |
-| Control flow | `~/frameladder/conformance/cases/` | 13 | All build and exit with status 0. **They print nothing.** | T3. Comparing output proves nothing here; these test paragraph order. |
-| CardDemo batch | `~/aws-mainframe-modernization-carddemo/app/cbl/` | 11 | Build only. Not run. | T2 on realistic programs with files, once they can be run. |
-| Specter samples | `~/specter/experiments/programs/_inputs/` | 3 | Mock builds exist. | Comparing with Specter's current results. |
+| Small programs | `corpus/small/` | 58 | All build and exit with status 0. All print output, and print the same output on a second run. | T1, T2, T4, T5. |
+| Control flow | `corpus/flow/` | 13 | All build and exit with status 0. **They print nothing.** | T3. Comparing output proves nothing here; these test paragraph order. |
+| CardDemo batch | `corpus/carddemo/cbl/` | 11 | All compile. Four are run on real files; five more are run from tapes. | T1, T5; T2 on the four. |
+| CardDemo CICS | `corpus/carddemo/cbl/` | 17 | All compile after stage 5's rewriting. | Stage 5. |
+| Specter's witnesses | `corpus/witnesses/` | 511 inputs | Stock and cobul builds give the same result on every input. | T2 on stored test cases. |
 
 Details:
 
 - **Small programs:** `test01_arithmetic.cbl` to `test58_move_numeric_display.cbl`. They need no files and no copybooks.
-- **Control flow:** `01_else` to `13_perform_varying`, including `04_perform_thru`, `05_fallthrough`, `06_alter` and `07_guarded_escape`. Use this copy; the same files are duplicated under `~/frameladder/.worktrees/` and `~/fl_scratch/`.
-- **CardDemo batch** (AWS CardDemo, commit `59cc6c2`):
-  - **Programs:** `CBACT01C`, `CBACT02C`, `CBACT03C`, `CBACT04C`, `CBCUS01C`, `CBSTM03B`, `CBTRN01C`, `CBTRN02C`, `CBTRN03C`, `CSUTLDTC`, `COBSWAIT`.
-  - **Supporting files:** copybooks in `app/cpy` and `app/cpy-bms`, sample data in `app/data/ASCII/`, and the file names each program expects in the JCL under `app/jcl/`.
-  - **Not yet runnable:** several read indexed files. The sample data has to be loaded into GnuCOBOL indexed files, and each program needs a script that sets its file names. This is not done.
-- **Specter samples:** `CBACT01C`, `CBSTM03A` and `COSGN00C`, each with source, copybooks and a mock-rewritten build in `.specter_build_*`.
+- **Control flow:** `01_else` to `13_perform_varying`, including `04_perform_thru`, `05_fallthrough`, `06_alter` and `07_guarded_escape`.
+- **CardDemo** (AWS CardDemo, commit `59cc6c2`, Apache License 2.0):
+  - **Batch programs:** `CBACT01C`, `CBACT02C`, `CBACT03C`, `CBACT04C`, `CBCUS01C`, `CBSTM03B`, `CBTRN01C`, `CBTRN02C`, `CBTRN03C`, `CSUTLDTC`, `COBSWAIT`.
+  - **Run on real files:** `CBACT01C`, `CBACT02C`, `CBACT03C` and `CBCUS01C`. Each reads one indexed file, which the tests load from the sample data in `corpus/carddemo/data/ASCII/`.
+  - **Not run on real files:** the other seven. They need several files and the JCL's set-up, are subprograms, or wait on an assembler routine.
+  - **Copybooks:** `corpus/carddemo/cpy/` and `cpy-bms/`.
 
-**Do not build with stock GnuCOBOL:**
+**Left out, because stock GnuCOBOL does not compile them:**
 
 - `CBEXPORT` and `CBIMPORT`: a field is not defined.
-- `CBSTM03A.CBL` in CardDemo: unbalanced parentheses.
-- The 19 online `CO*` programs: they need CICS (stage 5).
+- `CBSTM03A.CBL`: unbalanced parentheses.
+
+An earlier draft counted 19 CICS programs in CardDemo. There are 17: the files in `app/cbl` that contain `EXEC CICS`.
 
 ## 11. Later stages
 
@@ -353,6 +394,13 @@ Paragraphs that the paragraph itself performs, and their returns, do not end it.
 - It needs a Unix system (macOS or Linux), because a copy is made by forking the process.
 - Each mark holds a paused process until it is dropped or the run ends.
 
+**Built:** as above, tested on 71 programs (`test_stage2_rerun.py`). Additions:
+
+- **One message per rerun.** `rerun` can carry a list of commands (`"then": [...]`) that the copy carries out by itself as it starts, ending with the one that resumes. A paragraph is then rerun with one message out and one back.
+- **`changes` in a copy** compares with the marked state, so after `set` and `finish` it lists the values set and what the paragraph did.
+- **`finish`** works in any session, also the original run.
+- **Real file operations** in a copy are allowed with `"allow_io": true`.
+
 ### Stage 3: the controller supplies external results
 
 A new stop, `external_pending`, fires *before* an external operation. The controller either lets it happen or sends a result to use instead:
@@ -371,6 +419,14 @@ It also makes reruns (stage 2) safe for paragraphs that read or write files.
 
 Test: a controller that feeds the records of a real file, one per `READ`, gets the same output as the program reading that file itself.
 
+**Built:** as above (`test_stage3_supply.py`). With everything supplied, CardDemo's `CBACT01C` runs in an empty directory and gives the output of a real run. Details:
+
+- **`external_pending` is only a stop.** It is asked for with `stops`, has no `seq` and is not written to the trace. The `external` event that follows says `"supplied": true`.
+- **`supply`** gives the result and resumes; `continue` lets the operation happen.
+- **A `CALL` can also** take its `ON EXCEPTION` branch (`"exception": true`) or not return at all (`"stop": true`), as an abend routine does not.
+- **`"fields"`** in a result sets other named fields as part of it, without making the run edited. This is how CICS's changes to its own areas are given.
+- **`answers`** gives the results of the operations to come all at once, so the program does not stop to ask for each.
+
 ### Stage 4: decisions
 
 With `-fcobul-decisions`, a `decision` event fires after each condition is evaluated. Conditions are `IF`, each `WHEN`, each `UNTIL` test, and implicit ones such as `AT END` and `ON SIZE ERROR`.
@@ -385,42 +441,69 @@ The added code may only read values the program has already computed. It must ne
 
 Test: outcomes agree with the C compiler's own branch counts for the same run. That check was tried on stock 3.2.0 with clang's coverage flags, and it works.
 
+**Built:** as above, tested against clang's branch counts on 76 programs (`test_stage4_decisions.py`). Details:
+
+- **No second evaluation.** Each comparison is passed through a runtime function that notes its result and returns it; the condition's own code is unchanged.
+- **Operands reported:** data items, literals and figurative constants, and functions whose value cannot change when computed again (`UPPER-CASE`, `TRIM`, `NUMVAL`, `LENGTH` and the like).
+- **Operands left out:** any other expression or function (`RANDOM`, `CURRENT-DATE`), because reporting it would mean computing it a second time.
+- **`CALL ... ON EXCEPTION`** is not a decision; its `external` event says `exception`.
+- **Not a stop by default;** `"decision"` can be named in `stops`.
+
 ### Stage 5: CICS
 
 Stock GnuCOBOL cannot compile `EXEC CICS`. The proposed route is a small preprocessor that turns each `EXEC CICS` into a `CALL`, so stage 3 lets the controller play the part of CICS. It also needs stand-in copybooks for `DFHAID`, `DFHBMSCA` and `DFHRESP`.
 
+**Built:** by that route (`test_stage5_cics.py`); all 17 CardDemo CICS programs compile. Details:
+
+- **`cobul/cics/cicspp.py`** rewrites each `EXEC CICS … END-EXEC` as a `CALL 'CICS'`: the command and its options as text, then the options' arguments. Line numbers are kept.
+- **No program called `CICS` exists.** The controller stops at `external_pending`, reads the command and supplies its result.
+- **Stand-in copybooks** are in `cobul/cics/copy/`: `DFHAID`, `DFHBMSCA` and `DFHEIBLK`, with ASCII values. `DFHRESP(name)` is replaced by its number, so it needs no copybook.
+- **`cobul/cics/CICSRUN.cbl`** starts one program the way CICS would. It owns the EIB and the communication area, which the controller sets as entry values.
+- **One program per process.** `XCTL` and `RETURN TRANSID` end it; the controller starts the next one.
+
 ## 12. Build order
 
-| Step | Delivers | Done when |
-|---|---|---|
-| M0 | Stock 3.2.0 built from source in the fork. The notes in section 13 confirmed by reading the compiler source. | The fork's unmodified build gives the same output as the installed one on the 58 small programs. |
-| M1 | `-fcobul`, all stage 1 events, the trace file. | T1, T2 (first two ways), T3. |
-| M2 | Field table, the controller connection, `stops`, `get`, `changes`, `continue`, `run_to`. | T2 (third way), T5. |
-| M3 | `set`, entry values, the edited flag. | T4, T6. **Stage 1 complete.** |
-| M4 | Stage 2: `mark`, `rerun`, `finish`, `drop`. | Its three tests, on the 58 small programs and the 13 control-flow programs. |
-| M5 | Stage 3. | Its test, plus one CardDemo batch program run with every file operation supplied. |
-| M6, M7 | Stages 4 and 5. | Their tests. |
+| Step | Delivers | Done when | State |
+|---|---|---|---|
+| M0 | Stock 3.2.0 built from source in the fork. The notes in section 13 confirmed by reading the compiler source. | The fork's unmodified build gives the same output as the installed one on the 58 small programs. | done |
+| M1 | `-fcobul`, all stage 1 events, the trace file. | T1, T2 (first two ways), T3. | done |
+| M2 | Field table, the controller connection, `stops`, `get`, `changes`, `continue`, `run_to`. | T2 (third way), T5. | done |
+| M3 | `set`, entry values, the edited flag. | T4, T6. **Stage 1 complete.** | done |
+| M4 | Stage 2: `mark`, `rerun`, `finish`, `drop`. | Its three tests, on the 58 small programs and the 13 control-flow programs. | done |
+| M5 | Stage 3. | Its test, plus one CardDemo batch program run with every file operation supplied. | done |
+| M6, M7 | Stages 4 and 5. | Their tests. | done |
 
-Tools that use cobul, such as Specter's search and the Java trace comparison, are separate work and not part of the fork.
+Tools that use cobul are separate work and not part of the fork. Those built so far are in section 15. The Java trace comparison is not built.
 
 ## 13. Notes for the implementer
 
-These come from looking at the C code that stock 3.2.0 generates, not from reading the compiler's source. M0 confirms them.
+These came from looking at the C code that stock 3.2.0 generates. M0 then checked each against the compiler's source; what it found is marked **Checked:**.
 
-- **Paragraph starts already have a hook.** With `-ftraceall`, the generated code calls `cob_trace_para` at each paragraph start, and `cob_trace_sect`, `cob_trace_entry`, `cob_trace_exit` and `cob_trace_statement` at the matching points. Boundary events can be emitted from the same places.
-- **How `PERFORM` works.** All paragraphs of a program are in one C function, joined by `goto`. A `PERFORM` pushes a frame that records the last paragraph of the range and a return label, then jumps. Each paragraph that can end a range is followed by an "Implicit PERFORM return" block, which jumps back when the frame matches. The `return` boundary belongs in that block.
-- **Telling the kinds apart.** The compiler knows, at each jump, whether it is a `PERFORM` or a `GO TO`. It can record the kind and the line just before jumping. A paragraph start reached with nothing recorded is a `fall_through`.
-- **A walk over all fields already exists.** With `-fdump=ALL`, the generated code calls `cob_dump_field_ext` for every data item, with loops for `OCCURS`. The field table can be produced by the same walk.
-- **External operations are single runtime calls.** A `READ` is one call to `cob_read_next`, followed by a test of the exception code. The stage 1 hook goes after the call. The stage 3 hook goes before it and can skip it.
-
+- **Paragraph starts already have a hook.** With `-ftraceall`, the generated code calls `cob_trace_para` at each paragraph start, and `cob_trace_sect`, `cob_trace_entry`, `cob_trace_exit` and `cob_trace_statement` at the matching points. Boundary events can be emitted from the same places. **Checked:** yes (`output_section_info` in `cobc/codegen.c`). cobul's call sits a little earlier, right after the paragraph's label, and does not depend on the trace flags.
+- **How `PERFORM` works.** All paragraphs of a program are in one C function, joined by `goto`. A `PERFORM` pushes a frame that records the last paragraph of the range and a return label, then jumps. Each paragraph that can end a range is followed by an "Implicit PERFORM return" block, which jumps back when the frame matches. The `return` boundary belongs in that block. **Checked:** yes, with one addition. With `-std=ibm` the return block searches the whole stack of frames, so one return can close several open `PERFORM`s. The generated code therefore passes the depth to the runtime at each `PERFORM` and return.
+- **Telling the kinds apart.** The compiler knows, at each jump, whether it is a `PERFORM` or a `GO TO`. It can record the kind and the line just before jumping. A paragraph start reached with nothing recorded is a `fall_through`. **Checked:** yes. An altered `GO TO` is compiled as a `switch` at the start of its paragraph, and that is where `altered: true` comes from.
+- **A walk over all fields already exists.** With `-fdump=ALL`, the generated code calls `cob_dump_field_ext` for every data item, with loops for `OCCURS`. The field table can be produced by the same walk. **Checked:** the walk exists (`output_display_fields`), but cobul has its own, because it needs every item, also ones the program never uses, and their 88-level names.
+- **External operations are single runtime calls.** A `READ` is one call to `cob_read_next`, followed by a test of the exception code. The stage 1 hook goes after the call. The stage 3 hook goes before it and can skip it. **Checked:** yes. The compiler emits these calls from `cobc/typeck.c`, and cobul wraps them by function name when the statement is generated.
 - **Rerun was tried by hand.** Two calls were added to the generated C of a three-variable test program: one at the start of a paragraph, which forked three copies and changed one variable in each, and one in the paragraph's "Implicit PERFORM return" block, where each copy printed its result and ended. The copies gave three different results (`LOW`, `MID`, `HIGH`). A counter that the paragraph increments read `01` in every copy, so each started from the same state. The original run's output was identical to the stock build's.
-- **Hooks go after the paragraph's label.** In the generated C, a paragraph starts with a comment and then a jump label (`l_5:;`). A call placed before the label is skipped whenever the paragraph is reached by a jump, which is how every `PERFORM` and `GO TO` arrives. The first attempt at the trial failed for this reason.
+- **Hooks go after the paragraph's label.** In the generated C, a paragraph starts with a comment and then a jump label (`l_5:;`). A call placed before the label is skipped whenever the paragraph is reached by a jump, which is how every `PERFORM` and `GO TO` arrives. The first attempt at the trial failed for this reason. **Checked:** yes.
 
 ## 14. Open questions
 
-1. **Declaratives.** `USE` procedures, which the runtime invokes on file errors, are paragraphs too. Should entering one be a fifth boundary kind?
-2. **Leaving a `PERFORM` by `GO TO`.** The open `PERFORM` stays open in GnuCOBOL. The spec reports it as a `goto`, with `depth` unchanged. Is that enough for the tools that read the trace?
-3. **`LINKAGE` items with no address.** Proposed: `get` reports them as unavailable and `set` is refused.
-4. **Character set.** Values are written with one character per byte. If the migration needs EBCDIC collating or data, that must be decided before stage 3.
-5. **Java side.** The Java program has to emit the same events with the same names. Does each paragraph map to one method in the translation, or does the trace need a mapping file?
-6. **Running a paragraph the program has not reached.** Stage 2 reruns a paragraph the run has arrived at. A further command could run *any* paragraph from the current stop, as if it had been `PERFORM`ed there. It would use the same jump-and-return mechanism as a real `PERFORM`. Is that wanted? It would let a tool try a paragraph without first finding inputs that reach it.
+1. **Declaratives.** `USE` procedures, which the runtime invokes on file errors, are paragraphs too. Should entering one be a fifth boundary kind? **For now:** it is a `perform` boundary with `"declarative": true`.
+2. **Leaving a `PERFORM` by `GO TO`.** The open `PERFORM` stays open in GnuCOBOL. The spec reports it as a `goto`, with `depth` unchanged. Is that enough for the tools that read the trace? **For now:** built as described; `open_performs` shows the `PERFORM` still open.
+3. **`LINKAGE` items with no address.** Proposed: `get` reports them as unavailable and `set` is refused. **For now:** built as proposed (`"available": false`).
+4. **Character set.** Values are written with one character per byte. If the migration needs EBCDIC collating or data, that has to be decided. **For now:** no EBCDIC anywhere; the CICS stand-in copybooks use ASCII values.
+5. **Java side.** The Java program has to emit the same events with the same names. Does each paragraph map to one method in the translation, or does the trace need a mapping file? **Not decided.** Paragraphs are identified by name and, in the field table file, by id and line; decisions by id and line.
+6. **Running a paragraph the program has not reached.** Stage 2 reruns a paragraph the run has arrived at. A further command could run *any* paragraph from the current stop, as if it had been `PERFORM`ed there. It would use the same jump-and-return mechanism as a real `PERFORM`. Is that wanted? It would let a tool try a paragraph without first finding inputs that reach it. **Not built.**
+
+## 15. Built on top, outside this spec
+
+These tools use the fork. They are described in `cobul/README.md`, and the test-input finder in `cobul/WITGEN.md`.
+
+| Tool | What it does |
+|---|---|
+| **The tape** (`COBUL_TAPE`) | A file with the result of each external operation, in order. The runtime takes results from it, so a run needs no controller, no called programs and no CICS. `COBUL_TAPE_OUT` writes the tape of a run. |
+| **`cobul/parafuzz.py`** | For one paragraph, finds combinations of values that take it through its different branches, using stage 2 reruns. |
+| **`cobul/witgen.py`** | The test-input finder. From a program's source it finds whole runs (witnesses) that together take as many decision outcomes as can be taken, each stored as a tape. |
+| **`cobul/solve.py`** | Works out the inputs for a branch from the program's code, with the Z3 solver, and shows which branches no input can take. Used by `witgen.py`. |
+| **`EXEC SQL` and `EXEC DLI`** | Rewritten as calls in the same way as `EXEC CICS`, so embedded Db2 and IMS programs run from a tape. |
