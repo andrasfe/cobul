@@ -49,6 +49,14 @@ mkdir -p "$work/src" "$work/stage" "$top/dist"
 
 # the committed files, and nothing else
 git archive "${COBUL_PACKAGE_REF:-HEAD}" | tar -x -C "$work/src"
+# macOS: a program says which system version it needs at least, and that
+# would be the one of this machine.  Ask for less.  (Tested only on the
+# version it was built on.)
+if [ "$os" = macos ]; then
+    MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0}
+    export MACOSX_DEPLOYMENT_TARGET
+fi
+
 # The compiler's messages about its own errors name its source files:
 # configured by a relative path they do so as ../src/cobc/cobc.c, not
 # with this machine's directory.
@@ -121,11 +129,13 @@ find "$pkg" -name __pycache__ -prune -exec rm -rf {} +
 
 cc_version=$( (cc --version 2>/dev/null || gcc --version) | head -1)
 if [ "$os" = macos ]; then
-    needs='  xcode-select --install
-  brew install gmp berkeley-db json-c python'
+    needs="  macOS $MACOSX_DEPLOYMENT_TARGET or later, on Apple silicon (tested on $(sw_vers -productVersion))
+  xcode-select --install
+  brew install gmp berkeley-db json-c python"
     links=$(otool -L "$inst/lib/libcob.dylib" | sed -n '3,$p' | awk '{print "  " $1}')
 else
-    needs='  sudo apt-get install gcc libc6-dev libgmp-dev libdb5.3 libjson-c5 libxml2 libncursesw6 python3 python3-pip ca-certificates'
+    needs="  $( (. /etc/os-release; echo "$PRETTY_NAME") 2>/dev/null), $arch
+  sudo apt-get install gcc libc6-dev libgmp-dev libdb5.3 libjson-c5 libxml2 libncursesw6 python3 python3-pip ca-certificates"
     links=$(ldd "$inst/lib/libcob.so" | awk '{print "  " $1}')
 fi
 cat > "$pkg/BUILD-INFO.txt" <<INFO
