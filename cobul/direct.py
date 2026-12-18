@@ -41,6 +41,7 @@ BATCH = 48          # runs asked for at a time
 DEPTH = 60          # steps towards one target without it being taken
 PER_TARGET = 400    # runs for one target in one round
 KNOWN = 12          # values of one item that are remembered
+KEYS = 8000         # keys of one table that are tried
 CLASSES = {"NUMERIC": (b"0", b"A"), "ALPHABETIC": (b"A", b"1"),
            "ALPHABETIC-UPPER": (b"A", b"a"), "ALPHABETIC-LOWER": (b"a", b"A")}
 MIRROR = {"=": "=", "<>": "<>", "<": ">", ">": "<", "<=": ">=", ">=": "<="}
@@ -84,8 +85,12 @@ class Static:
         self.label_w = {}       # label -> ranges written by its statements
         self.label_p = {}       # label -> PERFORMs in it
         self.sites = {}         # label -> arms it is performed or jumped to from
+        self._above = {}
         self.order = []         # labels in order
         self.defs = []          # (range written, ids of the items read for it)
+        self.seq = {}           # decision -> its place among those of its label
+        self.leaves = {}        # label -> [(place, arm with a GO TO or an end)]
+        self._n = 0
         self._range_w = {}
         cur = None
         for x in code:
@@ -139,7 +144,17 @@ class Static:
     def decision(self, d, cond, stack, label):
         self.parent[d] = stack[-1] if stack else None
         self.label_of[d] = label
+        self._n += 1
+        self.seq.setdefault(d, self._n)
         self.fields_of.setdefault(d, set()).update(self.items_in(cond, set()))
+
+    def leaving(self, stack, label):
+        """A GO TO or the end of the program under these arms: what
+        comes after the outermost of them in the paragraph is reached
+        only when that arm is not taken."""
+        if stack:
+            self._n += 1
+            self.leaves.setdefault(label, []).append((self._n, stack[0]))
 
     def body(self, items, stack, label, search):
         for x in items or []:
@@ -165,6 +180,8 @@ class Static:
             if d is not None:
                 self.parent[d] = stack[-1] if stack else None
                 self.label_of[d] = label
+                self._n += 1
+                self.seq.setdefault(d, self._n)
                 self.fields_of.setdefault(d, set())
             for w in b.get("whens", []):
                 self.node(w, stack, label, d)
@@ -192,6 +209,7 @@ class Static:
             for to in b["goto"] if isinstance(b["goto"], list) else [b["goto"]]:
                 self.sites.setdefault(to, []).append(
                     (stack[-1] if stack else None, label))
+            self.leaving(stack, label)
         elif b.get("op") in ("move", "compute", "arith"):
             reads = self.items_in(b.get("from"), set())
             for o in b.get("to") or []:
@@ -207,6 +225,7 @@ class Static:
                 if isinstance(a, dict) and a.get("by") == "reference":
                     self.wrote(a.get("v"), stack, label)
         elif "leave" in b:
+            self.leaving(stack, label)
             return
         else:
             # a call of the runtime (STRING, INSPECT ...): whatever it
@@ -272,10 +291,26 @@ class Static:
         return sorted((s, f) for f, s in seen.items() if s > 0)
 
     def above(self, d):
-        """The arms around a decision, innermost first; beyond its
-        paragraph, those around the places it is performed from."""
+        """The arms a decision is reached under, innermost first: those
+        around it; the other side of every earlier decision of its
+        paragraph that has a GO TO under it; beyond its paragraph, those
+        around the places it is performed from."""
+        got = self._above.get(d)
+        if got is None:
+            got = self._above[d] = self.above_(d)
+        return got
+
+    def above_(self, d):
         out, seen, todo = [], set(), [self.parent.get(d)]
         labels = [self.label_of.get(d)]
+        # the outermost decision around it, and what leaves before that
+        top = d
+        while self.parent.get(top) is not None:
+            top = self.parent[top][0]
+        before = sorted((n, arm) for n, arm in
+                        self.leaves.get(self.label_of.get(d), ())
+                        if n < self.seq.get(top, 0) and arm[0] != top)
+        skip = [(a, not o) for _, (a, o) in reversed(before)]
         while todo or labels:
             if todo:
                 arm = todo.pop(0)
@@ -298,7 +333,15 @@ class Static:
                         todo.append(arm)
                     else:
                         labels.append(from_label)
-        return out
+        # (the arms around it first: they are nearer)
+        lexical = [x for x in out if self.label_of.get(x[0]) == self.label_of.get(d)]
+        rest = [x for x in out if x not in lexical]
+        done, merged = set(), []
+        for x in lexical + skip + rest:
+            if x not in done:
+                done.add(x)
+                merged.append(x)
+        return merged
 
 
 class Node:
@@ -344,6 +387,8 @@ class Direct:
         self.verbose = False
         self.rounds = set()         # (decision, outcome, which time in the run)
         self.extra = 0
+        self.columns = {}           # table item -> its values
+        self.swept = set()          # (target, table) that had every key
         self.nodes = []             # the witnesses, as nodes
         self.expanded = 0
         self.stats = dict(candidates=0, runs=0, kept=0, no_source=0,
@@ -909,6 +954,53 @@ class Direct:
                     cur, gap = n2, g2     # nearer: go on from there
         return None
 
+    def keys(self, node, at):
+        """The decision depends on which element of a table a SEARCH
+        found.  The input that was looked up is given every key the
+        table has: [(witness, what was done)]."""
+        g = self.g
+        out, seen = [], set()
+        for e in reversed(node.events[:at + 1]):
+            if e.get("stmt") != "WHEN":
+                continue
+            for part in e.get("parts", []):
+                for side, other in (("left", "right"), ("right", "left")):
+                    name, key = part.get(side + "_field"), part.get(other + "_field")
+                    if not name or not key or "(" not in key or "(" in name:
+                        continue
+                    base = key.partition("(")[0]
+                    src = self.source(name)
+                    if src is None or (name, base) in seen \
+                            or self.source(key) is not None:
+                        continue
+                    seen.add((name, base))
+                    vals = self.column(base)
+                    for v in vals:
+                        data = v.encode("latin-1", "replace")
+                        out.append((self.with_bytes(node.wit, src, data),
+                                    f"{name} = {v!r}, a key of {base}"))
+        return out
+
+    def column(self, base):
+        """Every value an item of a table has, as the program starts"""
+        if base not in self.columns:
+            g = self.g
+            vals = []
+            if g.scratch is not None:
+                with g.lock:
+                    try:
+                        got = g.scratch.get(base, prog=g.program)
+                        seen = set()
+                        for x in got:
+                            v = x.get("value")
+                            if isinstance(v, str) and v not in seen:
+                                seen.add(v)
+                                vals.append(v)
+                    except (CobulError, OSError, KeyError, ValueError):
+                        vals = []
+            self.columns[base] = vals[:KEYS]
+        return self.columns[base]
+
     # ........................................ towards one outcome
 
     def achieve(self, node, goal, pinned, depth, why, at=None):
@@ -1011,6 +1103,21 @@ class Direct:
                 if k is not None:
                     yield from itertools.islice(self.achieve(
                         n2, goal, pinned, depth - 1, why, at=k), 2)
+        # which element of a table a SEARCH found: every key there is,
+        # once for the outcome all this is for
+        if (self.aim, goal) not in self.swept:
+            self.swept.add((self.aim, goal))
+            cands = [(w2, how) for w2, how in self.keys(node, at)
+                     if w2.key() not in self.shown]
+            if cands:
+                room, self.left = self.left, max(self.left, len(cands))
+                for w2, how, cov, trail in self.tell(cands, why):
+                    if took(trail):
+                        n2 = self.played(w2)
+                        if n2 is not None:
+                            yield n2
+                            break
+                self.left = min(room, self.left)
 
     def pursue(self, target, budget):
         """Towards one outcome, from the known runs nearest to it.  True
@@ -1073,10 +1180,11 @@ class Direct:
 
     def open_targets(self):
         g = self.g
+        never = g.unreachable or ()
         out = []
         for d in self.t.decisions:
             for o in (True, False):
-                if (d["id"], o) not in g.covered:
+                if (d["id"], o) not in g.covered and (d["id"], o) not in never:
                     out.append((d["id"], o))
         return out
 
@@ -1113,4 +1221,9 @@ class Direct:
             if len(g.covered) == before:
                 break
         self.sweep()
+        wrong = sorted(set(g.unreachable or ()) & g.covered)
+        if wrong:
+            g.log(f"unreachable: WRONG, so nothing of it is believed: taken "
+                  f"although shown impossible: {wrong[:8]}")
+            g.unreachable = None
         g.log(f"direct: {self.stats}")

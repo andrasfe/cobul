@@ -119,6 +119,7 @@ A program with parameters gets a driver of its own, `WITRUN`.
 | `-I DIR` | | a directory of copybooks; repeat for more |
 | `--out DIR` | | where the witnesses and the report are written |
 | `--logs DIR` | `DIR/logs` of `--out` | where the logs are written (section 4) |
+| `--method NAME` | `paragraph` | how to search. `paragraph`: fuzz a paragraph, then find the inputs that give it those values (sections 8 and 11). `direct`: change the inputs of whole runs where a decision turned them away, and show what no input can take (`direct.py`, `reach.py`; described in `README.md` of this directory). `direct` is new: for programs called with records, and where `paragraph` stops early |
 | `--seconds N` | 600 | when to stop. The search stops earlier by itself when it has nothing left to try |
 | `--threads N` | processors less two, at most 8 | runs made at the same time |
 | `--solvers N` | half of `--threads`, and no more than one for every 6 GB of the machine's memory | processes that work out inputs from the code, beside the search. 0: none. Each can need a lot of memory (below) |

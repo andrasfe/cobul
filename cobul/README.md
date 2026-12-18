@@ -917,6 +917,101 @@ This is the same kind of evidence as a test that calls a paragraph directly
 with chosen values in working storage: it shows what the paragraph does, not
 that the program gets there.
 
+### The whole-run search (`--method direct`, `direct.py`)
+
+The search above finds values at a paragraph and then has to find the
+inputs of the run that give the paragraph those values (the lift). On
+`COACTUPC` 1,318 of 1,474 lifts failed; on a program whose checks compare
+group items, or whose solver cannot be used, nothing gets past the first
+paragraph. CMS's ESRD driver `ESDRV212` is such a program: 1 of 108
+outcomes, with every lift failed and the solver's model not built in two
+minutes (three tables of up to 5,029 entries).
+
+`direct.py` never leaves the whole run.
+
+- **Where an input is.** A record the program is called with is in the
+  driver's storage: an item of it is those bytes, whatever its level (a
+  group too). For CICS, the items that are copies of the communication
+  area. Nothing is traced.
+- **A decision turned** (`changes`). Each item a decision names gets every
+  value any part of its condition suggests, either way (the value compared
+  with, the next one up and down, the fills of a class test), the values the
+  item is compared with anywhere else, the values of its condition names,
+  and values that other items of its length are compared with (a date for
+  one item is a date for another). One run each; which of them takes the
+  branch the run tells. `IF X = ZERO OR X NOT NUMERIC` needs a value that
+  suits both parts, which no single part suggests.
+- **What is in front of an outcome** (`Static`, from `PROG.cobul.code.json`):
+  the decisions around its decision; the other side of every earlier
+  decision of the paragraph that has a `GO TO` under it; the places the
+  paragraph is performed from. In a known run the nearest of those that
+  went the wrong way is what blocks it.
+- **What sets what a decision tests** (`culprits`). `IF PPS-RTC = 00` tests
+  an item no input fills. The code says which decisions have a statement
+  under them that writes it; the last of those the run took is turned
+  instead, then the next.
+- **A goal, and what it leads to** (`achieve`). Turning a decision may make
+  an earlier check fail (another condition code needs a weight). That run
+  is not thrown away: the same goal is pursued in it, with the item just
+  set left alone. Each step can give several runs; whoever asked takes the
+  next one when the first leads nowhere.
+- **A number that is worked out** (`numeric`). The statements that write
+  the item, and those that write what they read, lead back to inputs. Each
+  is moved by 1, 10, 100, ... until the gap between the two sides changes,
+  then by as much as that says is left.
+- **A loop.** A run that takes a decision a way in a round of a loop in
+  which no run did (the second element of a table found valid) is kept to
+  go on from, though it shows no new outcome. A target in a loop is also
+  come at by making an arm around it go the right way in another round.
+- **A table an input is looked up in** (`keys`). When a decision depends on
+  which element a `SEARCH` found, the input is given every key of the table.
+
+Only whole runs of the real program count, as before, and the witnesses
+are tapes as before. The same program gives the same witnesses each time
+(four runs of `ESDRV212`: the same 142).
+
+### What no input reaches (`reach.py`)
+
+`witgen.py --method direct` begins by asking `reach.py` which outcomes can
+be taken at all. It goes through the statements once, with what is known
+of each item instead of values:
+
+- the bytes an item has when the program put them there (a `VALUE`, a
+  `MOVE` of a literal, an `INITIALIZE`), or one of up to 256 such;
+- for an input: nothing; or, after comparisons with texts, "not one of
+  these" or "between this and that";
+- for a number the program worked out: the bounds that comparisons put on
+  it.
+
+A decision is asked which ways it can go; each way goes on with what that
+way adds. Conversions and comparisons of known bytes are made by the
+runtime itself (`calc.py`). Two things keep it from knowing too little
+where ways meet again:
+
+- **Cases kept apart** for the items that steer the program: those
+  compared with literals in three decisions or more (`PPS-RTC`, a condition
+  code). "The return code is still zero" then goes on meaning "every check
+  so far passed".
+- **What was known when a literal was given.** `MOVE "Y" TO
+  LOW-VOLUME-TRACK` under `IF H-PATIENT-AGE > 17`: wherever the switch is
+  later found to be `Y`, the age is 18 or more, as long as nothing wrote
+  to the age.
+
+Whatever there is no rule for (arithmetic, a `CALL`, a statement not
+listed) makes what it writes unknown. So it errs to one side: "can be
+taken" may be wrong, "cannot" is not. As a check on itself, one outcome
+that a witness takes among those it called impossible, and all its claims
+are withdrawn and the log says so.
+
+On `ESCAL212` it shows all 23 outcomes that no witness takes to be
+impossible, in 8 seconds: a first check of a return code that was just set
+to zero; a provider switch the program itself sets to `Y` before testing it
+for `N`; a return-code chain whose values the validation has excluded; and
+pediatric branches of a paragraph that is only performed for adults.
+
+Not done: results of calls and file reads as inputs of this search; tests
+for `direct.py` and `reach.py`; the search as the default.
+
 ### What it found for CardDemo's `COACTUPC`
 
 `COACTUPC` is the account update screen: 4,236 lines, 101 paragraphs, 387

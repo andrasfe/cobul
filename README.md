@@ -69,6 +69,56 @@ Both folders are created if they do not exist. The search stops by itself
 when it has nothing left to try, or after ten minutes (`--seconds N` changes
 that).
 
+## A second way of searching (new, on the `wholerun` branch)
+
+Add `--method direct` to the command above. Use it when the first way stops
+early; on some programs it stops at a few percent.
+
+```
+cobul/witgen.py --method direct --solvers 0 \
+    --source /path/to/PROGRAM.cbl -I /path/to/copybooks \
+    --out /path/to/witnesses --logs /path/to/logs
+```
+
+What it does, in order:
+
+1. **Run the program once with empty input.** Every decision it takes
+   reports the two values it compared and which data items held them.
+2. **Change the input where a decision turned the run away.** The item gets
+   the value it was compared with, or one next to it, and the program is run
+   again from its start. A run that takes a new branch is kept as a witness.
+3. **For a branch nobody has taken, look ahead in the code.** The compiler
+   writes down the program's statements. From that list the search sees
+   which decisions stand in front of the branch, and which earlier checks
+   set the flag or return code it tests. It turns those one at a time.
+4. **For a number the program works out** (an age from two dates), it finds
+   which inputs go into it and moves them until the comparison flips.
+5. **Show what no input can take.** A separate check (`cobul/reach.py`) goes
+   through the code alone and proves which branches are unreachable, so
+   nobody has to look for a test for them.
+
+It uses no AI model. The same program gives the same witnesses every time.
+
+Measured on the Medicare ESRD pricer that CMS publishes (21 programs):
+
+| Program | First way | `--method direct` |
+|---|---|---|
+| `ESDRV212`, the driver | 1 of 108 branch outcomes | 100 of 108 in 7 seconds; 7 of the other 8 proved unreachable |
+| `ESCAL212`, the 2021 calculation | 300 of 350 in 110 seconds | 327 of 350 in about 70 seconds; all other 23 proved unreachable |
+| 13 programs together | 3,438 of 4,312 (80%) | 3,958 of 4,312 (92%), before the newest changes |
+
+Limits for now:
+
+- **Inputs** are the records a program is called with (`PROCEDURE DIVISION
+  USING`) and copies of the CICS communication area. Results of `CALL`s and
+  file reads are not yet changed by this search; use the first way for
+  programs that live on those.
+- **Not the default**, and it has no tests of its own yet.
+- **The unreachability check errs to one side only.** What it does not
+  understand it treats as unknown, so "can be taken" may be wrong and
+  "cannot be taken" is not. If a witness ever takes a branch it called
+  unreachable, it says so and withdraws all its claims.
+
 ## What you get
 
 **In the witnesses folder:**

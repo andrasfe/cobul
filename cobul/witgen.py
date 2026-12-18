@@ -464,6 +464,7 @@ class Gen:
                           steps=0, solver_asked=0, solver_wrong=0)
         self.history = []
         self.local = {}             # outcome -> how a paragraph reached it
+        self.unreachable = None     # outcomes reach.py shows no input takes
         self.t0 = time.time()
 
     # ---------------------------------------------------------- set-up
@@ -2209,14 +2210,73 @@ class Gen:
         return self.covered - have if have else set()
 
     def impossible(self, what="impossible"):
-        """Outcomes that no input reaches, worked out by solve.py; none
-        when its model did not hold for every witness.  what="outside":
-        those that only a subscript outside its table could lead to."""
+        """Outcomes that no input reaches: shown by reach.py from the
+        code alone, or worked out by solve.py (those not when its model
+        did not hold for every witness).  what="outside": those that only
+        a subscript outside its table could lead to."""
+        shown = set(self.unreachable or ()) - self.covered \
+            if what == "impossible" else set()
         if self.solving is None or self.model_strays != 0 \
                 or self.model_lacks():
-            return set()
-        return {x for x, a in self.solving.answers.items()
-                if a == what and x not in self.covered}
+            return shown
+        return shown | {x for x, a in self.solving.answers.items()
+                        if a == what and x not in self.covered}
+
+    def find_unreachable(self):
+        """Ask reach.py which outcomes no input can take.  Inputs are
+        what the program is called with, the items named as its inputs,
+        and its files' records; everything else starts as the program
+        has it.  One outcome that a witness takes among them, and none
+        of it is believed."""
+        import reach
+        try:
+            p = solve.Program(self.cwd, self.program, self.ends)
+        except (OSError, KeyError, ValueError) as e:
+            self.log(f"unreachable: not looked for: {e}")
+            return
+        c, _ = self.play(Witness(), until=(ENTRY, (0, 0)))
+        if c is None:
+            return
+        inputs = set()
+        for name in [*self.entry_scalars, self.buffer]:
+            f = p.by_name.get(name) if name else None
+            if f is not None and self.driver.program == self.program:
+                inputs.add(p.root[f["id"]])
+        for x in p.files.values():
+            for i in x["records"]:
+                inputs.add(p.root[i])
+        init = {}
+        try:
+            for r, n in p.sizes.items():
+                if p.fields[r].get("storage") == "LINKAGE" or r in inputs:
+                    init[r] = None
+                    continue
+                got = c.get(f"#{r}", raw=True, prog=self.program)
+                data = bytes.fromhex(got[0].get("hex") or "")
+                init[r] = data.ljust(n, b"\0") if data else None
+        except (CobulError, OSError, KeyError, IndexError, ValueError) as e:
+            self.log(f"unreachable: not looked for: {e}")
+            return
+        finally:
+            self.shut(c)
+        t0 = time.time()
+        r = reach.Reach(p, init)
+        try:
+            found = r.impossible()
+        except Exception as e:                      # noqa: BLE001
+            self.log(f"unreachable: not said: {type(e).__name__}: {e}")
+            return
+        if found is None:
+            self.log(f"unreachable: not said: {r.gave_up}")
+            return
+        wrong = sorted(set(found) & self.covered)
+        if wrong:
+            self.log(f"unreachable: WRONG, so nothing of it is believed: "
+                     f"taken although shown impossible: {wrong[:8]}")
+            return
+        self.unreachable = set(found)
+        self.log(f"unreachable: {len(found)} outcomes are taken by no input "
+                 f"({time.time() - t0:.1f} s)")
 
     def solver_said(self, x):
         """Why the solver has no input for an outcome, for the records"""
@@ -2396,6 +2456,9 @@ def report(g: Gen, path):
     local = g.paragraph_only()
     never = g.impossible()
     solved = []
+    if g.solving is None and g.unreachable is not None:
+        solved = [f"                   {len(never)} can be reached by no input; "
+                  f"{possible - len(g.covered) - len(never)} left open"]
     if g.solving is not None:
         left = possible - len(g.covered) - len(never)
         loops = [x for x, a in g.solving.answers.items()
@@ -2457,7 +2520,8 @@ def report(g: Gen, path):
         "paragraphs_reached": len(g.paras_covered & set(named)),
         "outcomes_possible": possible, "outcomes_covered": len(g.covered),
         "outcomes_paragraph_only": len(local),
-        "outcomes_impossible": len(never) if g.solving else None,
+        "outcomes_impossible": len(never)
+        if g.solving or g.unreachable is not None else None,
         "outcomes_outside_table": len(g.impossible("outside"))
         if g.solving else None,
         "model_strays": g.model_strays,
@@ -2746,6 +2810,7 @@ def main(argv=None) -> int:
         try:
             if a.method == "direct":
                 from direct import Direct
+                g.find_unreachable()
                 Direct(g).run(a.seconds)
             else:
                 g.run(a.seconds)
