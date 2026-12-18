@@ -87,6 +87,10 @@ class Static:
                 self.status[f["name"]] = r[:3]
         self.copies = []        # (record, from, to) <- (record, from, size, item)
         self.loops = set()      # decisions that end a loop (UNTIL)
+        # copies into an element of a table that is chosen at run time:
+        # (record, first element from, size, stride, elements,
+        #  source record, from, size, source item, target item, arm)
+        self.spreads = []
         self.hangs = set()      # decisions that hang on a statement (AT END ...)
         self.parent = {}        # decision -> (decision, outcome) around it
         self.label_of = {}      # decision -> label of its paragraph
@@ -105,6 +109,8 @@ class Static:
         self.seq = {}           # decision -> its place among those of its label
         self.leaves = {}        # label -> [(place, arm with a GO TO or an end)]
         self._n = 0
+        self._feed = None       # line of the last statement that reads,
+                                # calls or performs, in the paragraph so far
         self._range_w = {}
         # places inside a statement (the end of an EVALUATE): a GO TO
         # there leaves nothing
@@ -126,6 +132,7 @@ class Static:
         for x in code:
             if "label" in x:
                 cur = x["label"]
+                self._feed = None
                 self.order.append(cur)
                 self.label_w.setdefault(cur, set())
                 self.label_p.setdefault(cur, set())
@@ -192,6 +199,39 @@ class Static:
                 return to[0] if to[0] in self.local else True
         return None
 
+    def spread(self, operand):
+        """(record, where its first element is, size, stride, how many,
+        item) of an operand that is an element of a table with one
+        subscript that is not a literal (the others, if any, literal),
+        and whole; else None"""
+        if not isinstance(operand, dict) or "f" not in operand \
+                or "off" in operand or not operand.get("subs"):
+            return None
+        f = self.t.fields[operand["f"]]
+        chain, x = [], f
+        while x is not None:
+            chain.append(x)
+            x = self.t.fields[x["parent"]] if x["parent"] is not None else None
+        subs = list(operand["subs"])
+        off, k, free = f["offset"], 0, None
+        for a in reversed(chain):
+            if "occurs" in a:
+                if k >= len(subs):
+                    return None
+                v = self.whole(subs[k])
+                if v is None:
+                    if free is not None:
+                        return None
+                    free = (a["size"], int(a["occurs"].get("max") or 1))
+                elif v < 1:
+                    return None
+                else:
+                    off += (v - 1) * a["size"]
+                k += 1
+        if free is None:
+            return None
+        return chain[-1]["id"], off, f["size"], free[0], free[1], f
+
     def statement(self, x, stack, label, search):
         """A statement and what hangs on it: the status and the record
         of a file statement, INTO, and the statements after AT END,
@@ -200,6 +240,13 @@ class Static:
         # side that always jumps (a WHEN of an EVALUATE jumps to its end)
         # what follows is under the other side, as far as the place it
         # jumps to; all the way when it leaves the statement.
+        # what is copied after a statement that reads, calls or performs
+        # a routine is taken to come from that statement (a routine that
+        # reads for whoever performs it, and the MOVEs after the PERFORM)
+        if x.get("file") or any(isinstance(b, dict) and (
+                "call" in b or "perform" in b and "from" in b)
+                for b in x.get("body", [])):
+            self._feed = x.get("line")
         cur, pushed = list(stack), []
         for b in x.get("body", []):
             if not isinstance(b, dict):
@@ -230,7 +277,15 @@ class Static:
                     self.copies.append((*dst[:3], i, 0,
                                         self.t.fields[i]["size"], None,
                                         dst[3]["id"] if dst[3] else None,
-                                        stack[-1] if stack else None))
+                                        stack[-1] if stack else None,
+                                        self._feed))
+                wide = self.spread(o) if not dst else None
+                for i in f.get("records", ()) if wide else ():
+                    self.spreads.append((*wide[:5], i, 0,
+                                         self.t.fields[i]["size"], None,
+                                         wide[5]["id"],
+                                         stack[-1] if stack else None,
+                                         self._feed))
         d = x.get("id")
         if isinstance(d, int) and d >= 0:
             self.decision(d, None, stack, label)
@@ -373,7 +428,16 @@ class Static:
                                         src[2] - src[1],
                                         src[3]["id"] if src[3] else None,
                                         dst[3]["id"] if dst[3] else None,
-                                        stack[-1] if stack else None))
+                                        stack[-1] if stack else None,
+                                        self._feed))
+                wide = self.spread(o) if src and not dst else None
+                if wide:
+                    self.spreads.append((*wide[:5], src[0], src[1],
+                                         src[2] - src[1],
+                                         src[3]["id"] if src[3] else None,
+                                         wide[5]["id"],
+                                         stack[-1] if stack else None,
+                                         self._feed))
                 self.wrote(o, stack, label)
                 r = self.ranges(o)
                 if r is not None:
@@ -475,34 +539,55 @@ class Static:
     def origins(self, root, lo, n, taken=None, depth=3):
         """What some bytes may be a copy of, by the MOVEs and READ ...
         INTOs of the program, nearest first: [(record, from, size, item,
-        sure)].  item: the one the whole of it is, when the MOVE converts;
-        else None, and the bytes are the same.  taken: the decisions a
-        run took before, as (decision, outcome); a MOVE under a decision
-        that did not go that way is left out, and sure says the run went
-        through every decision the MOVEs are under."""
-        out, seen, layer = [], {(root, lo, n)}, [(root, lo, n, True)]
+        sure, nth, feed)].  feed: the line of the statement that read,
+        called or performed just before the copy was made (None: none in
+        its paragraph).  item: the one the whole of it is, when the MOVE
+        converts; else None, and the bytes are the same.  taken: the
+        decisions a run took before, as (decision, outcome); a MOVE under
+        a decision that did not go that way is left out, and sure says
+        the run went through every decision the MOVEs are under.  nth:
+        the bytes are in the nth element of a table that is filled by a
+        MOVE with a subscript chosen at run time (a table loaded from a
+        file, record after record): then it is the nth time the source
+        was filled that counts, not the last."""
+        out, seen = [], {(root, lo, n)}
+        layer = [(root, lo, n, True, None)]
         for _ in range(depth):
             nxt = []
-            for r, a, k, sure in layer:
-                for dr, d0, d1, sr, s0, size, sfid, dfid, arm in self.copies:
-                    if dr != r or a < d0 or a + k > d1:
+            for r, a, k, sure, nth in layer:
+                found = []
+                for (dr, d0, d1, sr, s0, size, sfid, dfid, arm,
+                     feed) in self.copies:
+                    if dr == r and d0 <= a and a + k <= d1:
+                        found.append((a - d0, d1 - d0, sr, s0, size, sfid,
+                                      dfid, arm, nth, feed))
+                for (dr, d0, dsize, stride, many, sr, s0, size, sfid, dfid,
+                     arm, feed) in self.spreads:
+                    if dr != r or a < d0 or a + k > d0 + stride * many \
+                            or nth is not None:
                         continue
+                    at = (a - d0) % stride
+                    if at + k <= dsize:
+                        found.append((at, dsize, sr, s0, size, sfid, dfid,
+                                      arm, (a - d0) // stride + 1, feed))
+                for (at, dsize, sr, s0, size, sfid, dfid, arm, which,
+                     feed) in found:
                     if arm is not None and taken is not None \
                             and arm not in taken:
                         continue
                     now = sure and arm is not None and taken is not None
                     if self.bytewise(sfid, dfid):
-                        if a - d0 + k > size:
+                        if at + k > size:
                             continue
-                        new, item = (sr, s0 + a - d0, k), None
-                    elif a == d0 and a + k == d1:
+                        new, item = (sr, s0 + at, k), None
+                    elif at == 0 and k == dsize:
                         new, item = (sr, s0, size), sfid
                     else:
                         continue
-                    if new not in seen:
-                        seen.add(new)
-                        nxt.append((*new, now))
-                        out.append((*new, item, now))
+                    if (*new, which, feed) not in seen:
+                        seen.add((*new, which, feed))
+                        nxt.append((*new, now, which))
+                        out.append((*new, item, now, which, feed))
             layer = nxt
             if not layer:
                 break
@@ -579,15 +664,21 @@ class Node:
     """A run that is known: its inputs, its decisions in order, what
     it asked of the outside (externals: as witgen's externals_of has
     them) and how many of those came before each decision."""
-    __slots__ = ("wit", "trail", "events", "ext", "externals", "lines")
+    __slots__ = ("wit", "trail", "events", "ext", "externals", "lines",
+                 "last", "froms")
 
     def __init__(self, wit, events, ext=None, externals=None, lines=None):
         self.wit = wit
         self.events = events
         self.trail = [(e["id"], e["outcome"]) for e in events]
+        self.last = {}                  # decision -> where it was last taken
+        for i, (d, _) in enumerate(self.trail):
+            self.last[d] = i
         self.ext = ext or [0] * len(events)
         self.externals = externals or []
         self.lines = lines or []        # line of each external
+        # ... and the line its routine was performed from
+        self.froms = [x.get("_from") for x in self.externals]
 
 
 class Src:
@@ -658,9 +749,10 @@ class Direct:
         self.columns = {}           # table item -> its values
         self.swept = set()          # (target, table) that had every key
         self.nodes = []             # the witnesses, as nodes
+        self.went = {}              # (decision, how it last went) -> nodes
         self.expanded = 0
         self.stats = dict(candidates=0, runs=0, kept=0, no_source=0,
-                          pursuits=0, steps=0, taken=0)
+                          pursuits=0, steps=0, taken=0, realigned=0)
         g.stats.setdefault("by_direct", 0)
 
     # ------------------------------------------------------- inputs
@@ -725,30 +817,30 @@ class Direct:
             if src is not None and src not in out:
                 out.append(src)
 
-        def of(r, lo, k, fid):
+        def of(r, lo, k, fid, nth=None, feed=None):
             enc = self.t.fields[fid] if fid is not None else f
-            if r in self.params:
+            if nth is None and r in self.params:
                 item, size = self.params[r]
                 return Src("entry", k, enc, item=item, size=size, off=lo)
-            held = self.held_at(r, lo, k)
+            held = self.held_at(r, lo, k) if nth is None else None
             if held is not None:
                 return Src("entry", k, enc, item=self.g.buffer,
                            size=self.g.bufsize, off=held)
             if node is not None and node.externals:
-                return self.outside(r, lo, k, enc, node, at)
+                return self.outside(r, lo, k, enc, node, at, nth, feed)
             return None
 
         taken = set(node.trail[:at]) if node is not None and at is not None \
             else None
         here = (root["id"], off, n)
         origins = self.static.origins(*here, taken)
-        for r, lo, k, fid, sure in origins:
+        for r, lo, k, fid, sure, nth, feed in origins:
             if sure:
-                add(of(r, lo, k, fid))
+                add(of(r, lo, k, fid, nth, feed))
         add(of(*here, None))
-        for r, lo, k, fid, sure in origins:
+        for r, lo, k, fid, sure, nth, feed in origins:
             if not sure:
-                add(of(r, lo, k, fid))
+                add(of(r, lo, k, fid, nth, feed))
         return out
 
     def held_at(self, r, lo, k):
@@ -787,10 +879,14 @@ class Direct:
             self.places[name] = out
         return self.places[name]
 
-    def outside(self, r, lo, n, enc, node, at):
+    def outside(self, r, lo, n, enc, node, at, nth=None, feed=None):
         """The bytes (record, from, size) as what the run got from
         outside before its decision `at`: the last time something that
-        fills them was asked."""
+        fills them was asked; with nth, the nth time something filled
+        them (the nth record that was read).  feed: the line of the
+        statement the bytes were copied after; what was asked there, or
+        by a routine performed from there, comes first (a routine that
+        reads for whoever performs it fills the same record for all)."""
         upto = len(node.externals) if at is None else node.ext[at]
         for name, st in self.static.status.items():
             if st == (r, lo, lo + n):
@@ -799,16 +895,29 @@ class Direct:
                     if x["_op"] == "file" and x["_name"] == name:
                         return Src("status", n, enc, k=k, node=node)
                 return None
-        for k in range(upto - 1, -1, -1):
+        got = []                    # (k, pieces, was something given?)
+        for k in range(upto):
+            x = node.externals[k]
             pieces = []
-            for iname in node.externals[k].get("arg_fields") or ():
+            for iname in x.get("arg_fields") or ():
                 for pr, po, pn, pf in self.place_of(iname):
                     a, b = max(po, lo), min(po + pn, lo + n)
                     if pr == r and a < b:
                         pieces.append((pf["id"], a - po, a - lo, b - a, pn))
             if pieces:
-                return Src("res", n, enc, k=k, pieces=pieces, node=node)
-        return None
+                st = str((x.get("result") or {}).get("status", "00"))
+                got.append((k, pieces, x["_op"] != "file" or st[:1] == "0"))
+        if feed is not None:
+            there = [g for g in got if node.lines[g[0]] == feed
+                     or node.froms[g[0]] == feed]
+            got = there or got
+        if nth is not None:
+            got = [g for g in got if g[2]]
+            got = got[nth - 1:nth]
+        if not got:
+            return None
+        k, pieces, _ = got[-1]
+        return Src("res", n, enc, k=k, pieces=pieces, node=node)
 
     @staticmethod
     def padded(w, externals, k):
@@ -819,8 +928,9 @@ class Direct:
             x = externals[len(w2.results)] if len(w2.results) < len(externals) \
                 else {}
             w2.results.append({} if not x else {
-                "_cmd": x["_cmd"], **({"_op": x["_op"]}
-                                      if x["_op"] != "call" else {})})
+                "_cmd": x["_cmd"],
+                **({"_op": x["_op"]} if x["_op"] != "call" else {}),
+                **({"_from": x["_from"]} if x.get("_from") else {})})
         return w2
 
     def with_result(self, w, node, k, r):
@@ -1101,6 +1211,111 @@ class Direct:
 
     # ------------------------------------------------- known runs
 
+    # ............................ results put back where they belong
+
+    def realign(self, w, externals):
+        """A witness's results are taken in order: the k-th thing the
+        run asks gets the k-th.  A change that makes the run ask one
+        thing more early on (one more record of the first file) moves
+        everything it asks later one place on, and none of what was
+        prepared for later is given.  So: the results put to the calls
+        they were recorded for, by the calls the run really made.  None
+        when they are there already."""
+        old = w.results
+        # a call is told by where it is made and, for a routine that
+        # reads for whoever performs it, by where that was performed from
+
+        def name(x):
+            return (x["_cmd"], x.get("_from")) if x.get("_cmd") else None
+
+        def same(a, b):
+            return a is None or b is None or a[0] == b[0] and (
+                a[1] is None or b[1] is None or a[1] == b[1])
+        cmds = [name(x) for x in externals]
+        if all(same(name(r), cmds[k]) for k, r in enumerate(old[:len(cmds)])):
+            return None
+        out, i = [], 0
+        for j, x in enumerate(externals):
+            if i >= len(old):
+                break
+            c, r = cmds[j], old[i]
+            rc = name(r)
+            if same(rc, c):
+                out.append(r)
+                i += 1
+                continue
+            # a call that is new here, or a recorded one that is gone?
+            # Whichever comes back sooner tells.
+            da = next((n for n in range(1, 60) if i + n < len(old)
+                       and name(old[i + n]) is not None
+                       and same(name(old[i + n]), c)), None)
+            db = next((n for n in range(1, 60) if j + n < len(cmds)
+                       and same(cmds[j + n], rc)), None)
+            if da is not None and (db is None or da < db):
+                i += da
+                out.append(old[i])
+                i += 1
+            else:
+                out.append({"_cmd": x["_cmd"],
+                            **({"_op": x["_op"]} if x["_op"] != "call" else {}),
+                            **({"_from": x["_from"]} if x.get("_from") else {})})
+        if out == old[:len(out)]:
+            return None
+        # is any call of this run given something else by that?  (A
+        # recorded result that only moves beyond the run's last call,
+        # or says what the call was given anyway, makes the same run.)
+        for r, x in zip(out, externals):
+            got = x.get("result") or {}
+            for a, v in r.items():
+                if a[0] == "_":
+                    continue
+                if a == "fields":
+                    have = got.get("fields") or {}
+                    if any(have.get(n) != val for n, val in v.items()):
+                        return out + old[i:]
+                elif got.get(a) != v:
+                    return out + old[i:]
+        return None
+
+    def plays(self, wits):
+        """Whole runs of witnesses (their digests, in order).  Where a
+        run's calls are not the ones its results were recorded for, the
+        results are put back (realign) and the run is made again; the
+        witness then has them that way."""
+        g = self.g
+        wits = list(wits)
+        digests = g.plays(wits)
+        for _ in range(2):
+            moved = []
+            for i, (w, dg) in enumerate(zip(wits, digests)):
+                if not dg.get("externals"):
+                    continue
+                fixed = self.realign(w, dg["externals"])
+                if fixed is not None:
+                    w.results = fixed
+                    moved.append(i)
+            if not moved:
+                break
+            self.stats["realigned"] += len(moved)
+            self.stats["runs"] += len(moved)
+            for i, dg in zip(moved, g.plays([wits[i] for i in moved])):
+                digests[i] = dg
+        return digests
+
+    def play(self, w):
+        """One whole run, with all its events; results put back where
+        they belong as in plays()"""
+        g = self.g
+        _, r = g.play(w, closed=set())
+        for _ in range(2):
+            fixed = self.realign(w, r.externals) if r.externals else None
+            if fixed is None:
+                break
+            w.results = fixed
+            self.stats["realigned"] += 1
+            _, r = g.play(w, closed=set())
+        return r
+
     def as_node(self, w, events, externals=None):
         """A run as a node, from all its events"""
         g = self.g
@@ -1128,7 +1343,7 @@ class Direct:
 
     def played(self, w):
         """Any inputs as a node: run once more, to see what is compared."""
-        _, r = self.g.play(w, closed=set())
+        r = self.play(w)
         if r.end is None:
             return None
         return self.as_node(w, r.events, r.externals)
@@ -1167,7 +1382,9 @@ class Direct:
             return
         cands = []
         for k, x in enumerate(node.externals):
-            call = x["_cmd"].split(" ")[0]
+            # (a routine that reads for whoever performs it is a call
+            # of its own for each place it is performed from)
+            call = (x["_cmd"].split(" ")[0], x.get("_from"))
             for r in g.results_to_try(x["_cmd"], x.get("arg_fields") or []):
                 key = (call, json.dumps(r, sort_keys=True))
                 if g.varied.get(key, 0) >= VARIED:
@@ -1194,7 +1411,7 @@ class Direct:
             node = self.node_of(g.witnesses[self.expanded])
             self.rounds |= self.in_rounds(node.trail)
             self.partways |= {(e["id"], parts_sig(e)) for e in node.events}
-            self.nodes.append(node)
+            self.keep(node)
             self.expand(node)
             self.vary(node)
             self.expanded += 1
@@ -1220,7 +1437,7 @@ class Direct:
             if not batch:
                 return
             self.stats["runs"] += len(batch)
-            digests = g.plays([w2 for _, _, w2, _ in batch])
+            digests = self.plays([w2 for _, _, w2, _ in batch])
             for (_, _, w2, why), dg in zip(batch, digests):
                 self.remember(w2, dg)
                 if dg["end"] and g.shows_new(dg):
@@ -1277,7 +1494,7 @@ class Direct:
         node = self.played(w)
         if node is not None:
             self.extra += 1
-            self.nodes.append(node)
+            self.keep(node)
             self.expand(node)
 
     def tell(self, cands, why):
@@ -1291,9 +1508,13 @@ class Direct:
                 break
             self.left -= len(part)
             self.stats["runs"] += len(part)
-            for (w2, how), dg in zip(part, g.plays([w2 for w2, _ in part])):
+            keys = [w2.key() for w2, _ in part]
+            for (w2, how), dg, key in zip(
+                    part, self.plays([w2 for w2, _ in part]), keys):
                 self.tried.add(w2.key())
                 self.remember(w2, dg)
+                # (also as it was before its results were put back)
+                self.shown[key] = self.shown[w2.key()]
                 if dg["end"] and g.shows_new(dg) and g.consider(
                         w2, dg, f"{why}: {how}", how="direct") is not None:
                     self.stats["kept"] += 1
@@ -1306,14 +1527,36 @@ class Direct:
 
     # ------------------------------------------------- one target
 
-    def block(self, trail, target):
+    def keep(self, node):
+        """A run to go on from: among the nodes, and found by the way
+        each of its decisions last went"""
+        self.nodes.append(node)
+        for d, i in node.last.items():
+            self.went.setdefault((d, node.trail[i][1]), []).append(node)
+
+    def near(self, target, most=400):
+        """The runs nearest to an outcome: (level, [nodes]), see
+        block(); (None, []) when no run comes to a decision around it.
+        Found by the index, not by going through all runs."""
+        d, want = target
+        got = self.went.get((d, not want))
+        if got:
+            return 0, got[:most]
+        for level, (a, o) in enumerate(self.static.above(d), 1):
+            got = self.went.get((a, not o))
+            if got:
+                return level, got[:most]
+        return None, []
+
+    def block(self, trail, target, last=None):
         """What keeps a run from a target: (level, place in the run of
         the decision to change).  Level 0: the target's own decision,
         which went the other way; n: the nth arm around it."""
         d, want = target
-        last = {}
-        for i, (x, o) in enumerate(trail):
-            last[x] = i
+        if last is None:
+            last = {}
+            for i, (x, o) in enumerate(trail):
+                last[x] = i
         if d in last:
             return 0, last[d]
         for level, (a, o) in enumerate(self.static.above(d), 1):
@@ -1363,7 +1606,7 @@ class Direct:
             return None, None
         self.left -= 1
         self.stats["runs"] += 1
-        _, r = g.play(w, closed=set())
+        r = self.play(w)
         if r.end is None:
             return None, None
         dg = g.digest(r, closed=set())
@@ -1382,7 +1625,7 @@ class Direct:
                 break
             self.left -= len(part)
             self.stats["runs"] += len(part)
-            digests = g.plays([w2 for w2, _ in part])
+            digests = self.plays([w2 for w2, _ in part])
             for (w2, how), dg in zip(part, digests):
                 if not dg["end"]:
                     continue
@@ -1645,7 +1888,7 @@ class Direct:
                 or self.aim in g.covered:
             return
         if at is None:
-            b = self.block(node.trail, goal)
+            b = self.block(node.trail, goal, node.last)
             if b is None:
                 return
             level, at = b
@@ -1833,8 +2076,15 @@ class Direct:
         d, want = target
         why = f"towards decision {d} {'true' if want else 'false'}"
         near = []
-        for node in self.nodes:
-            b = self.block(node.trail, target)
+        # (the runs at the nearest level, and those one level further)
+        level, some = self.near(target)
+        pool = list(some)
+        if level is not None:
+            for a, o in self.static.above(d)[level:level + 2]:
+                pool += [n for n in self.went.get((a, not o), ())[:200]
+                         if n not in pool]
+        for node in pool:
+            b = self.block(node.trail, target, node.last)
             if b is not None:
                 near.append((b[0], -(node.wit.id if node.wit.id is not None
                                      else len(near)), node))
@@ -1847,7 +2097,7 @@ class Direct:
         # some run: what is easy from one of them is hard from another
         todo, kinds = [node for _, _, node in near[:2]], set()
         for _, _, node in near:
-            b = self.block(node.trail, target)
+            b = self.block(node.trail, target, node.last)
             kind = node.trail[b[1]]
             if kind not in kinds and len(kinds) < 10:
                 kinds.add(kind)
@@ -1858,7 +2108,7 @@ class Direct:
         # the same paragraph is come to with a screen read and without
         best = {}
         for level, _, node in near[:400]:
-            b = self.block(node.trail, target)
+            b = self.block(node.trail, target, node.last)
             n = self.handles(node, b[1])
             key = (node.trail[b[1]], n)
             if n and key not in best:
@@ -1948,10 +2198,10 @@ class Direct:
         kinds, rows = {}, []
         for target in self.open_targets():
             best = None
-            for node in self.nodes:
-                b = self.block(node.trail, target)
-                if b is not None and (best is None or b[0] < best[0]):
-                    best = (b[0], b[1], node)
+            level, some = self.near(target, 1)
+            if some:
+                b = self.block(some[0].trail, target, some[0].last)
+                best = (b[0], b[1], some[0])
             if best is None:
                 kind, row = "no run comes to a decision around it", {}
             else:
@@ -2026,8 +2276,7 @@ class Direct:
             # the targets nearest to a known run first
             ranked = []
             for t in self.open_targets():
-                lv = min((b[0] for b in (self.block(n.trail, t)
-                                         for n in self.nodes) if b), default=None)
+                lv = self.near(t, 1)[0]
                 if lv is not None:
                     ranked.append((failed.get(t, 0), lv, t))
             if not ranked:

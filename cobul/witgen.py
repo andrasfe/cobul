@@ -789,7 +789,20 @@ class Gen:
         out, jumped = [], False
         given = self.answers(wit)
         blank = {HANDLE: "0"} if self.table.field(HANDLE) else {}
+        asked = []                  # lines of the PERFORMs under way
         for e in events:
+            if e["ev"] == "boundary" and e.get("prog", self.program) \
+                    == self.program:
+                # a routine that reads for whoever performs it: the line
+                # it was performed from tells its reads apart
+                depth = e.get("depth")
+                if isinstance(depth, int):
+                    if e.get("kind") == "perform":
+                        del asked[max(depth - 1, 0):]
+                        asked.append(e.get("from", {}).get("line"))
+                    else:
+                        del asked[max(depth, 0):]
+                continue
             if e["ev"] != "external" or not self.is_outbound(e):
                 continue
             k = len(out)
@@ -811,6 +824,7 @@ class Gen:
                 # the value it had in the end: a tape that gives it makes
                 # the same run on another day
                 out.append({"_cmd": text, "_name": e["source"], "_op": "accept",
+                            "_from": asked[-1] if asked else None,
                             "arg_fields": self.items_of(e), "result": {
                                 a: e[a] for a in ("value", "hex") if a in e}})
                 continue
@@ -818,8 +832,8 @@ class Gen:
                 result["stop"] = True
             jumped = str(result.get("fields", {}).get(HANDLE, "0")) != "0"
             out.append({"_cmd": text, "_name": e.get("name") or e.get("file"),
-                        "_op": e["op"], "arg_fields": self.items_of(e),
-                        "result": result})
+                        "_op": e["op"], "_from": asked[-1] if asked else None,
+                        "arg_fields": self.items_of(e), "result": result})
         return out
 
     def play(self, wit, until=None, closed=None):
@@ -1229,7 +1243,8 @@ class Gen:
             return None
         cov = dg["cov"]
         wit.results = [{**x["result"], "_cmd": x["_cmd"], "_name": x["_name"],
-                        **({"_op": x["_op"]} if x["_op"] != "call" else {})}
+                        **({"_op": x["_op"]} if x["_op"] != "call" else {}),
+                        **({"_from": x["_from"]} if x.get("_from") else {})}
                        for x in dg["externals"]]
         if wit.key() in self.seen_keys:
             return None

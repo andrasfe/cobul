@@ -1,0 +1,160 @@
+"""direct.py and reach.py: the search on whole runs, and what no input
+reaches.
+
+programs/TABFILL.cbl fills a table from one file, record after record,
+and looks each record of a second file up in it.  Its branches need a
+record in the first file, a second file with a record of the same key,
+and a kind and a limit in the element that was found: values that are
+in the n-th record that was read, not in anything the decision names.
+
+programs/ONEREAD.cbl takes all its input through one routine with one
+READ, as a program does whose reads and calls a test harness has put
+behind one stream of records.
+
+CardDemo's CBTRN01C reads six files (one in order, five by key) and has
+one outcome that no input takes; COSGN00C is a CICS program.
+"""
+import json
+import sys
+
+import pytest
+
+from common import CARDDEMO_DIR, REPO, carddemo_includes, own_program
+
+sys.path.insert(0, str(REPO / "cobul"))
+
+import witgen                        # noqa: E402
+
+
+def search(tmp_path_factory, name, source, includes=(), method="direct",
+           seconds=120, more=()):
+    out = tmp_path_factory.mktemp(name) / "out"
+    args = ["--source", str(source), "--out", str(out), "--method", method,
+            "--seconds", str(seconds), "--solvers", "0", "--threads", "2",
+            *more]
+    for i in includes:
+        args += ["-I", str(i)]
+    assert witgen.main(args) == 0
+    return out, json.loads((out / "report.txt.json").read_text())
+
+
+def witnesses(out):
+    return [json.loads(x) for x in
+            (out / "witnesses.jsonl").read_text().splitlines()]
+
+
+@pytest.fixture(scope="module")
+def tabfill(tmp_path_factory):
+    return search(tmp_path_factory, "tabfill", own_program("TABFILL"))
+
+
+def test_a_table_filled_from_a_file_is_covered(tabfill):
+    _, summary = tabfill
+    assert summary["outcomes_possible"] == 22
+    assert summary["outcomes_covered"] == 22
+    assert summary["stats"]["real_mismatch"] == 0
+
+
+def test_an_element_is_traced_to_the_record_that_filled_it(tabfill):
+    out, _ = tabfill
+    # a witness made for a test of an element of the table has the value
+    # in what a READ of the first file gave back
+    made = [w for w in witnesses(out) if "TE-KIND(1) = 'B'" in w["origin"]]
+    assert made
+    reads = [r for r in made[0]["results"]
+             if r.get("_cmd", "").split(":")[1].startswith("KEY-FILE READ")]
+    assert any("42" in json.dumps(r.get("fields", {})) for r in reads)
+
+
+def test_the_same_witnesses_every_time(tabfill, tmp_path_factory):
+    out, _ = tabfill
+    again, _ = search(tmp_path_factory, "tabfill2", own_program("TABFILL"))
+    assert [(w["entry"], w["results"]) for w in witnesses(out)] == \
+        [(w["entry"], w["results"]) for w in witnesses(again)]
+
+
+def test_what_is_left_is_said_with_its_reason(tabfill):
+    out, _ = tabfill
+    # nothing is left here: the file is there and empty
+    assert (out / "blocked.jsonl").read_text() == ""
+
+
+@pytest.fixture(scope="module")
+def oneread(tmp_path_factory):
+    return search(tmp_path_factory, "oneread", own_program("ONEREAD"))
+
+
+def test_one_routine_that_reads_for_all(oneread):
+    """programs/ONEREAD.cbl: every record comes through one paragraph with
+    one READ.  What an item holds is in the record that was read when the
+    routine was performed from the place the item was filled after, and
+    not in the last one read; and when a first record makes the program
+    read one more, what the later reads were given stays with them."""
+    out, summary = oneread
+    assert summary["outcomes_possible"] == 14
+    assert summary["outcomes_covered"] == 14
+    # the head is in the first record though three are read before it
+    # is tested
+    made = [w for w in witnesses(out) if "HEAD-NUM" in w["origin"]]
+    assert made
+    reads = [r for r in made[-1]["results"] if " READ" in r.get("_cmd", "")]
+    assert reads[0].get("fields"), reads
+    # both sides of the last test, which needs a record put before
+    # the others and two that keep their places
+    reached = {tuple(x) for w in witnesses(out) for x in w["outcomes"]}
+    assert len(reached) == 14
+
+
+@pytest.fixture(scope="module")
+def cbtrn01c(tmp_path_factory):
+    return search(tmp_path_factory, "cbtrn01c",
+                  CARDDEMO_DIR / "cbl" / "CBTRN01C.cbl", carddemo_includes())
+
+
+def test_files_read_in_order_and_by_key(cbtrn01c):
+    _, summary = cbtrn01c
+    assert summary["outcomes_possible"] == 72
+    assert summary["outcomes_covered"] == 71
+    # the one that is left is shown to be taken by no input
+    assert summary["outcomes_impossible"] == 1
+
+
+def test_nothing_called_unreachable_is_reached(cbtrn01c):
+    out, _ = cbtrn01c
+    reached = {tuple(x) for w in witnesses(out) for x in w["outcomes"]}
+    never = [json.loads(x) for x in
+             (out / "not_reached.jsonl").read_text().splitlines()]
+    assert all(x["unreachable"] for x in never if x["impossible"])
+    assert not {(x["decision"], x["outcome"]) for x in never} & reached
+    assert "WRONG" not in (out / "logs" / "witgen.log").read_text()
+
+
+def test_a_cics_program(tmp_path_factory):
+    _, summary = search(tmp_path_factory, "cosgn00c",
+                        CARDDEMO_DIR / "cbl" / "COSGN00C.cbl",
+                        carddemo_includes())
+    assert summary["outcomes_covered"] == summary["outcomes_possible"] == 20
+
+
+def test_both_stops_when_nothing_is_left(tmp_path_factory):
+    out, summary = search(tmp_path_factory, "cbtrn03c",
+                          CARDDEMO_DIR / "cbl" / "CBTRN03C.cbl",
+                          carddemo_includes(), method="both", seconds=150)
+    assert summary["outcomes_covered"] == 91
+    assert summary["outcomes_covered"] + summary["outcomes_impossible"] \
+        == summary["outcomes_possible"] == 92
+    log = (out / "logs" / "witgen.log").read_text()
+    assert "the paragraph search goes on from" not in log
+
+
+def test_both_goes_on_with_the_first_search(tmp_path_factory):
+    out, summary = search(tmp_path_factory, "coadm01c",
+                          CARDDEMO_DIR / "cbl" / "COADM01C.cbl",
+                          carddemo_includes(), method="both", seconds=40)
+    log = (out / "logs" / "witgen.log").read_text()
+    # what is left is said with what stops it, and the other search
+    # takes over the witnesses
+    assert "outcomes left open; what stops the nearest run" in log
+    assert "the paragraph search goes on from" in log
+    assert (out / "blocked.jsonl").read_text().count("\n") >= 1
+    assert summary["outcomes_covered"] >= 34

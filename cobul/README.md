@@ -1018,8 +1018,38 @@ search, which goes on from all witnesses found (`COCRDLIC`: 224 of 228,
 At its end the search says what stops the nearest run from each outcome
 left open, by kind, and writes `blocked.jsonl` (`blockers`).
 
-Not done: an item copied into a table element chosen at run time (a table
-filled from a file) is not traced back.
+- **A table filled record after record** (`spreads`). `MOVE REC TO
+  ENTRY (N)` with a subscript that is not a literal: the n-th element is
+  traced to the n-th time its source was filled, so a test of `KIND (3)`
+  changes the third record that was read.
+- **Results put back where they belong** (`realign`). A witness's results
+  are taken in order: the k-th thing a run asks gets the k-th. A change
+  that makes the run ask one thing more early on (one more record of the
+  first file) moves everything asked later one place on, and nothing of
+  what was prepared for later would be given. After each run the calls it
+  made are compared with the calls its results were recorded for; where
+  they differ and it matters, the results are put to their calls and the
+  run is made again (2 to 15 in 100 runs of CardDemo's batch programs).
+
+- **A routine that reads for whoever performs it** (`_from`, `feed`). One
+  paragraph with one `READ` (or one `CALL`), performed from many places,
+  each of which takes what it needs from the record: all of a program's
+  input may come that way (a common I/O paragraph; a test harness that
+  puts every read and call behind one stream of records). A read is then
+  told by the line its routine was performed from, as well as by its own.
+  A copy is taken to come from the statement that read, called or
+  performed just before it in its paragraph, so an item filled after the
+  first `PERFORM` of the routine is traced to that read though others
+  came since; and results are put back by the same name.
+- **The runs are found by how each decision last went** (`went`, `near`),
+  not by going through all of them for every outcome that is left: with
+  thousands of outcomes that was most of the time.
+
+Tests: `tests/test_direct.py` (`programs/TABFILL.cbl`: a table filled from
+one file and looked up for each record of another; `programs/ONEREAD.cbl`:
+all input through one routine with one READ, 14 of 14 where the first
+search has 12; `CBTRN01C`, `COSGN00C`, `CBTRN03C` and `COADM01C` with
+`--method both`).
 
 ### What no input reaches (`reach.py`)
 

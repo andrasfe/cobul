@@ -93,7 +93,11 @@ What it does, in order:
    Inputs are the records the program is called with, **and what its file
    reads, `CALL`s and CICS commands give back**: the record of the last
    `READ` before the decision, a file status, a screen field. An item that
-   was copied (`MOVE`, `READ ... INTO`) is traced back to where it came from.
+   was copied (`MOVE`, `READ ... INTO`) is traced back to where it came from,
+   and an element of a table that is filled record after record to the
+   record that filled it. When a change makes the program read one thing
+   more (one more record), what was prepared for its later reads is put
+   back on those reads.
 3. **For a branch nobody has taken, look ahead in the code.** The compiler
    writes down the program's statements. From that list the search sees
    which decisions stand in front of the branch, and which earlier checks
@@ -116,14 +120,11 @@ Measured on the Medicare ESRD pricer that CMS publishes (21 programs):
 
 Limits for now:
 
-- **Tables filled from files.** A record that is read and then moved into
-  a table element chosen at run time (`MOVE REC TO ENTRY(IDX)`) is not yet
-  traced back to the read.
 - **What is left, and why.** The log ends with a count of the open branches
   by the kind of thing that stops the nearest run (an input no tried value
   suited, a table element, a computed value, a switch other decisions set),
   and `blocked.jsonl` in the output folder has one line for each.
-- **Not the default**, and it has no tests of its own yet.
+- **Not the default** yet.
 - **"Unreachable" means: by no input, from a fresh start, with every
   subscript inside its table.** On the 21 CardDemo programs every branch the
   check calls unreachable is one the exact solver calls unreachable too, and
