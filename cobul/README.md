@@ -1043,7 +1043,7 @@ writing and replaying tapes).
 ## Tests
 
 ```
-cd cobul/tests && pytest -q        # about a quarter of an hour, 1219 tests
+cd cobul/tests && pytest -q        # about a quarter of an hour, 1243 tests
 python3 memcheck.py                # macOS: the runtime under Guard Malloc
 python3 bench.py                   # speed
 ```

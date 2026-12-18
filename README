@@ -1,4 +1,13 @@
 
+This source tree is cobul, a fork of GnuCOBOL 3.2.0.
+What the fork adds, how to build it (cobul/build.sh) and how to use it
+is in README.md.
+
+What follows is GnuCOBOL 3.2.0's own README, unchanged.  Its build
+instructions are for stock GnuCOBOL, not for cobul.
+
+------------------------------------------------------------------------
+
 		                 GnuCOBOL
 		https://www.gnu.org/software/gnucobol/
 		https://sourceforge.net/projects/gnucobol
