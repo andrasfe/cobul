@@ -77,7 +77,9 @@ if [ "$os" = macos ]; then
 else
     libvar=LD_LIBRARY_PATH
 fi
-# the flags as they were made, with the place left open
+# the flags as they were made, with the place left open.  (cobc takes
+# no value from the environment that begins with a space: the run path
+# comes first in COB_LDFLAGS below for that reason.)
 cflags=$(printf '%s' "$real_cflags" | sed "s|$made_for|@HERE@|g")
 ldflags=$(printf '%s' "$real_ldflags" | sed "s|-Wl,-rpath,$made_for/lib||; s|$made_for|@HERE@|g")
 for tool in cobc cobcrun; do
@@ -93,7 +95,7 @@ subst() { printf '%s' "\$1" | sed "s|@HERE@|\$here|g"; }
 : "\${COB_CONFIG_DIR:=\$here/share/gnucobol/config}"
 : "\${COB_COPY_DIR:=\$here/share/gnucobol/copy}"
 : "\${COB_CFLAGS:=\$(subst '$cflags')}"
-: "\${COB_LDFLAGS:=\$(subst '$ldflags') -Wl,-rpath,\$here/lib}"
+: "\${COB_LDFLAGS:=-Wl,-rpath,\$here/lib \$(subst '$ldflags')}"
 : "\${COB_LIBS:=-L\$here/lib -lcob}"
 $libvar="\$here/lib\${$libvar:+:\$$libvar}"
 export COB_CONFIG_DIR COB_COPY_DIR COB_CFLAGS COB_LDFLAGS COB_LIBS $libvar
