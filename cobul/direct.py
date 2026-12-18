@@ -76,8 +76,16 @@ class Static:
     """What the code says without being run: which decision encloses
     which, and which items the statements under a decision write."""
 
-    def __init__(self, code, table):
+    def __init__(self, code, table, files=()):
         self.t = table
+        self.files = {f["name"]: f for f in files or ()}
+        self.status = {}        # file -> (record, from, to) of its status item
+        for f in self.files.values():
+            r = self.exact(f.get("status"))
+            if r is not None:
+                self.status[f["name"]] = r[:3]
+        self.copies = []        # (record, from, to) <- (record, from, size, item)
+        self.hangs = set()      # decisions that hang on a statement (AT END ...)
         self.parent = {}        # decision -> (decision, outcome) around it
         self.label_of = {}      # decision -> label of its paragraph
         self.fields_of = {}     # decision -> ids of the items it tests
@@ -94,6 +102,22 @@ class Static:
         self.leaves = {}        # label -> [(place, arm with a GO TO or an end)]
         self._n = 0
         self._range_w = {}
+        # places inside a statement (the end of an EVALUATE): a GO TO
+        # there leaves nothing
+        self.local = set()
+
+        def inner(x):
+            if isinstance(x, list):
+                for y in x:
+                    inner(y)
+            elif isinstance(x, dict):
+                if "label" in x:
+                    self.local.add(x["label"])
+                for v in x.values():
+                    inner(v)
+        for x in code:
+            if "stmt" in x:
+                inner(x)
         cur = None
         for x in code:
             if "label" in x:
@@ -102,10 +126,90 @@ class Static:
                 self.label_w.setdefault(cur, set())
                 self.label_p.setdefault(cur, set())
             elif "stmt" in x and cur is not None:
-                for b in x.get("body", []):
-                    self.node(b, [], cur, None)
+                self.statement(x, [], cur, None)
 
     # ..................................................... the walk
+
+    def exact(self, operand):
+        """(record, from, to, item) of an operand that is a whole item
+        outside any table; else None"""
+        if not isinstance(operand, dict) or "f" not in operand \
+                or "subs" in operand or "off" in operand:
+            return None
+        f = self.t.fields[operand["f"]]
+        x = root = f
+        while x is not None:
+            if "occurs" in x:
+                return None
+            root = x
+            x = self.t.fields[x["parent"]] if x["parent"] is not None else None
+        return root["id"], f["offset"], f["offset"] + f["size"], f
+
+    def ends(self, items):
+        """Where statements always jump to at their end: a place inside
+        the statement they are in, or True for elsewhere; None: they go
+        on."""
+        last = items[-1] if items else None
+        if isinstance(last, dict) and "stmt" in last:
+            last = (last.get("body") or [None])[-1]
+        if not isinstance(last, dict):
+            return None
+        if "leave" in last:
+            return True
+        if "goto" in last and "on" not in last and "depending" not in last:
+            to = last["goto"] if isinstance(last["goto"], list) \
+                else [last["goto"]]
+            if len(to) == 1:
+                return to[0] if to[0] in self.local else True
+        return None
+
+    def statement(self, x, stack, label, search):
+        """A statement and what hangs on it: the status and the record
+        of a file statement, INTO, and the statements after AT END,
+        INVALID KEY, ON EXCEPTION ... with the decision that is."""
+        # the parts in order.  After a part that is a decision with one
+        # side that always jumps (a WHEN of an EVALUATE jumps to its end)
+        # what follows is under the other side, as far as the place it
+        # jumps to; all the way when it leaves the statement.
+        cur, pushed = list(stack), []
+        for b in x.get("body", []):
+            if not isinstance(b, dict):
+                continue
+            if "label" in b and "stmt" not in b:
+                gone = {arm for to, arm in pushed if to == b["label"]}
+                pushed = [(to, arm) for to, arm in pushed if arm not in gone]
+                cur = [arm for arm in cur if arm not in gone]
+                continue
+            self.node(b, cur, label, search)
+            d = b.get("id") if "if" in b else None
+            if isinstance(d, int) and d >= 0:
+                yes, no = self.ends(b.get("then")), self.ends(b.get("else"))
+                if (yes is None) != (no is None):
+                    arm = (d, yes is None)
+                    pushed.append((yes if no is None else no, arm))
+                    cur = cur + [arm]
+        f = self.files.get(x["file"]) if x.get("file") else None
+        if f is not None:
+            self.wrote(f.get("status"), stack, label)
+            for i in f.get("records", ()):
+                self.wrote({"f": i}, stack, label)
+        for mv in x.get("into") or []:
+            self.node(mv, stack, label, search)
+            for o in (mv.get("to") or []) if f is not None else []:
+                dst = self.exact(o)
+                for i in f.get("records", ()) if dst else ():
+                    self.copies.append((*dst[:3], i, 0,
+                                        self.t.fields[i]["size"], None,
+                                        dst[3]["id"]))
+        d = x.get("id")
+        if isinstance(d, int) and d >= 0:
+            self.decision(d, None, stack, label)
+            self.hangs.add(d)
+            self.body(x.get("on"), stack + [(d, True)], label, search)
+            self.body(x.get("not_on"), stack + [(d, False)], label, search)
+        else:
+            self.body(x.get("on"), stack, label, search)
+            self.body(x.get("not_on"), stack, label, search)
 
     def ranges(self, operand):
         """Byte range (record, from, to) of an operand that is an item;
@@ -161,11 +265,13 @@ class Static:
     def body(self, items, stack, label, search):
         for x in items or []:
             if isinstance(x, dict) and "stmt" in x:
-                for b in x.get("body", []):
-                    self.node(b, stack, label, search)
+                self.statement(x, stack, label, search)
 
     def node(self, b, stack, label, search):
         if not isinstance(b, dict):
+            return
+        if "stmt" in b:
+            self.statement(b, stack, label, search)
             return
         if "if" in b:
             d = b.get("id", -1)
@@ -215,13 +321,22 @@ class Static:
                     (inner[-1] if inner else None, label))
             self.body(b.get("body"), inner, label, search)
         elif "goto" in b:
-            for to in b["goto"] if isinstance(b["goto"], list) else [b["goto"]]:
+            out = [to for to in (b["goto"] if isinstance(b["goto"], list)
+                                 else [b["goto"]]) if to not in self.local]
+            for to in out:
                 self.sites.setdefault(to, []).append(
                     (stack[-1] if stack else None, label))
-            self.leaving(stack, label)
+            if out:
+                self.leaving(stack, label)
         elif b.get("op") in ("move", "compute", "arith"):
             reads = self.items_in(b.get("from"), set())
+            src = self.exact(b.get("from")) if b["op"] == "move" else None
             for o in b.get("to") or []:
+                dst = self.exact(o)
+                if src and dst:
+                    self.copies.append((*dst[:3], src[0], src[1],
+                                        src[2] - src[1], src[3]["id"],
+                                        dst[3]["id"]))
                 self.wrote(o, stack, label)
                 r = self.ranges(o)
                 if r is not None:
@@ -233,6 +348,8 @@ class Static:
             for a in b.get("args") or []:
                 if isinstance(a, dict) and a.get("by") == "reference":
                     self.wrote(a.get("v"), stack, label)
+            self.body(b.get("on"), stack, label, search)
+            self.body(b.get("not_on"), stack, label, search)
         elif "leave" in b:
             self.leaving(stack, label)
             return
@@ -299,6 +416,45 @@ class Static:
             layer = nxt
         return sorted((s, f) for f, s in seen.items() if s > 0)
 
+    def bytewise(self, sfid, dfid):
+        """Does a MOVE between these items copy the bytes as they are?"""
+        if sfid is None:
+            return True
+        a, b = self.t.fields[sfid], self.t.fields[dfid]
+        if a["type"] != "numeric" and b["type"] != "numeric":
+            return True
+        return all(a.get(k) == b.get(k) for k in
+                   ("type", "size", "scale", "usage", "signed", "digits"))
+
+    def origins(self, root, lo, n, depth=3):
+        """What some bytes may be a copy of, by the MOVEs and READ ...
+        INTOs of the program, nearest first: [(record, from, size, item)].
+        item: the one the whole of it is, when the MOVE converts; else
+        None, and the bytes are the same."""
+        out, seen, layer = [], {(root, lo, n)}, [(root, lo, n)]
+        for _ in range(depth):
+            nxt = []
+            for r, a, k in layer:
+                for dr, d0, d1, sr, s0, size, sfid, dfid in self.copies:
+                    if dr != r or a < d0 or a + k > d1:
+                        continue
+                    if self.bytewise(sfid, dfid):
+                        if a - d0 + k > size:
+                            continue
+                        new, item = (sr, s0 + a - d0, k), None
+                    elif a == d0 and a + k == d1:
+                        new, item = (sr, s0, size), sfid
+                    else:
+                        continue
+                    if new not in seen:
+                        seen.add(new)
+                        nxt.append(new)
+                        out.append((*new, item))
+            layer = nxt
+            if not layer:
+                break
+        return out
+
     def looked_up(self, d):
         """Does a decision test something that depends on which element
         a SEARCH found?"""
@@ -360,13 +516,45 @@ class Static:
 
 
 class Node:
-    """A run that is known: its inputs and its decisions in order."""
-    __slots__ = ("wit", "trail", "events")
+    """A run that is known: its inputs, its decisions in order, what
+    it asked of the outside (externals: as witgen's externals_of has
+    them) and how many of those came before each decision."""
+    __slots__ = ("wit", "trail", "events", "ext", "externals", "lines")
 
-    def __init__(self, wit, events):
+    def __init__(self, wit, events, ext=None, externals=None, lines=None):
         self.wit = wit
         self.events = events
         self.trail = [(e["id"], e["outcome"]) for e in events]
+        self.ext = ext or [0] * len(events)
+        self.externals = externals or []
+        self.lines = lines or []        # line of each external
+
+
+class Src:
+    """Where a run's input has the bytes of an item.
+
+    entry: in a record the program is started with (item, size, off).
+    res: in what the k-th thing it asked of the outside gave back;
+    pieces: (item, offset in it, offset in these bytes, length, size of
+    the item).  status: the status of the k-th, a file statement.
+    n: how many bytes; f: the item a value is made into bytes for."""
+    __slots__ = ("kind", "n", "f", "item", "size", "off", "k", "pieces",
+                 "node")
+
+    def __init__(self, kind, n, f, item=None, size=0, off=0, k=None,
+                 pieces=(), node=None):
+        self.kind, self.n, self.f = kind, n, f
+        self.item, self.size, self.off = item, size, off
+        self.k, self.pieces, self.node = k, tuple(pieces), node
+
+    def key(self):
+        return (self.kind, self.item, self.off, self.n, self.k, self.pieces)
+
+    def __eq__(self, other):
+        return isinstance(other, Src) and self.key() == other.key()
+
+    def __hash__(self):
+        return hash(self.key())
 
 
 class Direct:
@@ -374,7 +562,8 @@ class Direct:
         self.g, self.t = g, g.table
         code = json.loads((Path(g.cwd) / f"{g.program}.cobul.code.json")
                           .read_text())
-        self.static = Static(code["code"], self.t)
+        self.static = Static(code["code"], self.t, code.get("files"))
+        self.places = {}            # name of an item -> where it is
         # records the program is called with that the driver holds: their
         # bytes are inputs as they stand
         self.params = {}
@@ -436,20 +625,127 @@ class Direct:
                 k += 1
         return f, chain[0], off
 
-    def source(self, name):
-        """Where the run's input has the bytes of this item:
-        (entry item, its size, offset, size, field), or None."""
+    def source(self, name, node=None, at=None):
+        """Where the run's input has the bytes of this item (a Src), or
+        None.  In a record the program is started with; or, in the run
+        `node` before its decision number `at`: in what a READ, a CALL
+        or a command gave back, or in the status of a file statement.
+        The item itself, or what the program's MOVEs say it is a copy
+        of."""
         loc = self.locate(name)
         if loc is None:
             return None
         f, root, off = loc
         if root["id"] in self.params:
             item, size = self.params[root["id"]]
-            return item, size, off, f["size"], f
+            return Src("entry", f["size"], f, item=item, size=size, off=off)
         if f["id"] in self.g.bufmap and "(" not in name:
             boff, bsize = self.g.bufmap[f["id"]]
-            return self.g.buffer, self.g.bufsize, boff, bsize, f
+            return Src("entry", bsize, f, item=self.g.buffer,
+                       size=self.g.bufsize, off=boff)
+        here = (root["id"], off, f["size"], None)
+        for r, lo, n, fid in (here, *self.static.origins(*here[:3])):
+            enc = self.t.fields[fid] if fid is not None else f
+            if r in self.params:
+                item, size = self.params[r]
+                return Src("entry", n, enc, item=item, size=size, off=lo)
+            if node is not None and node.externals:
+                src = self.outside(r, lo, n, enc, node, at)
+                if src is not None:
+                    return src
         return None
+
+    def place_of(self, name):
+        """[(record, offset, size, item)] of the plain items under an
+        item that something outside can fill"""
+        if name not in self.places:
+            out = []
+            f = self.t.field(name) if name else None
+            for x in ([] if f is None else [f] if f["type"] != "group"
+                      else self.t.elementary(f["id"])):
+                if self.t.dims(x):
+                    continue
+                root = x
+                while root["parent"] is not None:
+                    root = self.t.fields[root["parent"]]
+                out.append((root["id"], x["offset"], x["size"], x))
+            self.places[name] = out
+        return self.places[name]
+
+    def outside(self, r, lo, n, enc, node, at):
+        """The bytes (record, from, size) as what the run got from
+        outside before its decision `at`: the last time something that
+        fills them was asked."""
+        upto = len(node.externals) if at is None else node.ext[at]
+        for name, st in self.static.status.items():
+            if st == (r, lo, lo + n):
+                for k in range(upto - 1, -1, -1):
+                    x = node.externals[k]
+                    if x["_op"] == "file" and x["_name"] == name:
+                        return Src("status", n, enc, k=k, node=node)
+                return None
+        for k in range(upto - 1, -1, -1):
+            pieces = []
+            for iname in node.externals[k].get("arg_fields") or ():
+                for pr, po, pn, pf in self.place_of(iname):
+                    a, b = max(po, lo), min(po + pn, lo + n)
+                    if pr == r and a < b:
+                        pieces.append((pf["id"], a - po, a - lo, b - a, pn))
+            if pieces:
+                return Src("res", n, enc, k=k, pieces=pieces, node=node)
+        return None
+
+    @staticmethod
+    def padded(w, externals, k):
+        """A copy of a witness that has a result for everything up to
+        the k-th thing asked of the outside"""
+        w2 = w.clone()
+        while len(w2.results) <= k:
+            x = externals[len(w2.results)] if len(w2.results) < len(externals) \
+                else {}
+            w2.results.append({} if not x else {
+                "_cmd": x["_cmd"], **({"_op": x["_op"]}
+                                      if x["_op"] != "call" else {})})
+        return w2
+
+    def with_result(self, w, node, k, r):
+        """A witness in which the k-th thing asked gives r as well"""
+        w2 = self.padded(w, node.externals, k)
+        old = dict(w2.results[k])
+        new = {**old, **r}
+        if "value" in r:
+            new.pop("hex", None)
+        if "fields" in r:
+            new["fields"] = {**old.get("fields", {}), **r["fields"]}
+        w2.results[k] = new
+        return w2
+
+    def given(self, w, node, k, fid, size):
+        """The bytes a result gives an item, as far as the witness or
+        the run says; zeros otherwise"""
+        for results in (w.results, [x.get("result", {})
+                                    for x in node.externals]):
+            if k < len(results):
+                v = (results[k].get("fields") or {}).get(f"#{fid}")
+                if isinstance(v, dict) and "hex" in v:
+                    return bytes.fromhex(v["hex"]).ljust(size, b"\0")[:size]
+                if isinstance(v, str) and len(v) == size:
+                    return v.encode("latin-1", "replace")
+        return b"\0" * size
+
+    def bytes_of(self, w, src):
+        """What the input has there now"""
+        if src.kind == "entry":
+            return bytes(self.record(w, src.item, src.size)
+                         [src.off:src.off + src.n])
+        if src.kind == "status":
+            r = w.results[src.k] if src.k < len(w.results) else {}
+            return str(r.get("status") or src.node.externals[src.k]
+                       .get("result", {}).get("status") or "00").encode()
+        out = bytearray(src.n)
+        for fid, fo, do, ln, size in src.pieces:
+            out[do:do + ln] = self.given(w, src.node, src.k, fid, size)[fo:fo + ln]
+        return bytes(out)
 
     def encode(self, f, text):
         """The bytes the item holds after MOVE text TO it; None when
@@ -481,11 +777,27 @@ class Direct:
         return bytearray(v.encode("latin-1").ljust(size, b" ")[:size])
 
     def with_bytes(self, w, src, data):
-        item, size, off, n, _ = src
-        rec = self.record(w, item, size)
-        rec[off:off + n] = data[:n].ljust(n, b" ")
-        w2 = w.clone()
-        w2.entry[item] = rec.decode("latin-1")
+        n = src.n
+        data = bytes(data[:n]).ljust(n, b" ")
+        if src.kind == "entry":
+            rec = self.record(w, src.item, src.size)
+            rec[src.off:src.off + n] = data
+            w2 = w.clone()
+            w2.entry[src.item] = rec.decode("latin-1")
+            return w2
+        node, k = src.node, src.k
+        if src.kind == "status":
+            return self.with_result(w, node, k,
+                                    {"status": data.decode("latin-1")})
+        w2 = w
+        for fid, fo, do, ln, size in src.pieces:
+            new = data[do:do + ln]
+            if ln != size:
+                # part of an item: the rest of it as it is
+                cur = self.given(w2, node, k, fid, size)
+                new = cur[:fo] + new + cur[fo + ln:]
+            w2 = self.g.apply_source(w2, ("res", k, fid), "hex", new.hex(),
+                                     node.externals)
         return w2
 
     # ------------------------------------------------------ changes
@@ -552,9 +864,9 @@ class Direct:
                             if v not in alike and len(alike) < KNOWN:
                                 alike.append(v)
 
-    def changes(self, w, e, pinned=()):
-        """Witnesses like w in which a decision may go the other way:
-        (witness, what was done, the item changed, rank).
+    def changes(self, node, at, pinned=()):
+        """Witnesses like a run's in which its decision number `at` may
+        go the other way: (witness, what was done, the item changed, rank).
 
         A condition of several parts over one item (IF X = ZERO OR X NOT
         NUMERIC) goes the other way only for a value that suits all of
@@ -563,8 +875,22 @@ class Direct:
         is compared with elsewhere, and with the plain fills; which of
         them takes the branch the run tells.  Rank 0: a value the program
         itself compares the item with; 1: one next to such a value; 2: a
-        fill.  Items in `pinned` are left as they are."""
+        fill.  Items in `pinned` are left as they are.
+
+        A decision that hangs on a statement (AT END, INVALID KEY, ON
+        EXCEPTION) has no items: the statement is given each other
+        result.  So is a file statement whose status the decision
+        tests."""
+        w, e = node.wit, node.events[at]
         per = {}                    # item -> (source, [(rank, kind, value)])
+        results = []                # (k, result) of things asked of the outside
+        k = node.ext[at] - 1
+        if not e.get("parts") and 0 <= k < len(node.externals) \
+                and "@result" not in pinned \
+                and node.lines[k] == e.get("at", {}).get("line"):
+            x = node.externals[k]
+            results += [(k, r) for r in self.g.results_to_try(
+                x["_cmd"], x.get("arg_fields") or [])]
         for part in e.get("parts", []):
             op = part["op"]
             for side, other in (("left", "right"), ("right", "left")):
@@ -572,9 +898,14 @@ class Direct:
                 if not name or name in pinned:
                     continue
                 if name not in per:
-                    src = self.source(name)
+                    src = self.source(name, node, at)
                     if src is None:
                         self.stats["no_source"] += 1
+                    elif src.kind == "status":
+                        x = node.externals[src.k]
+                        results += [(src.k, r) for r in self.g.results_to_try(
+                            x["_cmd"], x.get("arg_fields") or [])
+                            if set(r) == {"status"}]
                     per[name] = (src, [])
                 src, vals = per[name]
                 if src is None:
@@ -583,17 +914,22 @@ class Direct:
                 exact = part.get(other)
                 # first what flips this part, then what keeps it
                 for result in (part["result"], not part["result"]):
-                    for kind, v in self.values(rel, result, exact, src[4]):
+                    for kind, v in self.values(rel, result, exact, src.f):
                         rank = 0 if kind == "value" and (
                             v == exact or as_number(v) is not None
                             and as_number(v) == as_number(exact)) else 1
                         if not any(x[1:] == (kind, v) for x in vals):
                             vals.append((rank, kind, v))
         out = []
+        for k, r in results:
+            what = list(r.get("fields", r).items())[-1]
+            out.append((self.with_result(w, node, k, r),
+                        f"{node.externals[k]['_cmd'].split('(')[0].strip()} "
+                        f"({what[0]} {what[1]!r})", "@result", 0))
         for name, (src, vals) in per.items():
             if src is None:
                 continue
-            f = src[4]
+            f = src.f
             base = name.partition("(")[0]
             for v in self.known.get(base, ()):
                 if not any(x[1:] == ("value", v) for x in vals):
@@ -619,6 +955,21 @@ class Direct:
 
     # ------------------------------------------------- known runs
 
+    def as_node(self, w, events, externals=None):
+        """A run as a node, from all its events"""
+        g = self.g
+        decisions, ext, lines = [], [], []
+        for e in events:
+            if e.get("ev") == "external" and g.is_outbound(e):
+                lines.append(e.get("at", {}).get("line"))
+            elif e.get("ev") == "decision" and e.get("prog") == g.program:
+                decisions.append(e)
+                ext.append(len(lines))
+        if externals is None:
+            externals = g.externals_of(w, events)
+        self.learn(decisions)
+        return Node(w, decisions, ext, externals, lines)
+
     def node_of(self, w):
         """A witness as a node: its decisions from its trace."""
         g = self.g
@@ -627,32 +978,26 @@ class Direct:
             events = [json.loads(x) for x in trace.read_text().splitlines()]
         except OSError:
             events = []
-        events = [e for e in events if e.get("ev") == "decision"
-                  and e.get("prog") == g.program]
-        self.learn(events)
-        return Node(w, events)
+        return self.as_node(w, events)
 
     def played(self, w):
         """Any inputs as a node: run once more, to see what is compared."""
         _, r = self.g.play(w, closed=set())
         if r.end is None:
             return None
-        events = [e for e in r.events if e.get("ev") == "decision"
-                  and e.get("prog") == self.g.program]
-        self.learn(events)
-        return Node(w, events)
+        return self.as_node(w, r.events, r.externals)
 
     def expand(self, node):
         """Every change this run suggests goes on the list."""
         g, w = self.g, node.wit
         seen = {}
-        for e in node.events:
+        for i, e in enumerate(node.events):
             k = seen.get(e["id"], 0)
             seen[e["id"]] = k + 1
             if k >= OCCURRENCES:
                 continue
             target = (e["id"], not e["outcome"])
-            for w2, how, _, _ in self.changes(w, e):
+            for w2, how, _, _ in self.changes(node, i):
                 key = w2.key()
                 if key in self.tried:
                     continue
@@ -824,10 +1169,7 @@ class Direct:
         dg = g.digest(r, closed=set())
         if g.shows_new(dg) and g.consider(w, dg, why, how="direct") is not None:
             self.stats["kept"] += 1
-        events = [e for e in r.events if e.get("ev") == "decision"
-                  and e.get("prog") == g.program]
-        self.learn(events)
-        return Node(w, events), dg
+        return self.as_node(w, r.events, r.externals), dg
 
     def many(self, cands, want, why):
         """Runs of several changes at once; the first that takes the
@@ -857,8 +1199,8 @@ class Direct:
 
     def number_in(self, w, src):
         """The number an input item holds now, as far as it is one"""
-        item, size, off, n, f = src
-        raw = bytes(self.record(w, item, size)[off:off + n])
+        f = src.f
+        raw = self.bytes_of(w, src)
         text = raw.decode("latin-1").replace("\0", "0").strip() or "0"
         if not text.isdigit():
             return None
@@ -866,7 +1208,7 @@ class Direct:
         return int(text) / (10 ** scale) if scale else int(text)
 
     def with_number(self, w, src, v):
-        f = src[4]
+        f = src.f
         scale = max(int(f.get("scale") or 0), 0)
         if v < 0 and not f.get("signed"):
             return None
@@ -915,7 +1257,7 @@ class Direct:
                 for x in parts:
                     if self.t.dims(x):
                         continue
-                    src = self.source(x["name"])
+                    src = self.source(x["name"], node, at)
                     if src is not None and src not in inputs:
                         inputs.append(src)
             cur, gap = node, g0
@@ -923,7 +1265,7 @@ class Direct:
                 v = self.number_in(cur.wit, src)
                 if v is None:
                     continue
-                f = src[4]
+                f = src.f
                 unit = 10.0 ** -max(int(f.get("scale") or 0), 0)
                 whole = max(int(f.get("digits") or f["size"])
                             - max(int(f.get("scale") or 0), 0), 1)
@@ -984,9 +1326,9 @@ class Direct:
                     if not name or not key or "(" not in key or "(" in name:
                         continue
                     base = key.partition("(")[0]
-                    src = self.source(name)
+                    src = self.source(name, node, at)
                     if src is None or (name, base) in seen \
-                            or self.source(key) is not None:
+                            or self.source(key, node, at) is not None:
                         continue
                     seen.add((name, base))
                     vals = self.column(base)
@@ -1013,10 +1355,10 @@ class Direct:
                 if not name or name in pinned or name in seen:
                     continue
                 seen.add(name)
-                src = self.source(name)
-                if src is None:
+                src = self.source(name, node, at)
+                if src is None or src.kind == "status":
                     continue
-                f = src[4]
+                f = src.f
                 numeric = f["type"] == "numeric"
                 scale = max(int(f.get("scale") or 0), 0) if numeric else 0
                 bases = []
@@ -1130,7 +1472,7 @@ class Direct:
             times = [i for i, x in enumerate(trail) if x[0] == d]
             return times[nth] if len(times) > nth else None
 
-        cands = self.changes(node.wit, node.events[at], pinned)
+        cands = self.changes(node, at, pinned)
         told = self.tell([(w2, how) for w2, how, _, _ in cands], why)
         by_key = {w2.key(): (cov, trail) for w2, _, cov, trail in told}
         hits, moved = [], []

@@ -44,6 +44,12 @@ from calc import (ALL, ALNUM, ALNUM_EDITED, BINARY, COMP5, CONSTANT,  # noqa: E4
                   DISPLAY, FIGURATIVE, GROUP, JUSTIFIED, LEADING, NUMBER,
                   NUM_EDITED, PACKED, SEPARATE, SIGNED, TEXT, calc)
 
+# what a statement has when nothing hangs on it, and what can hang on it
+PLAIN = {"line", "stmt", "body", "source"}
+HANGS = {"file", "into", "id", "handler", "on", "not_on", "only_not"}
+# items a CALL or a command writes that are not among its arguments
+LEFT_BY_CALLS = ("RETURN-CODE", "COBUL-HANDLE", "SQLCA", "SQLCODE", "SQLSTATE",
+                 "DFHEIBLK", "DFHCOMMAREA", "DIBSTAT", "DLIUIB", "DIB")
 CAP = 256           # values of one item that are told apart
 PAIRS = 8192        # comparisons made for one condition
 PARTS = 512         # cases kept apart
@@ -252,6 +258,12 @@ class Reach:
         self.possible = set()
         self.seen = set()           # decisions that were looked at
         self.gave_up = None         # why nothing can be said
+        self.after_call = []
+        for name in LEFT_BY_CALLS:
+            f = program.by_name.get(name)
+            if f is not None:
+                self.after_call.append(
+                    (program.root[f["id"]], f["offset"], f["size"]))
         self.flags = self.pick_flags()
 
     # ------------------------------------------------ what steers
@@ -902,6 +914,51 @@ class Reach:
                 self.possible.add((d, False))
         return self.tidy(yes), self.tidy(no)
 
+    def statement(self, x, ms, jumps, depth, search=None):
+        """One statement: what it does, then what hangs on it.  A file
+        statement's status and records come from outside; whether it ends
+        with its condition (AT END, INVALID KEY, ON EXCEPTION ...) nobody
+        knows here, so either may follow, with INTO done or not."""
+        for b in x.get("body", []):
+            if isinstance(b, dict) and "label" in b:
+                # a place inside the statement (the end of an EVALUATE)
+                ms = self.tidy(ms + jumps.pop(b["label"], []))
+            elif ms:
+                ms = self.node(b, ms, jumps, depth, search)
+        extra = set(x) - PLAIN
+        if not extra or not ms:
+            return ms
+        if extra - HANGS:
+            self.gave_up = f"a {x.get('stmt')} with {sorted(extra - HANGS)[0]}"
+            return ms
+        f = self.p.files.get(x["file"]) if x.get("file") else None
+        if x.get("file") and f is None:
+            self.gave_up = f"a file that is not known: {x['file']}"
+            return ms
+        if f is not None:
+            if f.get("handler") is not None:
+                self.gave_up = "declaratives"
+                return ms
+            spans = [(self.p.root[i], 0, self.p.sizes[self.p.root[i]])
+                     for i in f.get("records", ())]
+            for o in (f.get("status"), f.get("key"), f.get("depending"),
+                      *(f.get("alternate") or ())):
+                sp = self.span(o) if isinstance(o, dict) else None
+                if sp and o is f.get("status"):
+                    spans.append(sp)
+            for sp in spans:
+                ms = [m.put(*sp, TOP) for m in ms]
+        d = x.get("id")
+        if isinstance(d, int) and d >= 0:
+            self.seen.add(d)
+            self.possible |= {(d, True), (d, False)}
+        if x.get("into"):
+            ms = self.tidy(ms + [self.all_unknown(x["into"], m) for m in ms])
+        out = self.body(x.get("on") or [], list(ms), jumps, depth, search)
+        out = out + self.body(x.get("not_on") or [], list(ms), jumps, depth,
+                              search)
+        return self.tidy(out)
+
     def body(self, items, ms, jumps, depth, search=None):
         for x in items or []:
             if not isinstance(x, dict):
@@ -909,10 +966,7 @@ class Reach:
             if "label" in x:
                 ms = self.tidy(ms + jumps.pop(x["label"], []))
             elif "stmt" in x:
-                for b in x.get("body", []):
-                    if not ms:
-                        break
-                    ms = self.node(b, ms, jumps, depth, search)
+                ms = self.statement(x, ms, jumps, depth, search)
             elif ms and "ret" not in x:
                 ms = self.node(x, ms, jumps, depth, search)
         return ms
@@ -1015,6 +1069,11 @@ class Reach:
     def node(self, b, ms, jumps, depth, search=None):
         if not isinstance(b, dict):
             return ms
+        if "stmt" in b:
+            # a statement among the parts of one (WHEN OTHER of an EVALUATE)
+            return self.statement(b, ms, jumps, depth, search)
+        if "label" in b:
+            return self.tidy(ms + jumps.pop(b["label"], []))
         if "if" in b:
             d = b.get("id", -1)
             if d is None or d < 0:
@@ -1031,7 +1090,7 @@ class Reach:
             labs = b["goto"] if isinstance(b["goto"], list) else [b["goto"]]
             for lab in labs:
                 jumps[lab] = jumps.get(lab, []) + ms
-            if "depending" in b or len(labs) > 1:
+            if "on" in b or "depending" in b or len(labs) > 1:
                 return ms           # none of them may be taken
             return []
         if "leave" in b:
@@ -1057,10 +1116,11 @@ class Reach:
             self.seen.add(d)
             self.possible |= {(d, True), (d, False)}
         ms = [self.all_unknown(b, m) for m in ms]
-        if "call" in b and self.p.return_code:
-            rc = self.p.return_code
-            ms = [m.put(self.p.root[rc["id"]], rc["offset"], rc["size"], TOP)
-                  for m in ms]
+        if "call" in b:
+            # ... and what a call or a command leaves besides: the
+            # return code, the blocks of CICS, SQL and DL/I
+            for sp in self.after_call:
+                ms = [m.put(*sp, TOP) for m in ms]
         out = list(ms)
         for v in b.values():
             if isinstance(v, list) and any(isinstance(y, dict) and "stmt" in y
@@ -1124,10 +1184,7 @@ class Reach:
                     done += cur
                     cur = []
             elif "stmt" in x:
-                for b in x.get("body", []):
-                    if not cur:
-                        break
-                    cur = self.node(b, cur, jumps, depth)
+                cur = self.statement(x, cur, jumps, depth)
             elif cur:
                 cur = self.node(x, cur, jumps, depth)
             i += 1

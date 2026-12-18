@@ -2125,6 +2125,8 @@ class Gen:
                         "decision": dec["id"], "outcome": o,
                         "impossible": (dec["id"], o) in never,
                         **self.solver_said((dec["id"], o)),
+                        **({"unreachable": (dec["id"], o) in self.unreachable}
+                           if self.unreachable is not None else {}),
                         "stmt": dec["stmt"], "line": dec["line"],
                         **({"source": dec["source"]} if "source" in dec else {}),
                         "paragraph": names[para] if para is not None else None,
@@ -2136,7 +2138,10 @@ class Gen:
                 f.write(json.dumps({
                     "decision": d, "outcome": o,
                     "impossible": (d, o) in never,
-                    **self.solver_said((d, o)), "stmt": dec["stmt"],
+                    **self.solver_said((d, o)),
+                    **({"unreachable": (d, o) in self.unreachable}
+                       if self.unreachable is not None else {}),
+                    "stmt": dec["stmt"],
                     "line": dec["line"],
                     **({"source": dec["source"]} if "source" in dec else {}),
                     **how,
@@ -2744,6 +2749,9 @@ def main(argv=None) -> int:
                     "beside the search (solve.py; needs the Python module "
                     "z3-solver); 0: none (default: half of --threads, "
                     "and no more than one for every 6 GB of memory)")
+    ap.add_argument("--unreachable", action="store_true",
+                    help="with --method paragraph: also ask reach.py which "
+                    "outcomes no input takes (--method direct always does)")
     ap.add_argument("--method", choices=("paragraph", "direct"),
                     default="paragraph",
                     help="how to search: paragraph (fuzz a paragraph, then "
@@ -2814,6 +2822,8 @@ def main(argv=None) -> int:
                 Direct(g).run(a.seconds)
             else:
                 g.run(a.seconds)
+                if a.unreachable:
+                    g.find_unreachable()
         except KeyboardInterrupt:
             interrupted = True
             g.log("interrupted: writing what was found so far")
