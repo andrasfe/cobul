@@ -372,6 +372,9 @@ class Solving:
         g, p = self.gen, self.program
         bad = 0
         for w in g.witnesses:
+            if any(n != g.buffer and n not in self.entry for n in w.entry):
+                continue        # started with a whole record (direct.py):
+                                # not one the model is started with
             entry = {("buffer" if n == g.buffer else self.entry[n]): v
                      for n, v in w.entry.items()}
             try:
@@ -2487,7 +2490,9 @@ def report(g: Gen, path):
         left = possible - len(g.covered) - len(never)
         loops = [x for x, a in g.solving.answers.items()
                  if a == "loops" and x not in g.covered]
-        astray = g.impossible("outside")
+        # (what reach.py calls impossible may be what the solver calls
+        # reachable only with a subscript outside its table: counted once)
+        astray = g.impossible("outside") - never
         solved = [f"                   {len(never)} can be reached by no input; "
                   + (f"{len(astray)} only with a subscript outside its table; "
                      if astray else "")
@@ -2547,7 +2552,7 @@ def report(g: Gen, path):
         "outcomes_paragraph_only": len(local),
         "outcomes_impossible": len(never)
         if g.solving or g.unreachable is not None else None,
-        "outcomes_outside_table": len(g.impossible("outside"))
+        "outcomes_outside_table": len(g.impossible("outside") - never)
         if g.solving else None,
         "model_strays": g.model_strays,
         "model_lacks": sorted(g.model_lacks()),
@@ -2772,12 +2777,14 @@ def main(argv=None) -> int:
     ap.add_argument("--unreachable", action="store_true",
                     help="with --method paragraph: also ask reach.py which "
                     "outcomes no input takes (--method direct always does)")
-    ap.add_argument("--method", choices=("paragraph", "direct"),
+    ap.add_argument("--method", choices=("paragraph", "direct", "both"),
                     default="paragraph",
                     help="how to search: paragraph (fuzz a paragraph, then "
-                    "find the inputs that give it those values) or direct "
+                    "find the inputs that give it those values), direct "
                     "(change the inputs of whole runs where a decision "
-                    "turned them away; direct.py)")
+                    "turned them away; direct.py), or both (direct first, "
+                    "then paragraph for what is left, from the witnesses "
+                    "direct found)")
     ap.add_argument("--ends", action="append", default=[], metavar="NAME",
                     help="a program whose CALL does not return, like an "
                     "abend routine (may be repeated; CEE3ABD and ILBOABN0 "
@@ -2836,10 +2843,18 @@ def main(argv=None) -> int:
     g.open()
     try:
         try:
-            if a.method == "direct":
+            if a.method in ("direct", "both"):
                 from direct import Direct
                 g.find_unreachable()
-                Direct(g).run(a.seconds)
+                both = a.method == "both"
+                Direct(g).run(a.seconds * (0.5 if both else 1.0))
+                left = 2 * len(g.table.decisions) - len(g.covered) \
+                    - len(g.impossible())
+                if both and left > 0 and time.time() - g.t0 < a.seconds:
+                    g.log(f"direct: {left} outcomes left open; the paragraph "
+                          f"search goes on from its {len(g.witnesses)} "
+                          f"witnesses")
+                    g.run(a.seconds)
             else:
                 g.run(a.seconds)
                 if a.unreachable:

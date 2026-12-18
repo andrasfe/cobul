@@ -1000,9 +1000,26 @@ On CardDemo, 120 seconds, against the first search: `CBACT01C` 45 of 46
 106 (105), `COSGN00C` 20 of 20 (20), `COUSR00C` 137 of 142 (137), `COTRN00C`
 137 of 142 (137), `COTRN02C` 92 of 96 (93), `COCRDLIC` 215 of 228 (224).
 
+- **Other results, more rounds** (`vary`, `again`). Each thing a witness
+  asked of the outside is given each other result once or twice, and what
+  it asked again and again is asked more often (more records of a file):
+  `results_to_try` and `more_rounds` of the first search. A pursuit asks
+  for one more round of a loop its target is in by giving the loop's last
+  READ or CALL another result: a switch set in one round is looked at in
+  the next.
+- **Kept to go on from**: also a run in which a decision goes the way it
+  went before but after going otherwise the time before (a record after
+  one that was different is not a second record alike).
+
+`--method both` runs this search for half the time and then the first
+search, which goes on from all witnesses found (`COCRDLIC`: 224 of 228,
+`direct` alone 215; `CBTRN03C`: 91 of 92, alone 90).
+
+At its end the search says what stops the nearest run from each outcome
+left open, by kind, and writes `blocked.jsonl` (`blockers`).
+
 Not done: an item copied into a table element chosen at run time (a table
-filled from a file) is not traced back; more records of a file are not
-added (`more_rounds` of the first search does that).
+filled from a file) is not traced back.
 
 ### What no input reaches (`reach.py`)
 

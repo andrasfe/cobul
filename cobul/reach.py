@@ -35,6 +35,7 @@ from __future__ import annotations
 import itertools
 import math
 import sys
+import time
 from fractions import Fraction
 from pathlib import Path
 
@@ -249,10 +250,12 @@ class Mem:
 
 
 class Reach:
-    def __init__(self, program, init, log=None):
+    def __init__(self, program, init, log=None, seconds=120):
         """program: solve.Program.  init: root item -> its bytes when
-        the program starts, or None when they are an input."""
+        the program starts, or None when they are an input.  seconds:
+        after that long nothing is said."""
         self.p, self.init = program, init
+        self.seconds, self.until = seconds, None
         self.c = calc(program.truncate)
         self.log = log or (lambda *a: None)
         self.possible = set()
@@ -1149,6 +1152,8 @@ class Reach:
             if guard > 200000:
                 self.gave_up = "code that does not settle"
                 break
+            if self.until is not None and time.time() > self.until:
+                raise TimeoutError
             if i > end or i >= len(code):
                 cur = []
             if not cur:
@@ -1202,10 +1207,13 @@ class Reach:
             self.gave_up = "declaratives"
             return None
         pos = next((i for i, x in enumerate(code) if x.get("entry")), 0)
+        self.until = time.time() + self.seconds if self.seconds else None
         try:
             _, esc = self.run(pos, None, [Mem()], 0)
         except RecursionError:
             self.gave_up = "too deep"
+        except TimeoutError:
+            self.gave_up = f"not done in {self.seconds} seconds"
         if self.gave_up:
             return None
         return self.possible

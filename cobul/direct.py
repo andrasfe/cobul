@@ -42,6 +42,7 @@ DEPTH = 60          # steps towards one target without it being taken
 PER_TARGET = 400    # runs for one target in one round
 KNOWN = 12          # values of one item that are remembered
 KEYS = 8000         # keys of one table that are tried
+VARIED = 2          # runs in which each call is given each other result
 DIGITS = 800        # values one digit from a known one, for one item
 CLASSES = {"NUMERIC": (b"0", b"A"), "ALPHABETIC": (b"A", b"1"),
            "ALPHABETIC-UPPER": (b"A", b"a"), "ALPHABETIC-LOWER": (b"a", b"A")}
@@ -85,12 +86,15 @@ class Static:
             if r is not None:
                 self.status[f["name"]] = r[:3]
         self.copies = []        # (record, from, to) <- (record, from, size, item)
+        self.loops = set()      # decisions that end a loop (UNTIL)
         self.hangs = set()      # decisions that hang on a statement (AT END ...)
         self.parent = {}        # decision -> (decision, outcome) around it
         self.label_of = {}      # decision -> label of its paragraph
         self.fields_of = {}     # decision -> ids of the items it tests
         self.arm_w = {}         # (decision, outcome) -> ranges written under it
         self.arm_p = {}         # ... -> (from, thru) of the PERFORMs under it
+        self.own_w = {}         # ... -> ranges written right under it
+        self.own_p = {}         # ... -> PERFORMs right under it
         self.label_w = {}       # label -> ranges written by its statements
         self.label_p = {}       # label -> PERFORMs in it
         self.sites = {}         # label -> arms it is performed or jumped to from
@@ -272,6 +276,8 @@ class Static:
         self.label_w[label].add(r)
         for arm in stack:
             self.arm_w.setdefault(arm, set()).add(r)
+        if stack:
+            self.own_w.setdefault(stack[-1], set()).add(r)
 
     def decision(self, d, cond, stack, label):
         self.parent[d] = stack[-1] if stack else None
@@ -337,12 +343,15 @@ class Static:
                     self.node(s, stack, label, search)
                 if "id" in v and "until" in v:
                     self.decision(v["id"], v["until"], stack, label)
+                    self.loops.add(v["id"])
                     inner = stack + [(v["id"], False)]
             if "from" in b:
                 rng = (b["from"], b.get("thru", b["from"]))
                 self.label_p[label].add(rng)
                 for arm in inner:
                     self.arm_p.setdefault(arm, set()).add(rng)
+                if inner:
+                    self.own_p.setdefault(inner[-1], set()).add(rng)
                 self.sites.setdefault(b["from"], []).append(
                     (inner[-1] if inner else None, label))
             self.body(b.get("body"), inner, label, search)
@@ -414,8 +423,17 @@ class Static:
             out |= self.range_writes(r)
         return out
 
-    def touches(self, arm, ranges):
-        for root, lo, hi in self.writes(arm):
+    def touches(self, arm, ranges, own=False):
+        """Is one of the ranges written under an arm?  own: by a
+        statement right under it, or performed from right under it, not
+        under a decision inside it."""
+        if own:
+            got = set(self.own_w.get(arm, ()))
+            for r in self.own_p.get(arm, ()):
+                got |= self.range_writes(r)
+        else:
+            got = self.writes(arm)
+        for root, lo, hi in got:
             for r2, lo2, hi2 in ranges:
                 if root == r2 and lo < hi2 and lo2 < hi:
                     return True
@@ -631,6 +649,8 @@ class Direct:
         self.shown = {}             # inputs (key) -> (outcomes, decisions in order)
         self.heap, self.count = [], 0
         self.aim = None             # the outcome a pursuit is for
+        self.effort = 0             # goals a pursuit may still look at
+        self.visiting = set()
         self.verbose = False
         self.rounds = set()         # (decision, outcome, which time in the run)
         self.partways = set()       # (decision, how its parts came out)
@@ -1137,6 +1157,37 @@ class Direct:
                     0 if target not in g.covered else 1,
                     -wid, self.count, target, w2, why))
 
+    def vary(self, node):
+        """Each thing a witness asked of the outside with each other
+        result, and more rounds of what it asked again and again: more
+        records of a file (witgen's results_to_try and more_rounds, with
+        its count of how often each was tried)."""
+        g, w = self.g, node.wit
+        if w.id is None:
+            return
+        cands = []
+        for k, x in enumerate(node.externals):
+            call = x["_cmd"].split(" ")[0]
+            for r in g.results_to_try(x["_cmd"], x.get("arg_fields") or []):
+                key = (call, json.dumps(r, sort_keys=True))
+                if g.varied.get(key, 0) >= VARIED:
+                    continue
+                g.varied[key] = g.varied.get(key, 0) + 1
+                what = list(r.get("fields", r).items())[-1]
+                cands.append((self.with_result(w, node, k, r),
+                              f"w{w.id:04d} with "
+                              f"{x['_cmd'].split('(')[0].strip()} "
+                              f"({what[0]} {what[1]!r})"))
+        cands += g.more_rounds(w)
+        for w2, why in cands:
+            key = w2.key()
+            if key in self.tried:
+                continue
+            self.tried.add(key)
+            self.count += 1
+            self.stats["candidates"] += 1
+            heapq.heappush(self.heap, (0, -w.id, self.count, None, w2, why))
+
     def absorb(self):
         g = self.g
         while self.expanded < len(g.witnesses):
@@ -1145,6 +1196,7 @@ class Direct:
             self.partways |= {(e["id"], parts_sig(e)) for e in node.events}
             self.nodes.append(node)
             self.expand(node)
+            self.vary(node)
             self.expanded += 1
 
     def sweep(self, only_new=False):
@@ -1191,12 +1243,18 @@ class Direct:
         """The decisions of a run with the time each was taken: the
         second element of a table found valid is not the first found
         valid.  Returns what no run has shown yet."""
-        count, out = {}, set()
+        count, went, out = {}, {}, set()
         for d, o in trail:
             k = count.get(d, 0)
             count[d] = k + 1
             if k < ROUNDS:
                 out.add((d, o, k))
+            if k < 3:
+                # ... and how it went the times before: a record after
+                # one that was different is not a second record alike
+                went[d] = went.get(d, ()) + (o,)
+                if k:
+                    out.add((d, went[d]))
         return out - self.rounds
 
     def step_stone(self, w, dg):
@@ -1273,7 +1331,7 @@ class Direct:
                               for fid in st.fields_of.get(d, ())) if r]
         if not ranges:
             return []
-        took, other, seen = [], [], {}
+        took, other, wide, seen = [], [], [], {}
         around = {a for a, _ in st.above(d)}
         for j in range(at - 1, -1, -1):
             x, o = trail[j]
@@ -1285,13 +1343,17 @@ class Direct:
             # round: the last three times are looked at)
             if st.touches((x, o), ranges):
                 seen[x] = seen.get(x, 0) + 1
-                took.append(j)
+                (took if st.touches((x, o), ranges, own=True)
+                 else wide).append(j)
             elif st.touches((x, not o), ranges):
                 seen[x] = seen.get(x, 0) + 1
-                other.append(j)
+                (other if st.touches((x, not o), ranges, own=True)
+                 else wide).append(j)
             if len(took) >= 4 and len(other) >= 6:
                 break
-        return took[:4] + other[:6]
+        # the decisions the writing statement is right under; those it
+        # is only somewhere inside of come last, and few of them
+        return took[:4] + other[:6] + wide[:2]
 
     def one(self, w, why):
         """One more whole run: (node, digest); what it shows that is new
@@ -1595,115 +1657,151 @@ class Direct:
                         yield from self.achieve(n2, goal, pinned, depth - 1, why)
                 return
         key = (goal, at, node.wit.key(), frozenset(pinned))
-        if key in self.visiting:
+        if key in self.visiting or self.effort <= 0:
             return
+        # (a guard against going round in a circle, for as long as
+        # this goal is being worked on; and a count of the goals
+        # looked at, since those whose runs are known cost no run)
+        self.effort -= 1
         self.visiting.add(key)
-        base = tuple(node.trail)
-        nth = sum(1 for x in node.trail[:at] if x[0] == d)
+        try:
+            base = tuple(node.trail)
+            nth = sum(1 for x in node.trail[:at] if x[0] == d)
 
-        def took(trail):
-            """Did that time of the decision go the wanted way?"""
-            times = [o for x, o in trail if x == d]
-            return len(times) > nth and times[nth] == want
+            def took(trail):
+                """Did that time of the decision go the wanted way?"""
+                times = [o for x, o in trail if x == d]
+                return len(times) > nth and times[nth] == want
 
-        def place(trail):
-            times = [i for i, x in enumerate(trail) if x[0] == d]
-            return times[nth] if len(times) > nth else None
+            def place(trail):
+                times = [i for i, x in enumerate(trail) if x[0] == d]
+                return times[nth] if len(times) > nth else None
 
-        cands = self.changes(node, at, pinned)
-        told = self.tell([(w2, how) for w2, how, _, _ in cands], why)
-        by_key = {w2.key(): (cov, trail) for w2, _, cov, trail in told}
-        hits, moved, inner = [], [], []
-        sig0 = parts_sig(node.events[at])
-        for w2, how, item, rank in cands:
-            got = by_key.get(w2.key())
-            if got is None:
-                continue
-            cov, trail = got
-            if took(trail):
-                hits.append((rank, len(hits), w2))
-                continue
-            k = place(trail) if tuple(trail[:at]) == base[:at] else None
-            sigs = self.shown[w2.key()][2]
-            if k is not None and k < len(sigs) and sigs[k] != sig0:
-                # the same decision, the same way, but its condition came
-                # out differently: one part of several is as wanted now
-                inner.append((-len(sigs[k]), rank, len(inner), w2, item))
-            elif trail != base:
-                lv = (self.block(list(trail), goal) or (99, 0))[0]
-                moved.append((rank, lv, len(moved), w2, item))
-        for _, _, w2 in sorted(hits, key=lambda x: x[:2])[:6]:
-            n2 = self.played(w2)
-            if n2 is not None:
-                yield n2
-        seen_sig = set()
-        for size, _, _, w2, item in sorted(inner, key=lambda x: x[:3]):
-            k = place(self.shown[w2.key()][1])
-            sig = self.shown[w2.key()][2][k]
-            if sig in seen_sig or len(seen_sig) >= 3:
-                continue
-            seen_sig.add(sig)
-            n2 = self.played(w2)
-            if n2 is None:
-                continue
-            self.stats["steps"] += 1
-            yield from itertools.islice(self.achieve(
-                n2, goal, {*pinned, item}, depth - 1, why, at=k), 2)
-        for _, _, _, w2, item in sorted(moved, key=lambda x: x[:3])[:5]:
-            n2 = self.played(w2)
-            if n2 is None:
-                continue
-            self.stats["steps"] += 1
-            k = place(n2.trail)
-            for r in itertools.islice(self.achieve(
-                    n2, goal, {*pinned, item}, depth - 1, why, at=k), 2):
-                yield r
-        n2 = self.numeric(node, at, why)
-        if n2 is not None and took(n2.trail):
-            yield n2
-
-        def all_of(cands):
-            """Many values of one kind, on their own account: the
-            first runs that take the outcome"""
-            cands = [(w2, how) for w2, how in cands
-                     if w2.key() not in self.shown]
-            if not cands:
-                return
-            room, self.left = self.left, len(cands)
-            told = self.tell(cands, why)
-            self.left = room
-            for w2, how, cov, trail in [x for x in told if took(x[3])][:2]:
+            cands = self.changes(node, at, pinned)
+            told = self.tell([(w2, how) for w2, how, _, _ in cands], why)
+            by_key = {w2.key(): (cov, trail) for w2, _, cov, trail in told}
+            hits, moved, inner = [], [], []
+            sig0 = parts_sig(node.events[at])
+            for w2, how, item, rank in cands:
+                got = by_key.get(w2.key())
+                if got is None:
+                    continue
+                cov, trail = got
+                if took(trail):
+                    hits.append((rank, len(hits), w2))
+                    continue
+                k = place(trail) if tuple(trail[:at]) == base[:at] else None
+                sigs = self.shown[w2.key()][2]
+                if k is not None and k < len(sigs) and sigs[k] != sig0:
+                    # the same decision, the same way, but its condition came
+                    # out differently: one part of several is as wanted now
+                    inner.append((-len(sigs[k]), rank, len(inner), w2, item))
+                elif trail != base:
+                    lv = (self.block(list(trail), goal) or (99, 0))[0]
+                    moved.append((rank, lv, len(moved), w2, item))
+            for _, _, w2 in sorted(hits, key=lambda x: x[:2])[:6]:
                 n2 = self.played(w2)
                 if n2 is not None:
                     yield n2
-
-        # its own inputs, one digit from what the program names: once
-        # for each item and outcome all this is for
-        for name, cands in self.digits(node, at, pinned):
-            if (self.aim, goal, name) not in self.swept:
-                self.swept.add((self.aim, goal, name))
-                yield from all_of(cands)
-        for j in self.culprits(node.trail, at):
-            x, o = node.trail[j]
-            for n2 in itertools.islice(self.achieve(
-                    node, (x, not o), pinned, depth - 1, why, at=j), 4):
-                if n2 is node:
+            seen_sig = set()
+            for size, _, _, w2, item in sorted(inner, key=lambda x: x[:3]):
+                k = place(self.shown[w2.key()][1])
+                sig = self.shown[w2.key()][2][k]
+                if sig in seen_sig or len(seen_sig) >= 3:
+                    continue
+                seen_sig.add(sig)
+                n2 = self.played(w2)
+                if n2 is None:
                     continue
                 self.stats["steps"] += 1
-                if took(n2.trail):
-                    yield n2
+                yield from itertools.islice(self.achieve(
+                    n2, goal, {*pinned, item}, depth - 1, why, at=k), 2)
+            for _, _, _, w2, item in sorted(moved, key=lambda x: x[:3])[:5]:
+                n2 = self.played(w2)
+                if n2 is None:
                     continue
-                # what set the item is changed, the decision still goes
-                # the old way: something else sets it now
+                self.stats["steps"] += 1
                 k = place(n2.trail)
-                if k is not None:
-                    yield from itertools.islice(self.achieve(
-                        n2, goal, pinned, depth - 1, why, at=k), 2)
-        # which element of a table a SEARCH found: every key there is,
-        # once for the outcome all this is for
-        if (self.aim, goal) not in self.swept and self.static.looked_up(d):
-            self.swept.add((self.aim, goal))
-            yield from all_of(self.keys(node, at))
+                for r in itertools.islice(self.achieve(
+                        n2, goal, {*pinned, item}, depth - 1, why, at=k), 2):
+                    yield r
+            n2 = self.numeric(node, at, why)
+            if n2 is not None and took(n2.trail):
+                yield n2
+
+            def all_of(cands):
+                """Many values of one kind, on their own account: the
+                first runs that take the outcome"""
+                cands = [(w2, how) for w2, how in cands
+                         if w2.key() not in self.shown]
+                if not cands:
+                    return
+                room, self.left = self.left, len(cands)
+                told = self.tell(cands, why)
+                self.left = room
+                for w2, how, cov, trail in [x for x in told if took(x[3])][:2]:
+                    n2 = self.played(w2)
+                    if n2 is not None:
+                        yield n2
+
+            # its own inputs, one digit from what the program names: once
+            # for each item and outcome all this is for
+            for name, cands in self.digits(node, at, pinned):
+                if (self.aim, goal, name) not in self.swept:
+                    self.swept.add((self.aim, goal, name))
+                    yield from all_of(cands)
+            for j in self.culprits(node.trail, at):
+                x, o = node.trail[j]
+                for n2 in itertools.islice(self.achieve(
+                        node, (x, not o), pinned, depth - 1, why, at=j), 4):
+                    if n2 is node:
+                        continue
+                    self.stats["steps"] += 1
+                    if took(n2.trail):
+                        yield n2
+                        continue
+                    # what set the item is changed, the decision still goes
+                    # the old way: something else sets it now
+                    k = place(n2.trail)
+                    if k is not None:
+                        yield from itertools.islice(self.achieve(
+                            n2, goal, pinned, depth - 1, why, at=k), 2)
+            # which element of a table a SEARCH found: every key there is,
+            # once for the outcome all this is for
+            if (self.aim, goal) not in self.swept and self.static.looked_up(d):
+                self.swept.add((self.aim, goal))
+                yield from all_of(self.keys(node, at))
+        finally:
+            self.visiting.discard(key)
+
+    def again(self, node, at, why):
+        """Once more round a loop that a run left at its decision
+        number `at`.  A loop mostly ends on what the last READ or CALL
+        in it gave back (no more records): each thing the run asked of
+        the outside in the loop's last round is given each other result.
+        The runs in which the loop went on, as nodes."""
+        a, o = node.trail[at]
+        before = [i for i in range(at) if node.trail[i][0] == a]
+        lo = node.ext[before[-1]] if before else 0
+        cands = []
+        for k in range(lo, min(node.ext[at], len(node.externals))):
+            x = node.externals[k]
+            more = [{"status": "00"}] if x["_op"] == "file" else []
+            for r in more + self.g.results_to_try(
+                    x["_cmd"], x.get("arg_fields") or []):
+                what = list(r.get("fields", r).items())[-1]
+                cands.append((self.with_result(node.wit, node, k, r),
+                              f"{x['_cmd'].split('(')[0].strip()} "
+                              f"({what[0]} {what[1]!r}), for one more round"))
+        nth = len(before)
+        out = []
+        for w2, how, cov, trail in self.tell(cands, why):
+            times = [x[1] for x in trail if x[0] == a]
+            if len(times) > nth and times[nth] != o and len(out) < 2:
+                n2 = self.played(w2)
+                if n2 is not None:
+                    out.append(n2)
+        return out
 
     def handles(self, node, at):
         """How many of the items that a run's decision `at` tests, or
@@ -1730,6 +1828,7 @@ class Direct:
         at a time when it did not."""
         g = self.g
         self.left = budget
+        self.effort = budget * 20
         self.visiting = set()
         d, want = target
         why = f"towards decision {d} {'true' if want else 'false'}"
@@ -1782,24 +1881,118 @@ class Direct:
                 wrong = [i for i, x in enumerate(node.trail) if x == (a, not o)]
                 for i in wrong[-4:]:
                     points.append(((a, o), i))
-            for goal, at in points:
-                for r in itertools.islice(self.achieve(
-                        node, goal, frozenset(), 40, why, at=at), 3):
-                    if target in g.covered:
+            # once more round a loop it is in: what the decision tests may
+            # be set in one round and looked at in the next (a switch that
+            # says "not the first record any more")
+            rounds = set()
+            for a, o in self.static.above(d):
+                if a in self.static.loops:
+                    ends = [i for i, x in enumerate(node.trail)
+                            if x == (a, not o)]
+                    if ends and ((a, o), ends[-1]) not in points:
+                        points.append(((a, o), ends[-1]))
+                        rounds.add(ends[-1])
+            # each way in gets a little first, so that the first cannot
+            # use up what the others need; then, when none got anywhere,
+            # each gets a share of all that is left
+            fresh = []
+            for deep in (False, True):
+                share = max(self.left // max(len(points) * (1 if deep else 3),
+                                             1), 30)
+                for goal, at in points:
+                    room = self.left
+                    if at in rounds:
+                        # the cheap way to one more round first
+                        got = [] if deep else self.again(node, at, why)
+                        if self.verbose:
+                            print("  again at", at, "->", len(got), "runs",
+                                  "left", self.left, flush=True)
+                        fresh += got
+                        if got or target in g.covered:
+                            continue
+                    room = self.left
+                    self.left = min(room, share)
+                    for r in itertools.islice(self.achieve(
+                            node, goal, frozenset(), 40, why, at=at), 3):
+                        if target in g.covered:
+                            break
+                        # a run that got an arm around the target right,
+                        # or changed how the target's decision is come
+                        # to, is a place to go on from
+                        if r is not node \
+                                and tuple(r.trail) != tuple(node.trail):
+                            fresh.append(r)
+                    self.left = room - (min(room, share) - max(self.left, 0))
+                    if target in g.covered or self.left <= 0 \
+                            or time.time() >= g.deadline:
                         break
-                    # a run that got an arm around the target right, or
-                    # changed how the target's decision is come to, is a
-                    # place to go on from
-                    if r is not node and tuple(r.trail) != tuple(node.trail):
-                        todo.append(r)
-                if target in g.covered or self.left <= 0 \
+                if fresh or target in g.covered or self.left <= 0 \
                         or time.time() >= g.deadline:
                     break
+            # what was just made on purpose is gone on from first
+            if self.verbose:
+                print("  node done:", len(fresh), "to go on from; left",
+                      self.left, "effort", self.effort, flush=True)
+            todo[:0] = fresh
         self.aim = None
         self.absorb()
         if target in g.covered:
             self.stats["taken"] += 1
         return target in g.covered
+
+    def blockers(self):
+        """Why the outcomes that are left are left: for each, the kind
+        of thing the nearest run is stopped by.  Counted in the log and
+        written to blocked.jsonl, for whoever improves the search."""
+        g, st = self.g, self.static
+        kinds, rows = {}, []
+        for target in self.open_targets():
+            best = None
+            for node in self.nodes:
+                b = self.block(node.trail, target)
+                if b is not None and (best is None or b[0] < best[0]):
+                    best = (b[0], b[1], node)
+            if best is None:
+                kind, row = "no run comes to a decision around it", {}
+            else:
+                level, at, node = best
+                e = node.events[at]
+                names, inputs, tables = [], 0, 0
+                for part in e.get("parts", []):
+                    for side in ("left", "right"):
+                        name, item, some = self.operand(part, side)
+                        if name and name not in names:
+                            names.append(name)
+                            inputs += bool(self.sources(item, node, at, some))
+                            tables += "(" in name and ":" not in name
+                fids = set(st.fields_of.get(e["id"], ()))
+                if not e.get("parts"):
+                    kind = "the condition of a statement (AT END, INVALID " \
+                           "KEY ...) or one with nothing to compare"
+                elif inputs:
+                    kind = "an input: no value tried was the one"
+                elif tables:
+                    kind = "an element of a table that is not traced to an input"
+                elif any(self.source(self.t.fields[f]["name"], node, at)
+                         for _, f in st.feeders(fids)):
+                    kind = "a value worked out from inputs"
+                elif self.culprits(node.trail, at):
+                    kind = "an item that other decisions set (a switch, a code)"
+                else:
+                    kind = "an item of unknown origin"
+                row = {"level": level, "at_decision": e["id"],
+                       "line": e.get("at", {}).get("line"), "items": names}
+            kinds[kind] = kinds.get(kind, 0) + 1
+            rows.append({"decision": target[0], "outcome": target[1],
+                         "blocked_by": kind, **row})
+        with open(g.out / "blocked.jsonl", "w") as f:
+            for row in rows:
+                f.write(json.dumps(row) + "\n")
+        if rows:
+            g.log(f"direct: {len(rows)} outcomes left open; what stops the "
+                  f"nearest run (details in blocked.jsonl):")
+            for kind, n in sorted(kinds.items(), key=lambda x: -x[1]):
+                g.log(f"direct:   {n:5d}  {kind}")
 
     def open_targets(self):
         g = self.g
@@ -1820,7 +2013,13 @@ class Direct:
         from witgen import Witness
         zero = Witness(origin="nothing set")
         _, r = g.play(zero)
+        if r.end is None:
+            g.first_run(seconds)        # (the solver's, when there is one)
         g.consider(zero, r, "nothing set", how="direct")
+        if not g.witnesses:
+            g.log(f"direct: the run with nothing set does not end "
+                  f"({r.error or 'too many events'}), and no other is known")
+            return
         self.sweep()
         failed = {}
         while time.time() < g.deadline:
@@ -1850,3 +2049,7 @@ class Direct:
                   f"although shown impossible: {wrong[:8]}")
             g.unreachable = None
         g.log(f"direct: {self.stats}")
+        try:
+            self.blockers()
+        except (CobulError, OSError, KeyError, IndexError, ValueError) as e:
+            g.log(f"direct: what stops the rest is not said: {e}")

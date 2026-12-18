@@ -71,14 +71,17 @@ that).
 
 ## A second way of searching (new, on the `wholerun` branch)
 
-Add `--method direct` to the command above. Use it when the first way stops
+Add `--method both` to the command above. Use it when the first way stops
 early; on some programs it stops at a few percent.
 
 ```
-cobul/witgen.py --method direct --solvers 0 \
+cobul/witgen.py --method both \
     --source /path/to/PROGRAM.cbl -I /path/to/copybooks \
     --out /path/to/witnesses --logs /path/to/logs
 ```
+
+`both` runs the new search for half the time, then lets the first way go on
+from the witnesses it found. `--method direct` runs the new search alone.
 
 What it does, in order:
 
@@ -115,8 +118,11 @@ Limits for now:
 
 - **Tables filled from files.** A record that is read and then moved into
   a table element chosen at run time (`MOVE REC TO ENTRY(IDX)`) is not yet
-  traced back to the read. More records of a file (a second, a tenth) are
-  not yet added by this search either. The first way does add them.
+  traced back to the read.
+- **What is left, and why.** The log ends with a count of the open branches
+  by the kind of thing that stops the nearest run (an input no tried value
+  suited, a table element, a computed value, a switch other decisions set),
+  and `blocked.jsonl` in the output folder has one line for each.
 - **Not the default**, and it has no tests of its own yet.
 - **"Unreachable" means: by no input, from a fresh start, with every
   subscript inside its table.** On the 21 CardDemo programs every branch the
