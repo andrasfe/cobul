@@ -1060,6 +1060,25 @@ left open, by kind, and writes `blocked.jsonl` (`blockers`).
   before 84). The sweep ends when nothing is left open, and the runs a
   pursuit comes back to are kept (`cache`).
 
+- **Items set by name from the input** (`writers`, `before`, `keep`,
+  `base`). A routine reads records and sets items by their names (`WHEN
+  'LIMIT' MOVE IN-NUM TO P-LIMIT`): a parameter reader, or a test harness
+  that feeds a program all its values that way. The decision that tests
+  `P-LIMIT` names no input, and the `WHEN` that would set it is never come
+  to unless a record with that name is read. So when nothing in the run
+  sets what a decision tests, the decisions that *could* set it (those a
+  statement that writes it is right under, copies first) are made to go
+  that way first, before the decision's time in the run; the copy then
+  tells where the value comes from (what was read before that `WHEN` last
+  went that way). A record that is changed for this is taken as one put
+  in front of the record that was there: the next read of the same kind
+  gets what the changed one had. What a pursuit set up on purpose is kept
+  (the record that sets one item is not made into the one that sets the
+  next). Of `A = 1 AND B = 2` with `A` not 1, only `A` was looked at: only
+  what sets `A` counts then.
+- **Only the events of the runs last worked on are held** (`hot`): a long
+  run has tens of thousands; the others are read from their traces again.
+
 `--method both` gives this search four fifths of the time (it ends before
 that when a round of its pursuits takes nothing), then the first search.
 
@@ -1067,8 +1086,9 @@ Tests: `tests/test_direct.py` (`programs/TABFILL.cbl`: a table filled from
 one file and looked up for each record of another; `programs/ONEREAD.cbl`:
 all input through one routine with one READ, 14 of 14 where the first
 search has 12; `programs/EARLYEND.cbl`: a first paragraph that ends the
-program; `CBTRN01C`, `COSGN00C`, `CBTRN03C` and `COADM01C` with `--method
-both`).
+program; `programs/BYNAME.cbl`: items set by name from records, 36 of 36
+where the first search has 30; `CBTRN01C`, `COSGN00C`, `CBTRN03C` and
+`COADM01C` with `--method both`).
 
 ### What no input reaches (`reach.py`)
 

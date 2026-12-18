@@ -128,6 +128,24 @@ def test_an_early_end_stands_in_front_of_what_comes_later(tmp_path_factory):
     assert st.above(0) == []
 
 
+def test_items_set_by_name_from_the_input(tmp_path_factory):
+    """programs/BYNAME.cbl: a routine sets items by name from records
+    (WHEN 'LIMIT' MOVE IN-NUM TO P-LIMIT), and the main line tests those
+    items only.  A run comes to the WHEN of an item only when a record
+    with its name is read: the search has to put such a record in front
+    of what is read, with the value the test wants, and for IF P-REGION
+    = 'EAST' AND P-COUNT = 3 two of them, without making the first into
+    the second."""
+    out, summary = search(tmp_path_factory, "byname", own_program("BYNAME"))
+    assert summary["outcomes_covered"] == summary["outcomes_possible"] == 36
+    def names(w):
+        return {bytes.fromhex(v["hex"]).decode("latin-1").strip()
+                for r in w["results"]
+                for v in (r.get("fields") or {}).values()
+                if isinstance(v, dict) and "hex" in v}
+    assert [w for w in witnesses(out) if {"REGION", "COUNT"} <= names(w)]
+
+
 @pytest.fixture(scope="module")
 def cbtrn01c(tmp_path_factory):
     return search(tmp_path_factory, "cbtrn01c",

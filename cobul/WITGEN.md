@@ -120,6 +120,8 @@ A program with parameters gets a driver of its own, `WITRUN`.
 | `--out DIR` | | where the witnesses and the report are written |
 | `--logs DIR` | `DIR/logs` of `--out` | where the logs are written (section 4) |
 | `--method NAME` | `paragraph` | how to search. `paragraph`: fuzz a paragraph, then find the inputs that give it those values (sections 8 and 11). `direct`: change the inputs of whole runs where a decision turned them away (entry records, results of READs, CALLs and commands), and show what no input can take (`direct.py`, `reach.py`; described in `README.md` of this directory). `both`: `direct` for up to four fifths of the time, then `paragraph` from the witnesses it found. `direct` is new: for where `paragraph` stops early |
+| `--max-events N` | 50000 | a run that reports more events than this is given up. A program that goes through a long chain of tests for every record it reads may need more |
+| `--run-seconds S` | 5 | a run that takes longer than this is given up |
 | `--unreachable` | off | with `--method paragraph`: ask `reach.py` afterwards which outcomes no input takes (`--method direct` always asks first) |
 | `--seconds N` | 600 | when to stop. The search stops earlier by itself when it has nothing left to try |
 | `--threads N` | processors less two, at most 8 | runs made at the same time |

@@ -793,8 +793,9 @@ class Gen:
         for e in events:
             if e["ev"] == "boundary" and e.get("prog", self.program) \
                     == self.program:
-                # a routine that reads for whoever performs it: the line
-                # it was performed from tells its reads apart
+                # a routine that reads for whoever performs it: the lines
+                # it was performed from (it, and what performed that)
+                # tell its reads apart
                 depth = e.get("depth")
                 if isinstance(depth, int):
                     if e.get("kind") == "perform":
@@ -824,7 +825,7 @@ class Gen:
                 # the value it had in the end: a tape that gives it makes
                 # the same run on another day
                 out.append({"_cmd": text, "_name": e["source"], "_op": "accept",
-                            "_from": asked[-1] if asked else None,
+                            "_from": asked[-3:] or None,
                             "arg_fields": self.items_of(e), "result": {
                                 a: e[a] for a in ("value", "hex") if a in e}})
                 continue
@@ -832,7 +833,7 @@ class Gen:
                 result["stop"] = True
             jumped = str(result.get("fields", {}).get(HANDLE, "0")) != "0"
             out.append({"_cmd": text, "_name": e.get("name") or e.get("file"),
-                        "_op": e["op"], "_from": asked[-1] if asked else None,
+                        "_op": e["op"], "_from": asked[-3:] or None,
                         "arg_fields": self.items_of(e), "result": result})
         return out
 
@@ -2792,6 +2793,13 @@ def main(argv=None) -> int:
                     "beside the search (solve.py; needs the Python module "
                     "z3-solver); 0: none (default: half of --threads, "
                     "and no more than one for every 6 GB of memory)")
+    ap.add_argument("--max-events", type=int, default=50000, metavar="N",
+                    help="a run that reports more events than this is given "
+                    "up (default 50000); a program that goes through long "
+                    "chains of tests for every record may need more")
+    ap.add_argument("--run-seconds", type=float, default=5.0, metavar="S",
+                    help="a run that takes longer than this is given up "
+                    "(default 5)")
     ap.add_argument("--unreachable", action="store_true",
                     help="with --method paragraph: also ask reach.py which "
                     "outcomes no input takes (--method direct always does)")
@@ -2846,6 +2854,7 @@ def main(argv=None) -> int:
             bufsize=a.bufsize, buflen=a.buflen, entry_scalars=a.entry,
             budget=a.budget, seed=a.seed, jobs_per_para=a.jobs,
             threads=a.threads, solvers=a.solvers,
+            max_events=a.max_events, timeout=a.run_seconds,
             ends=(*solve.ENDS, *(x.upper() for x in a.ends)), logdir=logs)
 
     def stop(signum, frame):

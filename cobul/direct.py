@@ -46,6 +46,8 @@ KNOWN = 12          # values of one item that are remembered
 KEYS = 8000         # keys of one table that are tried
 VARIED = 2          # runs in which each call is given each other result
 CACHED = 1500       # runs kept as nodes for the pursuits
+HOT = 300           # runs whose events are held in memory
+WRITERS = 6         # decisions that could set an item, tried for one decision
 DIGITS = 800        # values one digit from a known one, for one item
 CLASSES = {"NUMERIC": (b"0", b"A"), "ALPHABETIC": (b"A", b"1"),
            "ALPHABETIC-UPPER": (b"A", b"a"), "ALPHABETIC-LOWER": (b"a", b"A")}
@@ -118,6 +120,8 @@ class Static:
         self.seq = {}           # decision -> its place among those of its label
         self.leaves = {}        # label -> [(place, arm with a GO TO or an end)]
         self._n = 0
+        self._writers, self._by_root, self._copied = {}, None, None
+        self._copy_at = None
         self._feed = None       # line of the last statement that reads,
                                 # calls or performs, in the paragraph so far
         self._range_w = {}
@@ -606,7 +610,8 @@ class Static:
     def origins(self, root, lo, n, taken=None, depth=3):
         """What some bytes may be a copy of, by the MOVEs and READ ...
         INTOs of the program, nearest first: [(record, from, size, item,
-        sure, nth, feed)].  feed: the line of the statement that read,
+        sure, nth, feed, under)].  under: the decision and outcome the
+        copy is made under, or None.  feed: the line of the statement that read,
         called or performed just before the copy was made (None: none in
         its paragraph).  item: the one the whole of it is, when the MOVE
         converts; else None, and the bytes are the same.  taken: the
@@ -618,10 +623,10 @@ class Static:
         file, record after record): then it is the nth time the source
         was filled that counts, not the last."""
         out, seen = [], {(root, lo, n)}
-        layer = [(root, lo, n, True, None)]
+        layer = [(root, lo, n, True, None, None)]
         for _ in range(depth):
             nxt = []
-            for r, a, k, sure, nth in layer:
+            for r, a, k, sure, nth, under in layer:
                 found = []
                 for (dr, d0, d1, sr, s0, size, sfid, dfid, arm,
                      feed) in self.copies:
@@ -651,14 +656,59 @@ class Static:
                         new, item = (sr, s0, size), sfid
                     else:
                         continue
+                    # (the decision the copy is made under tells when
+                    # it was made: of several on the way, the one that
+                    # takes from the record)
+                    deep = arm if arm is not None else under
                     if (*new, which, feed) not in seen:
                         seen.add((*new, which, feed))
-                        nxt.append((*new, now, which))
-                        out.append((*new, item, now, which, feed))
+                        nxt.append((*new, now, which, deep))
+                        out.append((*new, item, now, which, feed, deep))
             layer = nxt
             if not layer:
                 break
         return out
+
+    def writers(self, d):
+        """The arms right under which something a decision tests is
+        written: those that copy something into it first (they bring a
+        value in), then those that put a literal there."""
+        got = self._writers.get(d)
+        if got is None:
+            ranges = [r for r in (self.ranges({"f": fid})
+                                  for fid in self.fields_of.get(d, ())) if r]
+            if self._by_root is None:
+                self._by_root = {}
+                for arm, wrote in self.own_w.items():
+                    for root, lo, hi in wrote:
+                        self._by_root.setdefault(root, []).append((lo, hi, arm))
+                self._copied = {(c[0], c[8]) for c in self.copies if c[8]}
+            first, then = [], []
+            for root, lo, hi in ranges:
+                for lo2, hi2, arm in self._by_root.get(root, ()):
+                    if lo < hi2 and lo2 < hi and arm[0] != d \
+                            and arm not in first and arm not in then:
+                        (first if (root, arm) in self._copied
+                         else then).append(arm)
+            got = self._writers[d] = first + then
+        return got
+
+    def copied_under(self, arm, ranges):
+        """Is one of the ranges given a copy of something right under
+        an arm?"""
+        if self._copy_at is None:
+            self._copy_at = {}
+            for c in [*self.copies, *self.spreads]:
+                under = c[8] if len(c) == 10 else c[10]
+                if under is not None:
+                    hi = c[2] if len(c) == 10 else c[1] + c[3] * c[4]
+                    self._copy_at.setdefault(under, []).append(
+                        (c[0], c[1], hi))
+        for root, lo, hi in self._copy_at.get(arm, ()):
+            for r2, lo2, hi2 in ranges:
+                if root == r2 and lo < hi2 and lo2 < hi:
+                    return True
+        return False
 
     def looked_up(self, d):
         """Does a decision test something that depends on which element
@@ -685,7 +735,9 @@ class Static:
         out, seen = [], set()
 
         def add(arm):
-            if arm not in seen and len(out) < 240:
+            # (a WHEN is under the other side of every WHEN before it:
+            # a long EVALUATE makes a long list)
+            if arm not in seen and len(out) < 4000:
                 seen.add(arm)
                 out.append(arm)
 
@@ -730,12 +782,14 @@ class Node:
     """A run that is known: its inputs, its decisions in order, what
     it asked of the outside (externals: as witgen's externals_of has
     them) and how many of those came before each decision."""
-    __slots__ = ("wit", "trail", "events", "ext", "externals", "lines",
-                 "last", "froms", "fill")
+    __slots__ = ("wit", "trail", "_events", "ext", "externals", "lines",
+                 "last", "froms", "fill", "occ", "owner")
 
-    def __init__(self, wit, events, ext=None, externals=None, lines=None):
+    def __init__(self, wit, events, ext=None, externals=None, lines=None,
+                 owner=None):
         self.wit = wit
-        self.events = events
+        self._events = events
+        self.owner = owner
         self.trail = [(e["id"], e["outcome"]) for e in events]
         self.last = {}                  # decision -> where it was last taken
         for i, (d, _) in enumerate(self.trail):
@@ -746,6 +800,33 @@ class Node:
         # ... and the line its routine was performed from
         self.froms = [x.get("_from") for x in self.externals]
         self.fill = None                # see Direct.filled
+        self.occ = None                 # (decision, outcome) -> its times
+
+    @property
+    def events(self):
+        """The decisions as the run reported them, with what each
+        compared.  Kept for the runs that were last worked on only (a
+        long run has tens of thousands); read or made again for the
+        others, see Direct.events_of."""
+        if self._events is None:
+            self._events = self.owner.events_of(self)
+        elif self.owner is not None:
+            self.owner.touch(self)
+        return self._events
+
+    def times(self, arm):
+        """The places in the run at which a decision went that way"""
+        if self.occ is None:
+            self.occ = {}
+            for i, x in enumerate(self.trail):
+                self.occ.setdefault(x, []).append(i)
+        return self.occ.get(arm, ())
+
+    def before(self, arm, at):
+        """The last time before `at` a decision went that way, or None"""
+        got = self.times(arm)
+        j = bisect.bisect_left(got, at) if at is not None else len(got)
+        return got[j - 1] if j else None
 
 
 class Src:
@@ -783,6 +864,7 @@ class Direct:
         self.static = Static(code["code"], self.t, code.get("files"),
                              getattr(g, "ends", ()) or ())
         self.places = {}            # name of an item -> where it is
+        self.lines = {d["id"]: d.get("line") for d in self.t.decisions}
         self.buf_at = None          # record -> [(offset, size, place in buffer)]
         # records the program is called with that the driver holds: their
         # bytes are inputs as they stand
@@ -809,6 +891,7 @@ class Direct:
         self.heap, self.count = [], 0
         self.pending = collections.deque()  # changes made, not yet run
         self.cache = collections.OrderedDict()  # inputs (key) -> node
+        self.hot = collections.OrderedDict()    # runs whose events are held
         self.aim = None             # the outcome a pursuit is for
         self.effort = 0             # goals a pursuit may still look at
         self.visiting = set()
@@ -887,8 +970,22 @@ class Direct:
             if src is not None and src not in out:
                 out.append(src)
 
-        def of(r, lo, k, fid, nth=None, feed=None):
+        def of(r, lo, k, fid, nth=None, feed=None, under=None):
             enc = self.t.fields[fid] if fid is not None else f
+            # a copy made under a decision was made when the decision
+            # last went that way.  What it took was read before then
+            # (WHEN name ... MOVE what was read) or, when the statement
+            # that reads comes after the decision, right after it (IF
+            # ... PERFORM the-routine-that-reads, MOVE what it read).
+            when, since = at, None
+            if under is not None and node is not None:
+                j = node.before(under, at)
+                if j is not None:
+                    line = self.lines.get(under[0])
+                    if feed is not None and line is not None and feed > line:
+                        since = node.ext[j]
+                    else:
+                        when = j
             if nth is None and r in self.params:
                 item, size = self.params[r]
                 return Src("entry", k, enc, item=item, size=size, off=lo)
@@ -897,20 +994,21 @@ class Direct:
                 return Src("entry", k, enc, item=self.g.buffer,
                            size=self.g.bufsize, off=held)
             if node is not None and node.externals:
-                return self.outside(r, lo, k, enc, node, at, nth, feed)
+                return self.outside(r, lo, k, enc, node, when, nth, feed,
+                                    since)
             return None
 
         taken = set(node.trail[:at]) if node is not None and at is not None \
             else None
         here = (root["id"], off, n)
         origins = self.static.origins(*here, taken)
-        for r, lo, k, fid, sure, nth, feed in origins:
+        for r, lo, k, fid, sure, nth, feed, under in origins:
             if sure:
-                add(of(r, lo, k, fid, nth, feed))
+                add(of(r, lo, k, fid, nth, feed, under))
         add(of(*here, None))
-        for r, lo, k, fid, sure, nth, feed in origins:
+        for r, lo, k, fid, sure, nth, feed, under in origins:
             if not sure:
-                add(of(r, lo, k, fid, nth, feed))
+                add(of(r, lo, k, fid, nth, feed, under))
         return out
 
     def held_at(self, r, lo, k):
@@ -949,7 +1047,8 @@ class Direct:
             self.places[name] = out
         return self.places[name]
 
-    def outside(self, r, lo, n, enc, node, at, nth=None, feed=None):
+    def outside(self, r, lo, n, enc, node, at, nth=None, feed=None,
+                since=None):
         """The bytes (record, from, size) as what the run got from
         outside before its decision `at`: the last time something that
         fills them was asked; with nth, the nth time something filled
@@ -977,8 +1076,9 @@ class Direct:
             return out
 
         def there(k):
-            return feed is not None and (node.lines[k] == feed
-                                         or node.froms[k] == feed)
+            return feed is not None and (
+                node.lines[k] == feed
+                or bool(node.froms[k]) and node.froms[k][-1] == feed)
         if nth is not None:
             # the nth time it was filled: with what was asked at `feed`
             # when anything was, else with anything
@@ -996,6 +1096,12 @@ class Direct:
                 if seen:
                     return None
             return None
+        if since is not None and feed is not None:
+            # the first time at `feed` from the since-th thing asked on
+            for row in rows[bisect.bisect_left(ks, since):hi]:
+                got = pieces(row)
+                if got and there(row[0]):
+                    return Src("res", n, enc, k=row[0], pieces=got, node=node)
         # the last time: at `feed` if there was one, else the last at all
         last = None
         for j in range(hi - 1, max(hi - 4000, -1), -1):
@@ -1055,6 +1161,7 @@ class Direct:
         if "fields" in r:
             new["fields"] = {**old.get("fields", {}), **r["fields"]}
         w2.results[k] = new
+        w2.base = (k, old)          # see realign
         return w2
 
     def given(self, w, node, k, fid, size):
@@ -1147,6 +1254,9 @@ class Direct:
                 new = cur[:fo] + new + cur[fo + ln:]
             w2 = self.g.apply_source(w2, ("res", k, fid), "hex", new.hex(),
                                      node.externals)
+        if w2 is not w:
+            was = self.padded(w, node.externals, k).results[k]
+            w2.base = (k, dict(was))    # see realign
         return w2
 
     # ------------------------------------------------------ changes
@@ -1338,35 +1448,53 @@ class Direct:
         # reads for whoever performs it, by where that was performed from
 
         def name(x):
-            return (x["_cmd"], x.get("_from")) if x.get("_cmd") else None
+            return (x["_cmd"], tuple(x.get("_from") or ()) or None) \
+                if x.get("_cmd") else None
 
         def same(a, b):
             return a is None or b is None or a[0] == b[0] and (
                 a[1] is None or b[1] is None or a[1] == b[1])
         cmds = [name(x) for x in externals]
-        if all(same(name(r), cmds[k]) for k, r in enumerate(old[:len(cmds)])):
+        base = getattr(w, "base", None)
+        if base is not None and (not base[1].get("_cmd") or not any(
+                a != "fields" and a[0] != "_" or a == "fields" and v
+                for a, v in base[1].items())):
+            base = None             # nothing was given there before
+        if all(same(name(r), cmds[k]) for k, r in enumerate(old[:len(cmds)])) \
+                and (base is None or len(cmds) <= len(old)):
             return None
         out, i = [], 0
         for j, x in enumerate(externals):
-            if i >= len(old):
+            c = cmds[j]
+            if i < len(old):
+                r = old[i]
+                rc = name(r)
+                if same(rc, c):
+                    out.append(r)
+                    i += 1
+                    continue
+                # a call that is new here, or a recorded one that is
+                # gone?  Whichever comes back sooner tells.
+                da = next((n for n in range(1, 60) if i + n < len(old)
+                           and name(old[i + n]) is not None
+                           and same(name(old[i + n]), c)), None)
+                db = next((n for n in range(1, 60) if j + n < len(cmds)
+                           and same(cmds[j + n], rc)), None)
+                if da is not None and (db is None or da < db):
+                    i += da
+                    out.append(old[i])
+                    i += 1
+                    continue
+            elif base is None:
                 break
-            c, r = cmds[j], old[i]
-            rc = name(r)
-            if same(rc, c):
-                out.append(r)
-                i += 1
-                continue
-            # a call that is new here, or a recorded one that is gone?
-            # Whichever comes back sooner tells.
-            da = next((n for n in range(1, 60) if i + n < len(old)
-                       and name(old[i + n]) is not None
-                       and same(name(old[i + n]), c)), None)
-            db = next((n for n in range(1, 60) if j + n < len(cmds)
-                       and same(cmds[j + n], rc)), None)
-            if da is not None and (db is None or da < db):
-                i += da
-                out.append(old[i])
-                i += 1
+            if base is not None and j > base[0] \
+                    and same(name(base[1]), c):
+                # the first new call of the kind that was changed gets
+                # what that one was given before: the change put a
+                # record in front of it (a record that says "set this
+                # item" before the record the routine then goes on to)
+                out.append(dict(base[1]))
+                base = None
             else:
                 out.append({"_cmd": x["_cmd"],
                             **({"_op": x["_op"]} if x["_op"] != "call" else {}),
@@ -1441,7 +1569,41 @@ class Direct:
         if externals is None:
             externals = g.externals_of(w, events)
         self.learn(decisions)
-        return Node(w, decisions, ext, externals, lines)
+        node = Node(w, decisions, ext, externals, lines, owner=self)
+        self.touch(node)
+        return node
+
+    def touch(self, node):
+        """A run whose events are wanted now; those of the runs not
+        wanted for longest are let go."""
+        self.hot[id(node)] = node
+        self.hot.move_to_end(id(node))
+        while len(self.hot) > HOT:
+            _, old = self.hot.popitem(last=False)
+            old._events = None
+
+    def events_of(self, node):
+        """The decisions of a run again: from its trace when it is a
+        witness, else by making the run once more"""
+        g, w = self.g, node.wit
+        events = None
+        if w.id is not None:
+            trace = g.logs / f"w{w.id:04d}.trace.jsonl"
+            try:
+                events = [json.loads(x) for x in trace.read_text().splitlines()]
+            except OSError:
+                events = None
+        if events is None:
+            events = self.play(w).events
+        out = [e for e in events if e.get("ev") == "decision"
+               and e.get("prog") == g.program]
+        if len(out) != len(node.trail):
+            out = out[:len(node.trail)] + [
+                {"id": d, "outcome": o, "at": {}, "parts": []}
+                for d, o in node.trail[len(out):]]
+        node._events = out
+        self.touch(node)
+        return out
 
     def node_of(self, w):
         """A witness as a node: its decisions from its trace."""
@@ -1502,7 +1664,7 @@ class Direct:
         for k, x in enumerate(node.externals):
             # (a routine that reads for whoever performs it is a call
             # of its own for each place it is performed from)
-            call = (x["_cmd"].split(" ")[0], x.get("_from"))
+            call = (x["_cmd"].split(" ")[0], tuple(x.get("_from") or ()))
             for r in g.results_to_try(x["_cmd"], x.get("arg_fields") or []):
                 key = (call, json.dumps(r, sort_keys=True))
                 if g.varied.get(key, 0) >= VARIED:
@@ -1689,7 +1851,7 @@ class Direct:
                 return level, got[:most]
         return None, []
 
-    def block(self, trail, target, last=None):
+    def block(self, trail, target, last=None, keep=()):
         """What keeps a run from a target: (level, place in the run of
         the decision to change).  Level 0: the target's own decision,
         which went the other way; n: the nth arm around it."""
@@ -1702,20 +1864,37 @@ class Direct:
             return 0, last[d]
         for level, (a, o) in enumerate(self.static.above(d), 1):
             if a in last and trail[last[a]][1] != o:
+                # (keep: times of decisions that a pursuit made go the
+                # way they went, on purpose: a record that sets one
+                # item is not to be made into the one that sets another)
+                if keep and (a, sum(1 for x in trail[:last[a]]
+                                    if x[0] == a)) in keep:
+                    continue
                 return level, last[a]
         return None
 
-    def culprits(self, trail, at):
+    def culprits(self, trail, at, event=None, wide=False):
         """Earlier decisions of the run under which the item tested at
         `at` is written: the nearest first.  Those the run took (it must
-        not be written), then those it did not (it must be)."""
+        not be written), then those it did not (it must be).  event:
+        the decision as the run reported it; the items of the parts of
+        its condition that were looked at are the ones that count (of
+        A = 1 AND B = 2, with A not 1, B was not looked at).  A decision
+        the run took under which the item is given a copy of something
+        is left alone: that is where its value comes in."""
         st = self.static
         d = trail[at][0]
-        ranges = [r for r in (st.ranges({"f": fid})
-                              for fid in st.fields_of.get(d, ())) if r]
+        fids = set()
+        for part in (event or {}).get("parts", ()):
+            for side in ("left", "right"):
+                loc = self.locate(self.operand(part, side)[1] or "")
+                if loc is not None:
+                    fids.add(loc[0]["id"])
+        ranges = [r for r in (st.ranges({"f": fid}) for fid in
+                              (fids or st.fields_of.get(d, ()))) if r]
         if not ranges:
             return []
-        took, other, wide, seen = [], [], [], {}
+        took, other, far, seen = [], [], [], {}
         around = {a for a, _ in st.above(d)}
         for j in range(at - 1, -1, -1):
             x, o = trail[j]
@@ -1726,18 +1905,20 @@ class Direct:
             # (in a loop the same decision sets the item round after
             # round: the last three times are looked at)
             if st.touches((x, o), ranges):
+                if st.copied_under((x, o), ranges):
+                    continue        # its value comes in there
                 seen[x] = seen.get(x, 0) + 1
                 (took if st.touches((x, o), ranges, own=True)
-                 else wide).append(j)
+                 else far).append(j)
             elif st.touches((x, not o), ranges):
                 seen[x] = seen.get(x, 0) + 1
                 (other if st.touches((x, not o), ranges, own=True)
-                 else wide).append(j)
+                 else far).append(j)
             if len(took) >= 4 and len(other) >= 6:
                 break
-        # the decisions the writing statement is right under; those it
-        # is only somewhere inside of come last, and few of them
-        return took[:4] + other[:6] + wide[:2]
+        # the decisions the writing statement is right under; with
+        # wide, those it is only somewhere inside of, and few of them
+        return far[:2] if wide else took[:4] + other[:6]
 
     def one(self, w, why):
         """One more whole run: (node, digest); what it shows that is new
@@ -2002,7 +2183,18 @@ class Direct:
 
     # ........................................ towards one outcome
 
-    def achieve(self, node, goal, pinned, depth, why, at=None):
+    def bound(self, node, before):
+        """The place in a run that `before` names: (decision, how many
+        times it was taken before the time that is meant); the end of
+        the run when it is not taken that often.  None for None."""
+        if before is None:
+            return None
+        d, nth = before
+        got = sorted([*node.times((d, True)), *node.times((d, False))])
+        return got[nth] if len(got) > nth else len(node.trail)
+
+    def achieve(self, node, goal, pinned, depth, why, at=None, before=None,
+                keep=frozenset()):
         """Runs like this one in which a decision goes a given way, one
         after the other: whoever asks takes the next when the first is
         no use for what it wanted the decision for.
@@ -2015,32 +2207,42 @@ class Direct:
         goal is pursued in that run, with the item left as it now is.
         Then the inputs a computed number is made of are moved.  Last,
         the earlier decisions that set what this one tests are made to
-        go the other way, the nearest first.  at: the time the decision
-        is taken that is meant (in a loop), else the last."""
+        go the other way, the nearest first.  And when what would set
+        it is under a decision the run did not come to before (a routine
+        that sets items by name from what it reads), that decision is
+        made to go that way first, before this one.  at: the time the
+        decision is taken that is meant (in a loop), else the last.
+        before: it has to go that way before another decision's time,
+        see bound()."""
         g = self.g
         d, want = goal
         if self.verbose:
             print("  " * (40 - depth), "achieve", goal, "at", at,
-                  "pinned", sorted(pinned), "left", self.left, flush=True)
-        if at is None and goal in node.trail:
+                  "before", before, "pinned", sorted(pinned),
+                  "left", self.left, flush=True)
+        lim = self.bound(node, before)
+        if at is None and node.before(goal, lim) is not None:
             yield node
             return
         if depth <= 0 or self.left <= 0 or time.time() >= g.deadline \
                 or self.aim in g.covered:
             return
         if at is None:
-            b = self.block(node.trail, goal, node.last)
+            b = self.block(node.trail, goal, node.last, keep) if lim is None \
+                else self.block(node.trail[:lim], goal, None, keep)
             if b is None:
                 return
             level, at = b
             if level > 0:
                 x, o = node.trail[at]
                 for n2 in itertools.islice(self.achieve(
-                        node, (x, not o), pinned, depth - 1, why, at=at), 3):
+                        node, (x, not o), pinned, depth - 1, why, at=at,
+                        keep=keep), 3):
                     if n2 is not node:
-                        yield from self.achieve(n2, goal, pinned, depth - 1, why)
+                        yield from self.achieve(n2, goal, pinned, depth - 1,
+                                                why, before=before, keep=keep)
                 return
-        key = (goal, at, node.wit.key(), frozenset(pinned))
+        key = (goal, at, before, node.wit.key(), frozenset(pinned), keep)
         if key in self.visiting or self.effort <= 0:
             return
         # (a guard against going round in a circle, for as long as
@@ -2134,22 +2336,61 @@ class Direct:
                 if (self.aim, goal, name) not in self.swept:
                     self.swept.add((self.aim, goal, name))
                     yield from all_of(cands)
-            for j in self.culprits(node.trail, at):
-                x, o = node.trail[j]
-                for n2 in itertools.islice(self.achieve(
-                        node, (x, not o), pinned, depth - 1, why, at=j), 4):
+            def kept(n2, arm):
+                """keep, and the time in a run at which an arm was made
+                to be taken before this decision"""
+                j = n2.before(arm, self.bound(n2, (d, nth)))
+                if j is None:
+                    return keep
+                return keep | {(arm[0], sum(1 for x in n2.trail[:j]
+                                            if x[0] == arm[0]))}
+
+            def by(found, other):
+                """Go on from the runs in which an earlier decision was
+                turned for this one"""
+                for n2 in found:
                     if n2 is node:
                         continue
                     self.stats["steps"] += 1
                     if took(n2.trail):
                         yield n2
                         continue
-                    # what set the item is changed, the decision still goes
-                    # the old way: something else sets it now
+                    # what set the item is changed, the decision still
+                    # goes the old way: something else sets it now, or
+                    # it has the item and not yet the value
                     k = place(n2.trail)
                     if k is not None:
                         yield from itertools.islice(self.achieve(
-                            n2, goal, pinned, depth - 1, why, at=k), 2)
+                            n2, goal, pinned, depth - 1, why, at=k,
+                            keep=kept(n2, other)), 2)
+            near = self.culprits(node.trail, at, node.events[at])
+            if self.verbose:
+                print("  " * (40 - depth), "   set by:",
+                      [(j, node.trail[j]) for j in near], flush=True)
+            for j in near:
+                x, o = node.trail[j]
+                yield from by(itertools.islice(self.achieve(
+                    node, (x, not o), pinned, depth - 1, why, at=j,
+                    keep=keep), 4), (x, not o))
+            # what would set what it tests is under a decision the run
+            # did not come to before this one: there first, then here
+            mine, asked = (d, nth), 0
+            for arm in self.static.writers(d):
+                if asked >= WRITERS:
+                    break
+                if node.before(arm, at) is not None:
+                    continue        # taken already: seen above
+                asked += 1
+                yield from by(itertools.islice(self.achieve(
+                    node, arm, pinned, depth - 1, why, before=mine,
+                    keep=keep), 2), arm)
+            # ... and the decisions it is only somewhere inside of
+            for j in self.culprits(node.trail, at, node.events[at],
+                                   wide=True):
+                x, o = node.trail[j]
+                yield from by(itertools.islice(self.achieve(
+                    node, (x, not o), pinned, depth - 1, why, at=j,
+                    keep=keep), 2), (x, not o))
             # which element of a table a SEARCH found: every key there is,
             # once for the outcome all this is for
             if (self.aim, goal) not in self.swept and self.static.looked_up(d):
