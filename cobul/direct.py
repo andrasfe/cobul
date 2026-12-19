@@ -3331,16 +3331,29 @@ class Direct:
             return None
         self.probed_seen.add((node.wit.key(), at))
         inputs, compared = [], set()
+        found = []
         for part in node.events[at].get("parts", []):
             for side in ("left", "right"):
                 if isinstance(part.get(side), str):
                     compared.add(part[side])
-            for src in self.number_inputs(node, at, part):
-                # (an input that was tried for this decision twice to no
-                # avail is not tried again)
-                if src not in inputs and self.probe_misses.get(
-                        (d, src.f["name"]), 0) < 2:
-                    inputs.append(src)
+            if info.get("probe_inputs") is None:
+                found += self.number_inputs(node, at, part)
+        # What the probe is given, as the compiler says: the items its
+        # way reads before it writes them.  (Without that list: what the
+        # code says feeds the items compared.)
+        for fid in info.get("probe_inputs") or ():
+            f = self.t.fields[fid]
+            if self.t.dims(f):
+                continue
+            for x in (self.t.elementary(fid) if f["type"] == "group" else [f]):
+                if not self.t.dims(x):
+                    found += self.sources(x["name"], node, at)[:3]
+        for src in found:
+            # (an input that was tried for this decision twice to no
+            # avail is not tried again)
+            if src not in inputs and self.probe_misses.get(
+                    (d, src.f["name"]), 0) < 2:
+                inputs.append(src)
         if not inputs:
             return None
         nth = sum(1 for x, _ in node.trail[:at + 1] if x == d)

@@ -530,16 +530,19 @@ to the decision.
 
 `PROG.cobul.json` gives each decision with a probe its number, its anchor
 (`-1`: the start of its paragraph) and the lines on the way
-(`"probe": 3, "anchor": 0, "probe_lines": [28, 29, 32]`), and lists the
-anchors (`"anchors": [{"n": 0, "line": 43, "para": 1}]`). `stops` takes
+(`"probe": 3, "anchor": 0, "probe_lines": [28, 29, 32]`), the fields it is
+given (`"probe_inputs": [2, 3, 4]`: those its way reads before it writes
+them; with `-fcobul-code` a `MOVE` or an arithmetic statement counts as
+writing its targets, so what the way works out is not among them), and lists
+the anchors (`"anchors": [{"n": 0, "line": 43, "para": 1}]`). `stops` takes
 `"anchors": [n, ...]` with the event type `"anchor"`.
 
 `witgen.py` compiles with probes. `direct.py` uses them where a decision
 compares a number worked out from inputs (`probed`): a copy of the run is
 stopped where the decision's probe begins, the time before the decision's
 evaluation it is after (the nth stop from which the probe, run as it is,
-comes to the decision), and each input that goes into the number is given
-many values there: every value, when the item has no more than 20,000; else
+comes to the decision), and each of the probe's inputs that the run had
+from outside is given many values there: every value, when the item has no more than 20,000; else
 steps and round numbers of every size either way, and between the nearest
 that takes the decision and the nearest that does not, values halving the
 gap. Those with which the decision goes the other way, and every test on

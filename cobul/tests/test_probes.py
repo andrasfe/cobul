@@ -12,7 +12,7 @@ import pytest
 from cobulctl import Controller
 from common import FORK_COBC, compile_prog, own_program
 
-FLAGS = ["-fcobul", "-fcobul-decisions", "-fcobul-probes"]
+FLAGS = ["-fcobul", "-fcobul-decisions", "-fcobul-code", "-fcobul-probes"]
 
 
 @pytest.fixture(scope="module")
@@ -176,3 +176,15 @@ def test_no_anchor_is_a_stop_unless_asked(calc, tmp_path):
         events = s.run()
         s.proc.communicate(timeout=30)
     assert not [e for e in events if e["ev"] == "anchor"]
+
+
+def test_the_compiler_says_what_a_probe_is_given(calc):
+    """The items a probe's way reads before it writes them: what was
+    read, and a count the way adds to; not what the way works out."""
+    _, _, table = calc
+    name = {i: f["name"] for i, f in enumerate(table["fields"])}
+    by_line = {d["line"]: d for d in table["decisions"]}
+    assert [name[i] for i in by_line[36]["probe_inputs"]] == [
+        "IN-PRICE", "IN-QTY", "IN-RATE", "IN-CODE", "WS-COUNT"]
+    # after the anchor only the last IF's own item
+    assert [name[i] for i in by_line[49]["probe_inputs"]] == ["IN-QTY"]

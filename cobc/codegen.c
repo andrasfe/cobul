@@ -12427,6 +12427,254 @@ output_cobul_probes (struct cb_program *prog)
 	output_newline ();
 }
 
+/* What a probe is given: the data items its way reads before it writes
+   them (and those its conditions test).  Only these can change what the
+   probe does, so only these are worth trying values on.  A statement
+   whose source form is known (-fcobul-code: a MOVE, an arithmetic
+   statement) reads its sources and writes its targets; of any other,
+   and of what is done under a condition, everything it names counts as
+   read and nothing as written. */
+struct cobul_pin {
+	struct cb_field	**in;
+	int		nin;
+	int		in_alloc;
+	struct cb_field	**wr;
+	int		nwr;
+	int		wr_alloc;
+	int		nokill;		/* under a condition: nothing is written for sure */
+};
+
+static void
+cobul_pin_read (struct cobul_pin *p, struct cb_field *f)
+{
+	struct cb_field	*g;
+	int		i;
+
+	if (!f) {
+		return;
+	}
+	/* written before, itself or a group it is part of */
+	for (g = f; g; g = g->parent) {
+		for (i = 0; i < p->nwr; i++) {
+			if (p->wr[i] == g) {
+				return;
+			}
+		}
+	}
+	for (i = 0; i < p->nin; i++) {
+		if (p->in[i] == f) {
+			return;
+		}
+	}
+	if (p->nin == p->in_alloc) {
+		p->in_alloc = p->in_alloc * 2 + 16;
+		p->in = cobc_realloc (p->in, sizeof (struct cb_field *)
+					     * (size_t)p->in_alloc);
+	}
+	p->in[p->nin++] = f;
+}
+
+static void
+cobul_pin_write (struct cobul_pin *p, struct cb_field *f)
+{
+	if (!f || p->nokill) {
+		return;
+	}
+	if (p->nwr == p->wr_alloc) {
+		p->wr_alloc = p->wr_alloc * 2 + 16;
+		p->wr = cobc_realloc (p->wr, sizeof (struct cb_field *)
+					     * (size_t)p->wr_alloc);
+	}
+	p->wr[p->nwr++] = f;
+}
+
+static void	cobul_pin_stmt (struct cobul_pin *, cb_tree);
+
+/* everything x names is read */
+static void
+cobul_pin_expr (struct cobul_pin *p, cb_tree x)
+{
+	int	i;
+
+	if (!x) {
+		return;
+	}
+	switch (CB_TREE_TAG (x)) {
+	case CB_TAG_FIELD:
+		cobul_pin_read (p, CB_FIELD (x));
+		break;
+	case CB_TAG_REFERENCE: {
+		const struct cb_reference	*r = CB_REFERENCE (x);
+
+		if (r->value && CB_FIELD_P (r->value)) {
+			cobul_pin_read (p, CB_FIELD (r->value));
+		}
+		cobul_pin_expr (p, r->subs);
+		cobul_pin_expr (p, r->offset);
+		cobul_pin_expr (p, r->length);
+		break;
+	}
+	case CB_TAG_CAST:
+		cobul_pin_expr (p, CB_CAST (x)->val);
+		break;
+	case CB_TAG_BINARY_OP:
+		cobul_pin_expr (p, CB_BINARY_OP (x)->x);
+		cobul_pin_expr (p, CB_BINARY_OP (x)->y);
+		break;
+	case CB_TAG_INTRINSIC:
+		cobul_pin_expr (p, CB_INTRINSIC (x)->args);
+		cobul_pin_expr (p, CB_INTRINSIC (x)->offset);
+		cobul_pin_expr (p, CB_INTRINSIC (x)->length);
+		break;
+	case CB_TAG_FUNCALL:
+		for (i = 0; i < CB_FUNCALL (x)->argc; i++) {
+			cobul_pin_expr (p, CB_FUNCALL (x)->argv[i]);
+		}
+		break;
+	case CB_TAG_ASSIGN:
+		cobul_pin_expr (p, CB_ASSIGN (x)->var);
+		cobul_pin_expr (p, CB_ASSIGN (x)->val);
+		break;
+	case CB_TAG_INITIALIZE:
+		cobul_pin_expr (p, CB_INITIALIZE (x)->var);
+		break;
+	case CB_TAG_LIST:
+		for (; x; x = CB_CHAIN (x)) {
+			cobul_pin_expr (p, CB_VALUE (x));
+		}
+		break;
+	case CB_TAG_IF:
+	case CB_TAG_STATEMENT:
+		cobul_pin_stmt (p, x);
+		break;
+	default:
+		break;
+	}
+}
+
+/* a target of a statement whose source form is known */
+static void
+cobul_pin_target (struct cobul_pin *p, cb_tree t, const int read_too)
+{
+	if (!t) {
+		return;
+	}
+	if (read_too) {
+		cobul_pin_expr (p, t);
+		return;
+	}
+	if (CB_TREE_TAG (t) == CB_TAG_REFERENCE) {
+		const struct cb_reference	*r = CB_REFERENCE (t);
+
+		cobul_pin_expr (p, r->subs);
+		cobul_pin_expr (p, r->offset);
+		cobul_pin_expr (p, r->length);
+		/* (all of it, and no element of a table: written for sure) */
+		if (r->value && CB_FIELD_P (r->value)
+		 && !r->subs && !r->offset && !r->length) {
+			cobul_pin_write (p, CB_FIELD (r->value));
+		}
+	} else if (CB_TREE_TAG (t) == CB_TAG_FIELD) {
+		cobul_pin_write (p, CB_FIELD (t));
+	} else {
+		cobul_pin_expr (p, t);
+	}
+}
+
+/* the code of a statement: what it reads, then what it writes */
+static void
+cobul_pin_stmt (struct cobul_pin *p, cb_tree x)
+{
+	const struct cobul_note	*note;
+	cb_tree			l;
+
+	if (!x) {
+		return;
+	}
+	note = x->cobul_note;
+	if (note) {
+		if (!strcmp (note->op, "part")) {
+			return;
+		}
+		cobul_pin_expr (p, note->from);
+		if (note->to && CB_LIST_P (note->to)) {
+			for (l = note->to; l; l = CB_CHAIN (l)) {
+				cobul_pin_target (p, CB_VALUE (l), note->arith != 0);
+			}
+		} else {
+			cobul_pin_target (p, note->to, note->arith != 0);
+		}
+		return;
+	}
+	switch (CB_TREE_TAG (x)) {
+	case CB_TAG_LIST:
+		for (; x; x = CB_CHAIN (x)) {
+			cobul_pin_stmt (p, CB_VALUE (x));
+		}
+		break;
+	case CB_TAG_STATEMENT:
+		cobul_pin_stmt (p, CB_STATEMENT (x)->body);
+		p->nokill++;
+		cobul_pin_stmt (p, CB_STATEMENT (x)->ex_handler);
+		cobul_pin_stmt (p, CB_STATEMENT (x)->not_ex_handler);
+		p->nokill--;
+		break;
+	case CB_TAG_IF:
+		cobul_pin_expr (p, CB_IF (x)->test);
+		p->nokill++;
+		cobul_pin_stmt (p, CB_IF (x)->stmt1);
+		cobul_pin_stmt (p, CB_IF (x)->stmt2);
+		p->nokill--;
+		break;
+	default:
+		cobul_pin_expr (p, x);
+		break;
+	}
+}
+
+static void
+cobul_pin_steps (struct cobul_pin *p, const struct cobul_pstep *s)
+{
+	if (!s) {
+		return;
+	}
+	cobul_pin_steps (p, s->prev);
+	if (s->side == 0) {
+		cobul_pin_stmt (p, s->x);
+	} else {
+		cobul_pin_expr (p, CB_IF (s->x)->test);
+	}
+}
+
+static int	cobul_field_index (const struct cb_field *);
+
+/* ,"probe_inputs":[field, ...] of a decision's probe */
+static void
+cobul_json_inputs (FILE *fp, const struct cobul_pspec *sp)
+{
+	struct cobul_pin	pin;
+	int			i, n = 0;
+
+	memset (&pin, 0, sizeof (pin));
+	cobul_pin_steps (&pin, sp->steps);
+	cobul_pin_expr (&pin, sp->cond);
+	fputs (",\"probe_inputs\":[", fp);
+	for (i = 0; i < pin.nin; i++) {
+		const int idx = cobul_field_index (pin.in[i]);
+
+		if (idx >= 0) {
+			fprintf (fp, "%s%d", n++ ? "," : "", idx);
+		}
+	}
+	fputc (']', fp);
+	if (pin.in) {
+		cobc_free (pin.in);
+	}
+	if (pin.wr) {
+		cobc_free (pin.wr);
+	}
+}
+
 /* the lines of a probe's way, from its beginning (an IF it goes into
    by its condition's line) */
 static int
@@ -13795,6 +14043,7 @@ cobul_write_json (struct cb_program *prog, const char *path)
 					 cobul_decs[i].probe, sp->anchor);
 				(void)cobul_json_steps (fp, sp->steps, 0);
 				fputc (']', fp);
+				cobul_json_inputs (fp, sp);
 			}
 			fputc ('}', fp);
 		}
