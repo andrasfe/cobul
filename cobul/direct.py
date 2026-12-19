@@ -1108,6 +1108,7 @@ class Direct:
         self.tries = {}             # outcome -> times the list tried for it
         self.unstuck = 0            # runs that did not end and were looked at
         self.stuck_seen = {}        # (witness, loop tests) -> what ended it
+        self.notes = None           # diagnose(): what unstick() did
         self.laddered = set()       # (run, first decision of a row): done
         self.began = {}             # outcome -> runs its pursuits began from
         self.lags = {}              # (decision, record, from, size) ->
@@ -2146,8 +2147,14 @@ class Direct:
             ways.setdefault(x, set()).add(o)
         guards = sorted((x for x in count if len(ways[x]) == 1
                          and count[x] >= 10),
-                        key=lambda x: (x not in st.loops, -count[x]))[:3]
+                        key=lambda x: (x not in st.loops, -count[x]))[:5]
+        note = self.notes.append if self.notes is not None else (lambda s: 0)
+        note("the run does not end; it repeats at its end: " + ", ".join(
+            f"decision {x} (line {self.lines.get(x)}) {next(iter(ways[x]))} "
+            f"x{count[x]}{' (a loop test)' if x in st.loops else ''}"
+            for x in sorted(count, key=lambda x: -count[x])[:6]))
         if not guards:
+            note("no decision there always goes one way: no loop test")
             return None
         key = (w.key(), tuple(guards))
         if key in self.stuck_seen:
@@ -2168,6 +2175,18 @@ class Direct:
             # the first turn past what the witness gives, else the first
             at = next((i for i in times if node.ext[i] > given), times[0])
             cands = [w2 for w2, _, _, _ in self.changes(node, at)][:UNSTICK_TRIES]
+            e = node.events[at]
+            srcs = []
+            for part in e.get("parts", ()):
+                name, item, some = self.operand(part, "left")
+                if name:
+                    srcs += [f"{s.kind} k={s.k}"
+                             for s in self.sources(item, node, at, some)]
+            srcs = srcs[:4]
+            note(f"  loop test {x} (line {self.lines.get(x)}) at {at}, after "
+                 f"{node.ext[at]} things asked: {len(cands)} changes; it "
+                 f"tests {json.dumps(e.get('parts'))[:200]}; had from "
+                 f"{', '.join(srcs) or 'nothing known'}")
             if not cands:
                 continue
             self.stats["runs"] += len(cands)
@@ -2177,8 +2196,16 @@ class Direct:
                 while w2.results and not any(
                         a[0] != "_" for a in w2.results[-1]):
                     w2.results.pop()
+            before = node.trail[:at]
             for w2, dg2 in zip(cands, g.plays(cands)):
-                if dg2.get("end"):
+                # (only an end that leaves the run as it was up to that
+                # turn: a change of something read earlier, that ends the
+                # loop by taking the run elsewhere before it, is no end of
+                # this run)
+                same = [tuple(x) for x in dg2.get("trail", ())[:at]] == before
+                note(f"    a change: {'ends' if dg2.get('end') else 'does not end'}"
+                     f"{'' if same else ', and the run differs before that turn'}")
+                if dg2.get("end") and same:
                     self.stats["unstuck"] = self.stats.get("unstuck", 0) + 1
                     self.stuck_seen[key] = (w2, dg2)
                     return w2, dg2
@@ -3785,7 +3812,10 @@ class Direct:
         say(f"changes: {len(cands)} (the first {min(most, len(cands))} run)")
         base = list(node.trail)
         wits = [w2 for w2, _, _, _ in cands[:most]]
-        for (w2, how, item, rank), dg in zip(cands[:most], self.plays(wits)):
+        self.notes = []
+        digests = self.plays(wits)
+        notes, self.notes = self.notes, None
+        for (w2, how, item, rank), dg in zip(cands[:most], digests):
             trail = [tuple(x) for x in dg.get("trail", ())]
             if not dg.get("end"):
                 verdict = "the run does not end"
@@ -3806,6 +3836,10 @@ class Direct:
                 else:
                     verdict = f"same up to the decision, which still goes {not want}"
             say(f"  {how[:90]} -> {verdict}")
+        if notes:
+            say("runs that did not end, and what was done:")
+            for line in notes[:40]:
+                say("  " + line[:300])
 
     def explain(self, target, seconds=40):
         """One pursuit of an outcome once more, with what was done on
