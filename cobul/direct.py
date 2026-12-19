@@ -1011,10 +1011,14 @@ class Src:
     the item).  status: the status of the k-th, a file statement.
     n: how many bytes; f: the item a value is made into bytes for."""
     __slots__ = ("kind", "n", "f", "item", "size", "off", "k", "pieces",
-                 "node", "fixed", "tag", "alts", "lag", "place")
+                 "node", "fixed", "tag", "alts", "lag", "place", "parts")
 
     def __init__(self, kind, n, f, item=None, size=0, off=0, k=None,
-                 pieces=(), node=None, fixed=(), tag=None, alts=()):
+                 pieces=(), node=None, fixed=(), tag=None, alts=(),
+                 parts=()):
+        # parts: no record sets the item, but records set items inside
+        # it: ((offset, length, the item there or None, a byname Src) ...)
+        self.parts = tuple(parts)
         self.kind, self.n, self.f = kind, n, f
         self.item, self.size, self.off = item, size, off
         self.k, self.pieces, self.node = k, tuple(pieces), node
@@ -1076,6 +1080,9 @@ class Direct:
         self.hot = collections.OrderedDict()    # runs whose events are held
         self._bring = {}
         self.like = {}              # decision -> what it is like (blockers)
+        self.items = None           # (record, from, size) -> the item there
+        self.tries = {}             # outcome -> times the list tried for it
+        self.began = {}             # outcome -> runs its pursuits began from
         self.lags = {}              # (decision, record, from, size) ->
         #                             {which read before it: times shown}
         self.trace = None           # explain(): the steps of a pursuit
@@ -1207,8 +1214,23 @@ class Direct:
             if not sure:
                 add(of(r, lo, k, fid, nth, feed, under))
         if node is not None and node.externals:
-            for src in self.by_name(root["id"], off, n, f, node, at):
-                add(src)
+            # a record that sets the item; or what the run copied it
+            # from (IF ... MOVE one thing ELSE MOVE another, and what
+            # was moved is set by name); or, when no record sets all of
+            # it, the records that set the items inside it
+            places = [(root["id"], off, n, f)] + [
+                (r, lo, k, self.t.fields[fid] if fid is not None else f)
+                for r, lo, k, fid, sure, nth, feed, under in origins
+                if nth is None and (fid is not None or k == n)]
+            whole = False
+            for r, lo, k, enc in places[:6]:
+                for src in self.by_name(r, lo, k, enc, node, at):
+                    whole = True
+                    add(src)
+            if not whole:
+                for r, lo, k, enc in places[:6]:
+                    if enc is f:
+                        add(self.by_parts(r, lo, k, f, node, at))
         if at is not None and any(s.alts for s in out):
             # the reads before the one taken, each a place of its own;
             # first the one that runs have shown to be where this
@@ -1287,6 +1309,47 @@ class Direct:
             if len(out) >= 2:
                 break
         return out
+
+    def by_parts(self, r, lo, n, f, node, at):
+        """Some bytes that no record sets whole (by_name) but in which
+        items are that records set, each its own (the year, the month
+        and the day of a date; the test is on the date): one Src that
+        puts in a record for each.  None when there are none."""
+        spans = []
+        for d0, d1, need, taken, feed, arm in self.static.recipes().get(r, ()):
+            if lo <= d0 and d1 <= lo + n and (d0, d1) != (lo, lo + n) \
+                    and feed is not None and (d0, d1) not in spans:
+                spans.append((d0, d1))
+        parts = []
+        for d0, d1 in sorted(spans, key=lambda s: (s[0] - s[1], s[0])):
+            if any(a < d1 - lo and d0 - lo < a + m for a, m, _, _ in parts):
+                continue        # (the larger item was taken already)
+            pf = {"id": None, "size": d1 - d0, "type": "alphanumeric",
+                  "name": f"{f.get('name', '')}({d0 - lo + 1}:{d1 - d0})"}
+            got = self.by_name(r, d0, d1 - d0, pf, node, at)
+            if got:
+                # (a record whose MOVE converts gives the item there a
+                # value, not bytes: the item says how the bytes read)
+                parts.append((d0 - lo, d1 - d0, None if got[0].f is pf
+                              else self.item_at(r, d0, d1 - d0), got[0]))
+        if not parts:
+            return None
+        parts.sort(key=lambda x: x[0])
+        return Src("parts", n, f, k=min(x[3].k for x in parts), node=node,
+                   parts=parts, tag=tuple(x[3].key() for x in parts))
+
+    def item_at(self, r, lo, n):
+        """The plain item that is these bytes of a record, or None"""
+        if self.items is None:
+            self.items = {}
+            for x in self.t.fields:
+                if x.get("type") == "group" or self.t.dims(x):
+                    continue
+                root = x
+                while root["parent"] is not None:
+                    root = self.t.fields[root["parent"]]
+                self.items.setdefault((root["id"], x["offset"], x["size"]), x)
+        return self.items.get((r, lo, n))
 
     def held_at(self, r, lo, k):
         """Where the buffer the program is started with has these bytes
@@ -1538,7 +1601,7 @@ class Direct:
             r = w.results[src.k] if src.k < len(w.results) else {}
             return str(r.get("status") or src.node.externals[src.k]
                        .get("result", {}).get("status") or "00").encode()
-        if src.kind == "byname":
+        if src.kind in ("byname", "parts"):
             return b"\0" * src.n       # there is no such record yet
         out = bytearray(src.n)
         for fid, fo, do, ln, size in src.pieces:
@@ -1599,6 +1662,24 @@ class Direct:
         if src.kind == "status":
             return self.with_result(w, node, k,
                                     {"status": data.decode("latin-1")})
+        if src.kind == "parts":
+            # a record for each part, the last place first so that the
+            # places of the others stay where they are
+            w2 = w
+            for o, m, item, sub in sorted(src.parts, key=lambda x: -x[3].k):
+                some = data[o:o + m]
+                if item is not None:
+                    # the record gives a value that a MOVE converts
+                    text = some.decode("latin-1")
+                    if item["type"] == "numeric":
+                        if not text.isdigit():
+                            continue    # (no number says that)
+                        text = str(int(text))
+                    some = self.encode(sub.f, text)
+                    if some is None:
+                        continue
+                w2 = self.with_bytes(w2, sub, some)
+            return w2
         if src.kind == "byname":
             # one more record, in front of the k-th thing asked
             fields = {}
@@ -1826,6 +1907,8 @@ class Direct:
                                 f"{v!r}" + (
                                     " (a record that sets it)"
                                     if src.kind == "byname" else
+                                    " (records that set its parts)"
+                                    if src.kind == "parts" else
                                     f" (in what was read {src.lag} before)"
                                     if src.lag else
                                     " (where it is copied from)" if i else ""),
@@ -2071,10 +2154,14 @@ class Direct:
             if took and full:
                 continue        # the list is long enough without those
             self.count += 1
-            # (first what opens most of the program: a WHEN that sets
-            # one item waits for an IF that performs the next part)
+            # (first what was tried least: an outcome that a hundred
+            # runs come near and none takes is not tried from each of
+            # them before the next outcome is tried once.  Of those,
+            # first what opens most of the program: a WHEN that sets one
+            # item waits for an IF that performs the next part)
             heapq.heappush(self.heap, (
-                1 if took else 0, -self.static.weight(target), cost, -wid,
+                1 if took else 0, 0 if took else self.tries.get(target, 0),
+                -self.static.weight(target), cost, -wid,
                 self.count, target, (node, i), why))
 
     def vary(self, node):
@@ -2086,7 +2173,7 @@ class Direct:
         if node.wit.id is None or not node.externals:
             return
         self.count += 1
-        heapq.heappush(self.heap, (0, -1, len(node.trail) // 512,
+        heapq.heappush(self.heap, (0, 0, -1, len(node.trail) // 512,
                                    -node.wit.id, self.count, None,
                                    (node, None), "w%04d" % node.wit.id))
 
@@ -2140,20 +2227,31 @@ class Direct:
                     continue
                 if not self.heap:
                     break
-                prio, wt, cost, _, _, target, what, why = \
+                prio, tries, wt, cost, _, _, target, what, why = \
                     heapq.heappop(self.heap)
                 if prio == 0 and target is not None and target in g.covered:
                     if len(self.heap) < LISTED:
                         self.count += 1
-                        heapq.heappush(self.heap, (1, wt, cost, 0, self.count,
-                                                   target, what, why))
+                        heapq.heappush(self.heap, (1, 0, wt, cost, 0,
+                                                   self.count, target, what,
+                                                   why))
                     continue
                 if prio == 1 and (only_new or batch and batch[0][0] == 0):
                     self.count += 1
-                    heapq.heappush(self.heap, (prio, wt, cost, 0, self.count,
-                                               target, what, why))
+                    heapq.heappush(self.heap, (prio, tries, wt, cost, 0,
+                                               self.count, target, what, why))
                     break
                 node, i = what
+                if prio == 0 and target is not None:
+                    done = self.tries.get(target, 0)
+                    if done > tries:
+                        # tried from another run meanwhile: back in line
+                        self.count += 1
+                        heapq.heappush(self.heap, (prio, done, wt, cost, 0,
+                                                   self.count, target, what,
+                                                   why))
+                        continue
+                    self.tries[target] = done + 1
                 if i is None:
                     # other results for what a witness asked, more rounds
                     for w2, how in self.varied(node):
@@ -3025,9 +3123,13 @@ class Direct:
         level, some = self.near(target)
         pool = list(some)
         if level is not None:
-            for a, o in self.static.above(d)[level:level + 2]:
-                pool += [n for n in self.went.get((a, not o), ())[:200]
-                         if n not in pool]
+            # ... and a few that went wrong at each decision further up:
+            # in a row of tests that each end the paragraph (IF it is of
+            # this year, do that and leave), the last one's other way is
+            # one value away from the run that took the first
+            for far, (a, o) in enumerate(self.static.above(d)[level:level + 60]):
+                pool += [n for n in self.went.get((a, not o), ())[
+                    :200 if far < 2 else 2] if n not in pool]
         for node in pool:
             b = self.block(node.trail, target, node.last)
             if b is not None:
@@ -3044,7 +3146,7 @@ class Direct:
         for _, _, node in near:
             b = self.block(node.trail, target, node.last)
             kind = node.trail[b[1]]
-            if kind not in kinds and len(kinds) < 10:
+            if kind not in kinds and len(kinds) < 40:
                 kinds.add(kind)
                 if node not in todo:
                     todo.append(node)
@@ -3061,10 +3163,17 @@ class Direct:
         for _, _, _, node in sorted(best.values(), key=lambda x: x[:3])[:4]:
             if node not in todo:
                 todo.insert(min(len(todo), 1), node)
+        # a pursuit that failed starts the next time from the runs it
+        # did not get to: what the first of them used up the others
+        # did not have
+        began = self.began.setdefault(target, set())
+        todo = [n for n in todo if n.wit.key() not in began] \
+            + [n for n in todo if n.wit.key() in began]
         done = 0
         while todo and done < 14 and target not in g.covered \
                 and self.left > 0 and time.time() < g.deadline:
             node = todo.pop(0)
+            began.add(node.wit.key())
             done += 1
             points = []
             own = [i for i, x in enumerate(node.trail) if x == (d, not want)]
@@ -3124,6 +3233,29 @@ class Direct:
                 if fresh or target in g.covered or self.left <= 0 \
                         or time.time() >= g.deadline:
                     break
+            if not fresh and target not in g.covered \
+                    and time.time() < g.deadline:
+                # nothing got on from this run.  The decision it is
+                # stopped at, with one digit changed in what it tests:
+                # in a row of tests on one number (IF it is of this
+                # year, do that and leave) the values that pass them all
+                # are far from every value they name, and the steps
+                # above go from one test to the next and never there.
+                # Once for the outcome and the decision.
+                b = self.block(node.trail, target, node.last)
+                if b is not None and b[0] > 0:
+                    x, o = node.trail[b[1]]
+                    for name, cands in self.digits(node, b[1], frozenset()):
+                        if (target, (x, not o), name) in self.swept:
+                            continue
+                        self.swept.add((target, (x, not o), name))
+                        cands = [c for c in cands
+                                 if c[0].key() not in self.shown]
+                        room, self.left = self.left, len(cands)
+                        self.tell(cands, why)
+                        self.left = room
+                        if target in g.covered:
+                            break
             # what was just made on purpose is gone on from first
             if self.verbose:
                 print("  node done:", len(fresh), "to go on from; left",
@@ -3179,9 +3311,12 @@ class Direct:
                           f"(line {line}) to go the other way")
                     g.log(f"direct:          {self.like.get(d, '')}")
             # the one most of them wait for, once more, with its steps
-            top = sorted(at_one.items(), key=lambda x: -x[1])[:1]
+            # (COBUL_DIRECT_LOG: the three most waited for, however few)
+            every = bool(os.environ.get("COBUL_DIRECT_LOG"))
+            top = sorted(at_one.items(), key=lambda x: -x[1])[:3 if every
+                                                               else 1]
             for (d, line), n in top:
-                if n >= 10:
+                if n >= 10 or every:
                     for o in (True, False):
                         if (d, o) not in g.covered and (
                                 d, o) not in (g.unreachable or ()):
@@ -3341,7 +3476,10 @@ class Direct:
                 self.stats["waiting"] = self.stats.get("waiting", 0) + 1
                 continue
             t0, r0 = time.time(), self.stats["runs"]
-            ok = self.pursue(t, PER_TARGET)
+            # (once more goes further: the runs it made before cost
+            # nothing now, and what it gave up for want of effort is
+            # where it has to go on)
+            ok = self.pursue(t, PER_TARGET * (1 + min(fails, 3)))
             if os.environ.get("COBUL_DIRECT_LOG"):
                 g.log(f"direct: pursuit of {t}: {'taken' if ok else 'not'} "
                       f"in {time.time() - t0:.1f}s, "

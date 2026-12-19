@@ -120,6 +120,20 @@ def test_a_record_looked_at_ahead_and_held(tmp_path_factory):
     assert made, [w["origin"] for w in witnesses(out)]
 
 
+def test_a_copy_of_items_that_records_set(tmp_path_factory):
+    """programs/COPYSET.cbl: what the main line tests is a copy of items
+    that records set by name; a date is a copy of three (year, month,
+    day), each set by a record of its own, and the first test is on all
+    six digits.  The records are looked for where the item is copied
+    from, and one change puts in a record for each part."""
+    out, summary = search(tmp_path_factory, "copyset", own_program("COPYSET"))
+    assert summary["outcomes_possible"] == 30
+    assert summary["outcomes_covered"] == 30
+    how = [w["origin"] for w in witnesses(out)]
+    assert any("a record that sets it" in x or "records that set its parts"
+               in x for x in how if "RUN-DATE" in x), how
+
+
 def test_an_early_end_stands_in_front_of_what_comes_later(tmp_path_factory):
     """programs/EARLYEND.cbl: a first paragraph ends the program when
     what it reads is not right, itself (STOP RUN) or through a routine

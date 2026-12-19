@@ -1116,6 +1116,23 @@ left open, by kind, and writes `blocked.jsonl` (`blockers`).
   that is the read, and it is tried first from then on.
   `programs/AHEAD.cbl`: 30 of 30 in a second (12 before; the paragraph
   method 11).
+- **Records that set what an item is a copy of, and an item set part
+  by part** (`by_parts`). What a decision tests may be a copy of an item
+  that records set by name (IF ... MOVE one date ELSE MOVE another), or
+  of several: the year, the month and the day each have a record, and
+  the test is `IF the-date NOT NUMERIC`. The records are looked for at
+  every place the run copied the item from; where none sets all of it,
+  one change puts in a record for each item inside it.
+  `programs/COPYSET.cbl`: 30 of 30 in a second.
+- **The outcome the list tried least comes first** (`tries`): one that
+  a hundred runs come near and none takes is not tried from each of
+  them before the next is tried once. A program under a harness with
+  by-name records for 100 items: full coverage of what can be reached in
+  60 s instead of 210.
+- **A pursuit that failed** starts the next time from the runs it did
+  not get to, with more to spend; it also starts from runs that went
+  wrong far above the outcome, and at the decision such a run is
+  stopped at it tries the one-digit changes once.
 - **A run that is gone on from has its results as the run gave them**,
   one for each thing it asked, in order (as a witness that is kept has).
 - Of the runs that come to a decision the shorter are tried first; the
