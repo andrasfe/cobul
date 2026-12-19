@@ -127,6 +127,7 @@ class Static:
         self._touch = {}
         self._under, self._weight, self._rweight = None, {}, {}
         self.cond = {}          # decision -> its condition, as the code has it
+        self.arm_feed = {}      # arm -> line of the statement that read before
         self._recipes = None
         self._copy_at = None
         self._feed = None       # line of the last statement that reads,
@@ -401,6 +402,8 @@ class Static:
             self.arm_w.setdefault(arm, set()).add(r)
         if stack:
             self.own_w.setdefault(stack[-1], set()).add(r)
+            if self._feed is not None:
+                self.arm_feed.setdefault(stack[-1], self._feed)
 
     def decision(self, d, cond, stack, label):
         self.parent[d] = stack[-1] if stack else None
@@ -749,10 +752,19 @@ class Static:
                     seen.add((arm, dr, d0, d1))
                     self._recipes.setdefault(dr, []).append(
                         (d0, d1, need, (sr, s0, size, sfid, dfid), feed, arm))
+            # (an item given a fixed value under a test of what a record
+            # says: WHEN 'FLAG' IF IN-TEXT = 'Y' SET FLAG-ON TO TRUE.  The
+            # statement that read is the one before the tests: that of
+            # the arm, or of an arm around it)
+            def feed_of(arm):
+                a, n = arm, 0
+                while a is not None and n < 4000:
+                    if a in self.arm_feed:
+                        return self.arm_feed[a]
+                    a = self.parent.get(a[0])
+                    n += 1
+                return None
             feeds = {}
-            for c in self.copies:
-                if c[8] is not None:
-                    feeds.setdefault(c[8], c[9])
             for arm, wrote in self.own_w.items():
                 need = None
                 for root, lo, hi in wrote:
@@ -762,8 +774,10 @@ class Static:
                         need = self.needs(arm) or ()
                     if not need:
                         break
+                    if arm not in feeds:
+                        feeds[arm] = feed_of(arm)
                     self._recipes.setdefault(root, []).append(
-                        (lo, hi, need, None, feeds.get(arm), arm))
+                        (lo, hi, need, None, feeds[arm], arm))
         return self._recipes
 
     def weight(self, arm):
@@ -1056,6 +1070,8 @@ class Direct:
         self.cache = collections.OrderedDict()  # inputs (key) -> node
         self.hot = collections.OrderedDict()    # runs whose events are held
         self._bring = {}
+        self.like = {}              # decision -> what it is like (blockers)
+        self.trace = None           # explain(): the steps of a pursuit
         self.aim = None             # the outcome a pursuit is for
         self.effort = 0             # goals a pursuit may still look at
         self.visiting = set()
@@ -2644,17 +2660,36 @@ class Direct:
         if at is None and node.before(goal, lim) is not None:
             yield node
             return
+        tr = self.trace is not None
+        if tr:
+            self.say(depth, f"goal: decision {d} (line {self.lines.get(d)}) "
+                     f"{'true' if want else 'false'}"
+                     + (f" at {at}" if at is not None else "")
+                     + (f", before decision {before[0]}'s time {before[1]}"
+                        if before else ""))
         if depth <= 0 or self.left <= 0 or time.time() >= g.deadline \
                 or self.aim in g.covered:
+            if tr:
+                self.say(depth, "  given up: " + (
+                    "too deep" if depth <= 0 else "no runs left for it"
+                    if self.left <= 0 else "no time left"
+                    if time.time() >= g.deadline else "taken meanwhile"))
             return
         if at is None:
             b = self.block(node.trail, goal, node.last, keep) if lim is None \
                 else self.block(node.trail[:lim], goal, None, keep)
             if b is None:
+                if tr:
+                    self.say(depth, "  no decision of the run is known to "
+                             "lead to it")
                 return
             level, at = b
             if level > 0:
                 x, o = node.trail[at]
+                if tr:
+                    self.say(depth, f"  not come to: first decision {x} (line "
+                             f"{self.lines.get(x)}) the other way, {level} "
+                             f"levels above it")
                 for n2 in itertools.islice(self.achieve(
                         node, (x, not o), pinned, depth - 1, why, at=at,
                         keep=keep), 3):
@@ -2664,7 +2699,13 @@ class Direct:
                 return
         key = (goal, at, before, node.wit.key(), frozenset(pinned), keep)
         if key in self.visiting or self.effort <= 0:
+            if tr:
+                self.say(depth, "  given up: " + (
+                    "being worked on already (a circle)"
+                    if key in self.visiting else "no effort left for it"))
             return
+        if tr:
+            self.say(depth, "  " + self.shape(node, at))
         # (a guard against going round in a circle, for as long as
         # this goal is being worked on; and a count of the goals
         # looked at, since those whose runs are known cost no run)
@@ -2705,6 +2746,14 @@ class Direct:
                 elif trail != base:
                     lv = (self.block(list(trail), goal) or (99, 0))[0]
                     moved.append((rank, lv, len(moved), w2, item))
+            if tr:
+                same = sum(1 for w2, _, _, _ in cands
+                           if w2.key() in by_key
+                           and by_key[w2.key()][1] == base)
+                self.say(depth, f"  {len(cands)} values for what it tests: "
+                         f"{len(by_key)} run, {len(hits)} took it, "
+                         f"{len(inner)} changed its condition, {len(moved)} "
+                         f"changed the run elsewhere, {same} changed nothing")
             for _, _, w2 in sorted(hits, key=lambda x: x[:2])[:6]:
                 n2 = self.played(w2)
                 if n2 is not None:
@@ -2787,6 +2836,11 @@ class Direct:
             if self.verbose:
                 print("  " * (40 - depth), "   set by:",
                       [(j, node.trail[j]) for j in near], flush=True)
+            if tr:
+                self.say(depth, "  set in this run by: " + (", ".join(
+                    f"decision {node.trail[j][0]} (line "
+                    f"{self.lines.get(node.trail[j][0])}) at {j}"
+                    for j in near[:8]) or "nothing known"))
             for j in near:
                 x, o = node.trail[j]
                 yield from by(itertools.islice(self.achieve(
@@ -2798,6 +2852,15 @@ class Direct:
             # what would set what it tests is under a decision the run
             # did not come to before this one: there first, then here
             mine, asked = (d, nth), 0
+            if tr:
+                ws = self.static.writers(d)
+                self.say(depth, f"  could be set under {len(ws)} outcomes: "
+                         + ", ".join(
+                             f"{a[0]} (line {self.lines.get(a[0])}) "
+                             f"{'T' if a[1] else 'F'}"
+                             + ("" if node.before(a, at) is None else " taken")
+                             + (" copy" if self.static.brings(a) else "")
+                             for a in ws[:8]))
             for arm in self.static.writers(d):
                 if asked >= WRITERS:
                     break
@@ -3037,6 +3100,15 @@ class Direct:
                 if n >= 10:
                     g.log(f"direct:   {n:5d}  of them wait for decision {d} "
                           f"(line {line}) to go the other way")
+                    g.log(f"direct:          {self.like.get(d, '')}")
+            # the one most of them wait for, once more, with its steps
+            top = sorted(at_one.items(), key=lambda x: -x[1])[:1]
+            for (d, line), n in top:
+                if n >= 10:
+                    for o in (True, False):
+                        if (d, o) not in g.covered and (
+                                d, o) not in (g.unreachable or ()):
+                            self.explain((d, o))
 
     def stopped_by(self, node, at):
         """(the kind of thing a run's decision is stopped by, details)"""
@@ -3066,9 +3138,92 @@ class Direct:
             kind = "a value worked out from inputs"
         else:
             kind = "an item of unknown origin"
+        ws = st.writers(e["id"])
+        self.like[e["id"]] = self.shape(node, at)
         return kind, {"at_decision": e["id"],
                       "line": e.get("at", {}).get("line"), "items": names,
-                      "writers": len(st.writers(e["id"]))}
+                      "writers": len(ws), "like": self.like[e["id"]]}
+
+    def shape(self, node, at):
+        """What a decision of a run is like, without its names: for
+        whoever improves the search from a log that cannot be shown."""
+        st = self.static
+        e = node.events[at]
+        tests = []
+        for part in e.get("parts", []):
+            sides = []
+            for side in ("left", "right"):
+                name, item, some = self.operand(part, side)
+                if not name:
+                    v = part.get(side)
+                    sides.append("-" if v is None else
+                                 f"literal({len(str(v))})")
+                    continue
+                loc = self.locate(item)
+                f = loc[0] if loc else {}
+                srcs = self.sources(item, node, at, some)
+                recs = [x for x in st.recipes().get(loc[1]["id"], ())
+                        if x[0] <= loc[2] and loc[2] + f.get("size", 0) <= x[1]
+                        ] if loc else []
+                kinds = {}
+                for s in srcs:
+                    kinds[s.kind] = kinds.get(s.kind, 0) + 1
+                sides.append(
+                    f"{f.get('type', '?')}({f.get('size', '?')})"
+                    + ("[part]" if some else "")
+                    + (f" in {loc[1].get('storage', '?')}" if loc else "")
+                    + (f" level {f.get('level')}" if f.get("level") else "")
+                    + f" sources {kinds or 'none'}"
+                    + (f" recipes {len(recs)} ({sum(1 for x in recs if x[3])}"
+                       f" with a value, {sum(1 for x in recs if x[4] is not None)}"
+                       f" after a read)" if recs else ""))
+            tests.append(f"[{sides[0]}] {part.get('op')} [{sides[1]}] "
+                         f"is {part.get('result')}")
+        if not tests:
+            tests = [f"a statement's condition ({e.get('stmt', '?')})"]
+        ws = st.writers(e["id"])
+        return ("; ".join(tests) + f" | set in this run by "
+                f"{len(self.culprits(node.trail, at, e))} decisions, could be "
+                f"under {len(ws)} ({sum(1 for a in ws if st.brings(a))} with "
+                f"a copy, {sum(1 for a in ws if node.before(a, at) is not None)}"
+                f" taken before) | the run: {len(node.externals)} things "
+                f"asked, {len(node.trail)} decisions, this one at {at}")
+
+    def say(self, depth, text):
+        if self.trace is not None and len(self.trace) < 400:
+            self.trace.append("  " * max(0, 40 - depth) + text)
+
+    def explain(self, target, seconds=40):
+        """One pursuit of an outcome once more, with what was done on
+        the way in the log (no names: decisions by number and line)."""
+        g = self.g
+        was = g.deadline
+        g.deadline = time.time() + seconds
+        self.trace = []
+        try:
+            r0 = self.stats["runs"]
+            ok = self.pursue(target, PER_TARGET)
+            lines = self.trace
+        finally:
+            self.trace = None
+            g.deadline = was
+        g.log(f"direct: decision {target[0]} (line "
+              f"{self.lines.get(target[0])}) to go "
+              f"{'true' if target[1] else 'false'}, once more: "
+              f"{'taken' if ok else 'not taken'}, "
+              f"{self.stats['runs'] - r0} runs")
+        # (the same lines again and again say nothing more)
+        seen, shown = {}, 0
+        for line in lines:
+            key = line.strip()
+            seen[key] = seen.get(key, 0) + 1
+            if seen[key] == 1 and shown < 70:
+                shown += 1
+                g.log("direct:  " + line[:600])
+        again = sum(n - 1 for n in seen.values())
+        if again or len(seen) > shown:
+            g.log(f"direct:  ... {len(seen) - shown} more steps, "
+                  f"{again} repeats of steps above")
 
     def pursuits(self, failed, seconds):
         """Pursuits for a while: the outcomes nearest to a known run
@@ -3092,6 +3247,15 @@ class Direct:
                 break
             if t in g.covered:
                 continue
+            # what is behind a decision whose own pursuit failed waits
+            # for it: thousands of outcomes may be behind one decision,
+            # and each would fail at it once more, at the cost of a pursuit
+            firsts = self.firsts(t)
+            if firsts and all(x != t and x not in g.covered
+                              and failed.get(x, 0) > fails for x in firsts):
+                failed[t] = fails + 1
+                self.stats["waiting"] = self.stats.get("waiting", 0) + 1
+                continue
             t0, r0 = time.time(), self.stats["runs"]
             ok = self.pursue(t, PER_TARGET)
             if os.environ.get("COBUL_DIRECT_LOG"):
@@ -3103,6 +3267,21 @@ class Direct:
             else:
                 failed[t] = fails + 1
         return got, done
+
+    def firsts(self, target):
+        """The outcomes that have to be taken first for this one, in the
+        runs nearest to it: the decisions around it that went the other
+        way there.  Empty when a run comes to its own decision."""
+        out = set()
+        for node in self.near(target, 5)[1]:
+            b = self.block(node.trail, target, node.last)
+            if b is None:
+                continue
+            if b[0] == 0:
+                return set()
+            x, o = node.trail[b[1]]
+            out.add((x, not o))
+        return out
 
     def open_targets(self):
         g = self.g

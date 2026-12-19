@@ -7,6 +7,8 @@
       * of direct.py: an item is set under a decision (WHEN its name)
       * that a run never comes to unless a record with that name is
       * put into what it reads, before the record that is there.
+      * One item (P-DEBUG) is not given what the record has but a
+      * fixed value, when the record says ON.
        ENVIRONMENT DIVISION.
        INPUT-OUTPUT SECTION.
        FILE-CONTROL.
@@ -29,6 +31,7 @@
        01  P-LIMIT             PIC 9(4) VALUE 0.
        01  P-REGION            PIC X(4) VALUE SPACES.
        01  P-COUNT             PIC 9(4) VALUE 0.
+       01  P-DEBUG             PIC X VALUE 'N'.
        01  W-CODE              PIC X(4) VALUE SPACES.
        01  W-AMOUNT            PIC 9(4) VALUE 0.
        01  W-FLAG              PIC X(4) VALUE SPACES.
@@ -45,6 +48,9 @@
               IF P-REGION = 'EAST' AND P-COUNT = 3
                  DISPLAY 'EAST, THREE'
               END-IF
+           END-IF
+           IF P-DEBUG = 'Y'
+              DISPLAY 'DEBUG IS ON'
            END-IF
            PERFORM ONE-WORK
            IF W-CODE = 'STOP'
@@ -67,6 +73,10 @@
                  WHEN 'LIMIT'   MOVE IN-NUM  TO P-LIMIT
                  WHEN 'REGION'  MOVE IN-TEXT TO P-REGION
                  WHEN 'COUNT'   MOVE IN-NUM  TO P-COUNT
+                 WHEN 'DEBUG'
+                    IF IN-TEXT = 'ON  '
+                       MOVE 'Y' TO P-DEBUG
+                    END-IF
                  WHEN OTHER     CONTINUE
               END-EVALUATE
               GO TO READ-PARMS

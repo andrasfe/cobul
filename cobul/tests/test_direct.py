@@ -135,9 +135,10 @@ def test_items_set_by_name_from_the_input(tmp_path_factory):
     with its name is read: the search has to put such a record in front
     of what is read, with the value the test wants, and for IF P-REGION
     = 'EAST' AND P-COUNT = 3 two of them, without making the first into
-    the second."""
+    the second.  P-DEBUG is given a fixed value under WHEN 'DEBUG' IF
+    IN-TEXT = 'ON': the record has to say both."""
     out, summary = search(tmp_path_factory, "byname", own_program("BYNAME"))
-    assert summary["outcomes_covered"] == summary["outcomes_possible"] == 36
+    assert summary["outcomes_covered"] == summary["outcomes_possible"] == 42
     def names(w):
         return {bytes.fromhex(v["hex"]).decode("latin-1").strip()
                 for r in w["results"]
