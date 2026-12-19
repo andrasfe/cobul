@@ -3737,6 +3737,14 @@ class Direct:
                    if node.trail[i] == (d, not want)), None)
         say(f"run: {len(node.trail)} decisions, {len(node.externals)} things "
             f"asked; {(d, want) in set(node.trail) and 'takes it' or 'does not take it'}")
+        for k, x in enumerate(node.externals):
+            res = x.get("result") or {}
+            say(f"  asked {k}: {x.get('_cmd', '').strip()}"
+                + (f" from {x['_from']}" if x.get("_from") else "")
+                + f" -> status {res.get('status', '-')}, gives "
+                + (", ".join(self.t.fields[int(f[1:])]["name"]
+                             if f.startswith("#") and f[1:].isdigit() else f
+                             for f in (res.get("fields") or {})) or "nothing"))
         if at is None:
             b = self.block(node.trail, target, node.last)
             if b is None:
@@ -3763,7 +3771,11 @@ class Direct:
                 srcs = self.sources(item, node, at, some)
                 say(f"  {name}: {len(srcs)} places it is had from")
                 for s in srcs[:8]:
-                    say(f"    {s.kind} k={s.k} lag={s.lag} "
+                    x = node.externals[s.k] if s.k is not None \
+                        and s.k < len(node.externals) else {}
+                    say(f"    {s.kind} k={s.k} ({x.get('_cmd', '-').strip()}"
+                        f"{' from ' + str(x['_from']) if x.get('_from') else ''})"
+                        f" lag={s.lag} "
                         + ", ".join(f"{field(fid)}[{fo}:{fo + ln}]"
                                     for fid, fo, do, ln, size in s.pieces)
                         + ("" if not s.fixed else " | record says " + ", ".join(
