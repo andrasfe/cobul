@@ -61,7 +61,7 @@ PROBE_ALL = 20000   # an item with no more values than this: all are probed
 STUCK_SHARE = 0.2   # of the time, for runs that do not end, at most ...
 STUCK_ONE = 0.01    # ... and for one of them
 STUCK_NEW = 0.04    # ... for one that took something no other run takes
-LATER_DEEP = 40     # records put in place of a file's end for one such run
+LATER_DEEP = 150    # records put in place of a file's end for one such run
 LATER_TRIES = 16    # records tried in one place, changes tried for one of them
 LATER_RUNS = 1000   # runs made for that, for one such run
 LATER_FEW = 150     # ... for one that takes nothing new before its loop
@@ -1129,6 +1129,7 @@ class Direct:
         self.stuck_most = 0.0       # until when one that took something new may go on
         self.probe_secs = 0.0       # time given to probes
         self.seconds = 1.0          # the time of the search (run())
+        self.probe_bad = set()      # decisions whose probe fails as it is
         self.probe_misses = {}      # (decision, input) -> probes with no hit
         self.probed_all = set()     # (decision, input) given every value
         self.later_left = 0         # runs left for the later end of one run
@@ -2557,38 +2558,97 @@ class Direct:
                 not new or any(y in took for y in new))
         ended, stuck = [], []
         soon = self.soon
-        for c, dg in zip(cands, self.plays(cands, unstick=False, most=soon)):
-            if dg.get("end"):
-                ended.append((on({tuple(x) for x in dg["cov"]}), c, dg))
-            else:
-                stuck.append(c)
-        note(f"{'  ' * depth}  {len(ended)} end ("
-             f"{sum(1 for n, _, _ in ended if n)} of them having got as "
-             f"far), {len(stuck)} do not end")
-        best = next((x for x in ended if x[0]), None)
-        if best is not None:
-            return best[1], best[2]
-        for c in stuck[:3]:
-            if time.time() >= g.deadline:
-                break
-            self.later_left -= 5
-            r = self.partial(c)
-            trail = [(e["id"], e["outcome"]) for e in r.events
-                     if e.get("ev") == "decision" and e.get("prog") == g.program]
-            if not on(set(trail)):
-                continue
-            if soon and soon < g.max_events:
-                # (it got few events: does it end, given all?)
-                dg = self.plays([c], unstick=False)[0]
-                if dg.get("end"):
-                    if on({tuple(x) for x in dg["cov"]}):
-                        return c, dg
-                    continue
-            # (the first that gets as far is gone on from, and no
-            # other: they are alike, and each would be gone on from in
-            # turn)
+
+        def trail_of(r):
+            return [(e["id"], e["outcome"]) for e in r.events
+                    if e.get("ev") == "decision" and e.get("prog") == g.program]
+
+        def goes_round(trail):
+            """is the end of what was seen of a run a loop?"""
+            count, ways = {}, {}
+            for x, o in trail[-600:]:
+                count[x] = count.get(x, 0) + 1
+                ways.setdefault(x, set()).add(o)
+            return any(n >= 20 and len(ways[x]) == 1
+                       for x, n in count.items())
+
+        def go_on(c, r, trail):
+            """a run that gets as far and does not end: the next later end
+            (the first such is gone on from, and no other: they are
+            alike, and each would be gone on from in turn)"""
             return self.unstick(c, {"end": False, "trail": trail}, depth + 1,
                                 r, gain, put=True)
+        if len(cands) <= 2:
+            # A record or two in place of an end: each is looked at once,
+            # as far as it gets (that says whether it ends, and where it
+            # is when it does not), instead of run whole, looked at, and
+            # run whole again: in a large program each of those is slow.
+            for c in cands:
+                if time.time() >= g.deadline:
+                    break
+                self.later_left -= 5
+                r = self.partial(c)
+                fixed = self.realign(c, r.externals) if r.externals else None
+                if fixed is not None:
+                    c.results = fixed
+                    r = self.partial(c)
+                trail = trail_of(r)
+                if r.end is not None:
+                    dg = g.digest(r, closed=set())
+                    ended.append((on({tuple(x) for x in dg["cov"]}), c, dg))
+                    continue
+                stuck.append(c)
+                if not on(set(trail)):
+                    continue
+                if not goes_round(trail):
+                    # (it was not seen to its end, nor going round: whole)
+                    dg = self.plays([c], unstick=False)[0]
+                    if dg.get("end"):
+                        ended.append((on({tuple(x) for x in dg["cov"]}),
+                                      c, dg))
+                        continue
+                note(f"{'  ' * depth}  a record with which the run gets as "
+                     f"far and does not end: {len(r.externals)} things "
+                     f"asked, {len(trail)} decisions")
+                best = next((x for x in ended if x[0]), None)
+                if best is not None:
+                    return best[1], best[2]
+                return go_on(c, r, trail)
+            note(f"{'  ' * depth}  {len(ended)} end ("
+                 f"{sum(1 for n, _, _ in ended if n)} of them having got as "
+                 f"far), {len(stuck)} do not end")
+            best = next((x for x in ended if x[0]), None)
+            if best is not None:
+                return best[1], best[2]
+        else:
+            for c, dg in zip(cands, self.plays(cands, unstick=False,
+                                               most=soon)):
+                if dg.get("end"):
+                    ended.append((on({tuple(x) for x in dg["cov"]}), c, dg))
+                else:
+                    stuck.append(c)
+            note(f"{'  ' * depth}  {len(ended)} end ("
+                 f"{sum(1 for n, _, _ in ended if n)} of them having got as "
+                 f"far), {len(stuck)} do not end")
+            best = next((x for x in ended if x[0]), None)
+            if best is not None:
+                return best[1], best[2]
+            for c in stuck[:3]:
+                if time.time() >= g.deadline:
+                    break
+                self.later_left -= 5
+                r = self.partial(c)
+                trail = trail_of(r)
+                if not on(set(trail)):
+                    continue
+                if soon and soon < g.max_events and not goes_round(trail):
+                    # (it got few events: does it end, given all?)
+                    dg = self.plays([c], unstick=False)[0]
+                    if dg.get("end"):
+                        if on({tuple(x) for x in dg["cov"]}):
+                            return c, dg
+                        continue
+                return go_on(c, r, trail)
         if nest:
             for _, c, dg in ended[:2]:
                 node = self.played(c)
@@ -3346,6 +3406,8 @@ class Direct:
         d, o = node.trail[at]
         want = (d, not o)
         info = self.probe_of.get(d)
+        if d in self.probe_bad:
+            return None             # (its probe failed as it is, before)
         if info is None or (node.wit.key(), at) in self.probed_seen \
                 or self.left <= 0 or time.time() >= g.deadline:
             return None
@@ -3383,11 +3445,15 @@ class Direct:
             # (why not, counted: the log's direct line says it)
             why_not = self.stats.setdefault("probe_none", {})
             why_not[g.probe_why] = why_not.get(g.probe_why, 0) + 1
+            if str(g.probe_why).startswith("the probe fails"):
+                self.probe_bad.add(d)
             return None
         cands = []
         try:
             n = info["probe"]
-            base = c.probe(n, [[]], brief=True)[0].get("decisions", [])
+            saves = info.get("probe_saves")
+            base = c.probe(n, [[]], brief=True,
+                           bases=saves)[0].get("decisions", [])
             way = [(x["id"], x["outcome"]) for x in base if x["id"] != d]
 
             def judge(rs):
@@ -3407,7 +3473,8 @@ class Direct:
             for src in inputs[:16]:
                 f = src.f
                 if f.get("type") != "numeric":
-                    cands += self.probed_text(c, n, judge, node, src, compared, d)
+                    cands += self.probed_text(c, n, judge, node, src, compared,
+                                              d, saves)
                     continue
                 v = self.number_in(node.wit, src)
                 if v is None:
@@ -3418,7 +3485,8 @@ class Direct:
                 def trial(x):
                     return [{"name": f["name"], "value": f"{x:.{scale}f}"}]
                 xs = self.numbers_to_probe(v, f)
-                rs = judge(c.probe(n, [trial(x) for x in xs], brief=True))
+                rs = judge(c.probe(n, [trial(x) for x in xs], brief=True,
+                                   bases=saves))
                 hits = [x for x, r in zip(xs, rs) if r]
                 if not hits and (d, f["name"]) not in self.probed_all:
                     # (then every value, once for a decision and input)
@@ -3427,7 +3495,7 @@ class Direct:
                             if x not in set(xs)]
                     if more:
                         rs2 = judge(c.probe(n, [trial(x) for x in more],
-                                            brief=True))
+                                            brief=True, bases=saves))
                         xs, rs = xs + more, rs + rs2
                         hits = [x for x, r in zip(xs, rs) if r]
                 self.stats["probe_trials"] = \
@@ -3450,7 +3518,8 @@ class Direct:
                     mid = round((lo + hi) / 2, scale)
                     if mid in (lo, hi):
                         break
-                    r = judge(c.probe(n, [trial(mid)], brief=True))[0]
+                    r = judge(c.probe(n, [trial(mid)], brief=True,
+                                      bases=saves))[0]
                     if r:
                         hi = mid
                     else:
@@ -3471,7 +3540,7 @@ class Direct:
             self.stats["probe_hits"] = self.stats.get("probe_hits", 0) + 1
         return hit
 
-    def probed_text(self, c, n, judge, node, src, compared, d):
+    def probed_text(self, c, n, judge, node, src, compared, d, saves=None):
         """probed() for an item of text: every value of a code of one or
         two characters, else the values the program compares it with
         anywhere and those the decision compares"""
@@ -3493,7 +3562,7 @@ class Direct:
         if size <= 2:
             self.probed_all.add((d, f["name"]))
         rs = judge(c.probe(n, [[{"name": f["name"], "value": x}] for x in xs],
-                           brief=True))
+                           brief=True, bases=saves))
         self.stats["probe_trials"] = self.stats.get("probe_trials", 0) + len(xs)
         out = []
         for x in [x for x, r in zip(xs, rs) if r][:3]:

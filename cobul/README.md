@@ -524,7 +524,13 @@ program's function with entry -30 so that it jumps to the probe, reports
 every decision the probe makes as a decision event would (`{"id",
 "outcome", "parts"}`), and puts every data item back as it was. A trial costs
 microseconds (a thousand in 5 ms for `programs/PROBECALC.cbl`), and the copy
-goes on afterwards as if nothing had been tried. A trial in which a test on
+goes on afterwards as if nothing had been tried. With `"bases": [...]` (the
+probe's `probe_saves`, below) only the storage the probe names is copied and
+put back, not all the program has: a program with large tables would
+otherwise be copied whole for every probe. A fault in a probe's code (a
+subscript that reaches outside its table with a trial's value) is that
+trial's: the reply has `{"error": "signal 11 in the probe", "signal": 11}`
+for it and the copy goes on (`programs/PROBEFAULT.cbl`). A trial in which a test on
 the way goes another way says that with those values the run would not come
 to the decision.
 
@@ -533,8 +539,10 @@ to the decision.
 (`"probe": 3, "anchor": 0, "probe_lines": [28, 29, 32]`), the fields it is
 given (`"probe_inputs": [2, 3, 4]`: those its way reads before it writes
 them; with `-fcobul-code` a `MOVE` or an arithmetic statement counts as
-writing its targets, so what the way works out is not among them), and lists
-the anchors (`"anchors": [{"n": 0, "line": 43, "para": 1}]`). `stops` takes
+writing its targets, so what the way works out is not among them), the
+storage that holds what it names (`"probe_saves": [1, 4]`: numbers of level
+01/77 items), and lists the anchors
+(`"anchors": [{"n": 0, "line": 43, "para": 1}]`). `stops` takes
 `"anchors": [n, ...]` with the event type `"anchor"`.
 
 `witgen.py` compiles with probes. `direct.py` uses them where a decision
@@ -1214,7 +1222,10 @@ left open, by kind, and writes `blocked.jsonl` (`blockers`).
   tests get the first two fifths of that and the later end the rest. The
   log's `stuck_s` and `probe_s` are the seconds given to them and to
   probes, and `probe_none` says why a copy could not be stopped where a
-  probe begins, with how often.
+  probe begins, with how often. A record put in place of a file's end is
+  looked at once, as far as its run gets (that says whether it ends, and
+  where it is when it does not), instead of run whole, looked at and run
+  whole again.
   A change counts as this run with an end when the run is as it was
   until it reads what the change gives, and still takes what it took up
   to the loop that no other run does. The changes tried are runs that

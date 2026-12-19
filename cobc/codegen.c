@@ -12441,8 +12441,29 @@ struct cobul_pin {
 	struct cb_field	**wr;
 	int		nwr;
 	int		wr_alloc;
+	struct cb_field	**all;		/* every item the probe names */
+	int		nall;
+	int		all_alloc;
 	int		nokill;		/* under a condition: nothing is written for sure */
 };
+
+static void
+cobul_pin_name (struct cobul_pin *p, struct cb_field *f)
+{
+	int	i;
+
+	for (i = 0; i < p->nall; i++) {
+		if (p->all[i] == f) {
+			return;
+		}
+	}
+	if (p->nall == p->all_alloc) {
+		p->all_alloc = p->all_alloc * 2 + 16;
+		p->all = cobc_realloc (p->all, sizeof (struct cb_field *)
+					       * (size_t)p->all_alloc);
+	}
+	p->all[p->nall++] = f;
+}
 
 static void
 cobul_pin_read (struct cobul_pin *p, struct cb_field *f)
@@ -12453,6 +12474,7 @@ cobul_pin_read (struct cobul_pin *p, struct cb_field *f)
 	if (!f) {
 		return;
 	}
+	cobul_pin_name (p, f);
 	/* written before, itself or a group it is part of */
 	for (g = f; g; g = g->parent) {
 		for (i = 0; i < p->nwr; i++) {
@@ -12477,7 +12499,11 @@ cobul_pin_read (struct cobul_pin *p, struct cb_field *f)
 static void
 cobul_pin_write (struct cobul_pin *p, struct cb_field *f)
 {
-	if (!f || p->nokill) {
+	if (!f) {
+		return;
+	}
+	cobul_pin_name (p, f);
+	if (p->nokill) {
 		return;
 	}
 	if (p->nwr == p->wr_alloc) {
@@ -12667,6 +12693,34 @@ cobul_json_inputs (FILE *fp, const struct cobul_pspec *sp)
 		}
 	}
 	fputc (']', fp);
+	/* ,"probe_saves":[base, ...]: the storage (level 01/77 items) that
+	   holds what the probe names: all it can change, so all the runtime
+	   has to put back after it */
+	fputs (",\"probe_saves\":[", fp);
+	n = 0;
+	for (i = 0; i < pin.nall; i++) {
+		const int	idx = cobul_field_index (pin.all[i]);
+		int		j, b;
+
+		if (idx < 0) {
+			continue;
+		}
+		b = cobul_flds[idx].base;
+		for (j = 0; j < i; j++) {
+			const int k = cobul_field_index (pin.all[j]);
+
+			if (k >= 0 && cobul_flds[k].base == b) {
+				break;
+			}
+		}
+		if (j == i && b >= 0) {
+			fprintf (fp, "%s%d", n++ ? "," : "", b);
+		}
+	}
+	fputc (']', fp);
+	if (pin.all) {
+		cobc_free (pin.all);
+	}
 	if (pin.in) {
 		cobc_free (pin.in);
 	}

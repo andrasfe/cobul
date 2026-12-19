@@ -37,6 +37,7 @@
 
 #ifndef	_WIN32
 #include <signal.h>
+#include <setjmp.h>
 #include <fcntl.h>
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -2302,16 +2303,35 @@ static const char	*set_field (const struct jv *, const struct jv *,
    paragraph that lead to a decision, and the decision), and the items
    are put back as they were.  The reply has, for each trial, the
    decisions the probe made, as in a decision event: {"id","outcome",
-   "parts"} ("brief": true: without the parts), or the error of a SET. */
+   "parts"} ("brief": true: without the parts), or the error of a SET or
+   of a fault in the probe.  "bases": [n, ...]: only this storage is put
+   back (what the probe names: its "probe_saves"), not all of it. */
+/* a fault in a probe's code (a subscript that is no subscript with the
+   values of a trial, a pointer that points nowhere): the trial is said
+   to have failed and the copy goes on */
+static sigjmp_buf	probe_jmp;
+static volatile int	probe_sig = 0;
+
+static void
+probe_fault (int sig)
+{
+	probe_sig = sig;
+	siglongjmp (probe_jmp, 1);
+}
+
 static const char *
 cmd_probe (const struct jv *cmd, struct sb *out)
 {
+	static const int	sigs[] = { SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT };
 	const struct act	*a = top_act ();
 	const struct jv		*n = j_get (cmd, "n");
 	const struct jv		*trials = j_get (cmd, "trials");
+	const struct jv		*only = j_get (cmd, "bases");
 	cob_cobul_prog		*p;
 	unsigned char		**save;
+	char			*keep;
 	cob_global		*glob = cob_get_global_ptr ();
+	struct sigaction	old[5], act;
 	int			i, t;
 
 	if (!a) {
@@ -2327,9 +2347,25 @@ cmd_probe (const struct jv *cmd, struct sb *out)
 	if (!trials || trials->t != J_ARR) {
 		return "trials must be a list of lists of values";
 	}
+	if (only && only->t != J_ARR) {
+		return "bases must be a list of numbers";
+	}
+	/* what is put back after each trial: all the program's storage, or
+	   with "bases" (the probe's "probe_saves": what it names) only that */
+	keep = cob_malloc ((size_t)(p->nbases + 1));
+	for (i = 0; i < p->nbases; i++) {
+		keep[i] = only ? 0 : 1;
+	}
+	for (i = 0; only && i < only->n; i++) {
+		const long b = only->items[i]->t == J_NUM
+			     ? atol (only->items[i]->s) : -1;
+		if (b >= 0 && b < p->nbases) {
+			keep[b] = 1;
+		}
+	}
 	save = cob_malloc (sizeof (unsigned char *) * (size_t)(p->nbases + 1));
 	for (i = 0; i < p->nbases; i++) {
-		unsigned char	*addr = base_addr (p, i);
+		unsigned char	*addr = keep[i] ? base_addr (p, i) : NULL;
 
 		if (addr && p->bases[i].size > 0) {
 			save[i] = cob_malloc ((size_t)p->bases[i].size);
@@ -2337,6 +2373,13 @@ cmd_probe (const struct jv *cmd, struct sb *out)
 		} else {
 			save[i] = NULL;
 		}
+	}
+	memset (&act, 0, sizeof (act));
+	act.sa_handler = probe_fault;
+	sigemptyset (&act.sa_mask);
+	act.sa_flags = SA_NODEFER;
+	for (i = 0; i < 5; i++) {
+		sigaction (sigs[i], &act, &old[i]);
 	}
 	probe_brief = j_bool (cmd, "brief");
 	sb_put (out, ",\"results\":[");
@@ -2375,21 +2418,32 @@ cmd_probe (const struct jv *cmd, struct sb *out)
 			probe_nout = 0;
 			dec_parts.n = 0;
 			dec_nparts = 0;
+			probe_sig = 0;
 			probing = 1;
 			p->probe = (int)atol (n->s);
-			(void)p->call (-30);
-			probing = 0;
-			sb_put (out, "{\"decisions\":[");
-			if (probe_nout) {
-				sb_put (out, probe_out.s);
+			if (sigsetjmp (probe_jmp, 1) == 0) {
+				(void)p->call (-30);
 			}
-			sb_put (out, "]}");
+			probing = 0;
+			if (probe_sig) {
+				sb_printf (out, "{\"error\":\"signal %d in the "
+					   "probe\",\"signal\":%d}",
+					   (int)probe_sig, (int)probe_sig);
+				dec_parts.n = 0;
+				dec_nparts = 0;
+			} else {
+				sb_put (out, "{\"decisions\":[");
+				if (probe_nout) {
+					sb_put (out, probe_out.s);
+				}
+				sb_put (out, "]}");
+			}
 		}
 		/* everything as it was */
 		for (i = 0; i < p->nbases; i++) {
-			unsigned char	*addr = base_addr (p, i);
+			unsigned char	*addr = save[i] ? base_addr (p, i) : NULL;
 
-			if (addr && save[i]) {
+			if (addr) {
 				memcpy (addr, save[i], (size_t)p->bases[i].size);
 			}
 		}
@@ -2399,10 +2453,16 @@ cmd_probe (const struct jv *cmd, struct sb *out)
 		}
 	}
 	sb_putc (out, ']');
+	for (i = 0; i < 5; i++) {
+		sigaction (sigs[i], &old[i], NULL);
+	}
 	for (i = 0; i < p->nbases; i++) {
-		cob_free (save[i]);
+		if (save[i]) {
+			cob_free (save[i]);
+		}
 	}
 	cob_free (save);
+	cob_free (keep);
 	return NULL;
 }
 

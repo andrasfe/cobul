@@ -129,17 +129,20 @@ class Session:
         self.cmd("set", name=field, value=value, hex=hex, prog=prog)
 
     def probe(self, n: int, trials: list[list[dict]],
-              brief: bool = False) -> list[dict]:
+              brief: bool = False, bases: list[int] | None = None) -> list[dict]:
         """Probe n of the program the copy is stopped in (compiled with
         -fcobul-probes): the statements of a paragraph that lead to a
         decision, and the decision, run once for each trial with the
         trial's values set first (each as for set(): {"name": ..,
         "value": ..} or {"name": .., "hex": ..}); the data items are put
         back after each.  Returns, for each trial, {"decisions": [{"id",
-        "outcome", "parts"}, ...]} or {"error": ...}; brief: without the
-        parts."""
+        "outcome", "parts"}, ...]} or {"error": ...} (a value that cannot
+        be set; a fault in the probe's code, then with "signal"); brief:
+        without the parts.  bases: the storage to put back, when it is
+        not all of the program's: the probe's "probe_saves" (values may
+        then only be set in what the probe names)."""
         return self.cmd("probe", n=n, trials=trials,
-                        brief=True if brief else None)["results"]
+                        brief=True if brief else None, bases=bases)["results"]
 
     # ---- running
 

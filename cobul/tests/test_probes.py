@@ -188,3 +188,54 @@ def test_the_compiler_says_what_a_probe_is_given(calc):
         "IN-PRICE", "IN-QTY", "IN-RATE", "IN-CODE", "WS-COUNT"]
     # after the anchor only the last IF's own item
     assert [name[i] for i in by_line[49]["probe_inputs"]] == ["IN-QTY"]
+
+
+def test_a_probe_puts_back_only_what_it_names_when_told(calc):
+    """The compiler lists the storage a probe names (probe_saves); with
+    that list the runtime copies and puts back only that, not all the
+    program has."""
+    exe, d, table = calc
+    dec = next(x for x in table["decisions"] if x["line"] == 39)
+    assert dec["probe_saves"]
+    with Controller() as ctl:
+        s = stopped_in_work_para(ctl, exe, d)
+        before = s.get("WS-COUNT", "WS-GROSS", "WS-NET", "IN-QTY", raw=True)
+        got = s.probe(dec["probe"], [[{"name": "WS-COUNT", "value": "5"}], []],
+                      bases=dec["probe_saves"])
+        assert last(got[0])["parts"][0]["left"] == "6"
+        assert last(got[1])["parts"][0]["left"] == "1"
+        assert s.get("WS-COUNT", "WS-GROSS", "WS-NET", "IN-QTY",
+                     raw=True) == before
+        s.stops(events=[])
+        s.run()
+        s.proc.communicate(timeout=30)
+
+
+def test_a_fault_in_a_probe_is_the_trials(tmp_path):
+    """programs/PROBEFAULT.cbl: a trial's value makes the probe look far
+    outside a table.  The runtime says the trial failed (with the
+    signal) and the copy goes on: the next trial works, and the program
+    ends as it would have."""
+    exe = compile_prog(FORK_COBC, own_program("PROBEFAULT"), tmp_path,
+                       flags=FLAGS)
+    table = json.loads((tmp_path / "PROBEFAULT.cobul.json").read_text())
+    dec = next(x for x in table["decisions"] if x["stmt"] == "IF")
+    with Controller() as ctl:
+        s = ctl.start([exe], cwd=tmp_path, stdin=subprocess.PIPE,
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        s.proc.stdin.write(b"000000002\n")
+        s.proc.stdin.flush()
+        s.stops(events=["boundary"], paras=["LOOK-PARA"])
+        st = s.cont()
+        assert st["event"]["to"]["para"] == "LOOK-PARA"
+        got = s.probe(dec["probe"], [
+            [{"name": "IN-SHELF", "value": "900000000"}],
+            [{"name": "IN-SHELF", "value": "3"}],
+            []], bases=dec["probe_saves"])
+        assert "signal" in got[0], got[0]
+        assert last(got[1])["outcome"] is True
+        assert last(got[2])["outcome"] is False
+        s.stops(events=[])
+        s.run()
+        out, _ = s.proc.communicate(timeout=30)
+    assert out.decode().split() == ["ANOTHER", "SHELF"]

@@ -997,7 +997,9 @@ class Gen:
             return None
         else:
             para = self.table.paragraphs[d["para"]]["name"]
-            stops = {"cmd": "stops", "events": ["boundary"], "paras": [para]}
+            # (the first paragraph begins where the program is entered)
+            stops = {"cmd": "stops", "events": ["boundary", "prog_enter"],
+                     "paras": [para]}
         blank = {HANDLE: "0"} if self.table.field(HANDLE) else {}
         otherwise = {"fields": blank} if blank else {}
         then = [stops,
@@ -1032,9 +1034,17 @@ class Gen:
                     break
                 if e.get("prog") == self.program and (
                         e["ev"] == "anchor" or e["ev"] == "boundary"
-                        and e.get("kind") != "return"):
+                        and e.get("kind") != "return"
+                        or e["ev"] == "prog_enter" and anchor < 0
+                        and (e.get("to") or {}).get("para") == para):
                     here += 1
-                    r = c.probe(d["probe"], [[]], brief=True)
+                    r = c.probe(d["probe"], [[]], brief=True,
+                                bases=d.get("probe_saves"))
+                    if r[0].get("error"):
+                        # (a fault in the probe's code: no copy for it)
+                        self.probe_why = "the probe fails as it is: " \
+                                         + str(r[0]["error"])[:60]
+                        break
                     if any(x["id"] == dec
                            for x in r[0].get("decisions", ())):
                         seen += 1
