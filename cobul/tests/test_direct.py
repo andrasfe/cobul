@@ -16,6 +16,7 @@ CardDemo's CBTRN01C reads six files (one in order, five by key) and has
 one outcome that no input takes; COSGN00C is a CICS program.
 """
 import json
+import subprocess
 import sys
 
 import pytest
@@ -144,6 +145,26 @@ def test_a_key_put_together_part_by_part(tmp_path_factory):
     assert summary["outcomes_covered"] == 20
     how = [w["origin"] for w in witnesses(out)]
     assert any("part by part" in x for x in how if "PICK-KEY" in x), how
+
+
+def test_explain_and_a_record_that_changes_one_part(tmp_path_factory):
+    """--explain says, for a witness and an outcome, where the run has
+    what the decision tests from and what each change does.  On
+    programs/KEEPREST.cbl: the line number is part of a lot that one
+    record sets whole, so a record put in for it keeps the plant the lot
+    had, and takes the outcome."""
+    out, summary = search(tmp_path_factory, "keeprest", own_program("KEEPREST"))
+    assert summary["outcomes_covered"] == summary["outcomes_possible"] == 18
+    there = tmp_path_factory.mktemp("explain") / "out"
+    got = subprocess.run(
+        [sys.executable, str(REPO / "cobul" / "witgen.py"), "--source",
+         str(own_program("KEEPREST")), "--out", str(there), "--explain",
+         "2,T", "--explain-from", str(out / "witnesses.jsonl")],
+        capture_output=True, text=True, timeout=600)
+    assert got.returncode == 0, got.stderr[-2000:]
+    lines = got.stdout.splitlines()
+    assert any("LOT-LINE: 2 places it is had from" in x for x in lines), lines
+    assert any("(a record that sets it) -> TAKES IT" in x for x in lines), lines
 
 
 def test_an_early_end_stands_in_front_of_what_comes_later(tmp_path_factory):

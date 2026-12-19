@@ -1137,6 +1137,15 @@ left open, by kind, and writes `blocked.jsonl` (`blockers`).
   WHEN nobody has taken. CardDemo's `CBTRN02C` under Specter's mock
   harness, with by-name records for 113 items: 535 of 606 outcomes after
   10 s (about 420), and 196 witnesses for the same coverage (473).
+- **A record that changes one part of an item keeps the rest.** A
+  record put in that sets an item by name, to change one part of it,
+  says in the other parts what the last record of the same name said
+  (`programs/KEEPREST.cbl`).
+- **`--explain D,T|F`** (with `--explain-from` an earlier run's
+  `witnesses.jsonl`): no search; for the first witness that comes to
+  decision D, where its run has what D tests from, and what each change
+  the search would make for that outcome does: takes it, changes
+  nothing, or makes the run differ first at which decision.
 - **The outcome the list tried least comes first** (`tries`): one that
   a hundred runs come near and none takes is not tried from each of
   them before the next is tried once. CardDemo's `CBTRN02C` under

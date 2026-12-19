@@ -1742,6 +1742,22 @@ class Direct:
         if src.kind == "byname":
             # one more record, in front of the k-th thing asked
             fields = {}
+            # (it says what the last record of the same name said, but
+            # the bytes that are changed: a record that changes one part
+            # of an item sets all of it, and the other parts keep their
+            # value; else they would be zeros)
+            last = None
+            for j in range(min(k, len(w.results)) - 1, -1, -1):
+                if all(self.given(w, node, j, fid, size)[fo:fo + ln]
+                       == bytes(some[do:do + ln]).ljust(ln, b" ")
+                       for pieces, some in src.fixed
+                       for fid, fo, do, ln, size in pieces):
+                    last = j
+                    break
+            if last is not None:
+                for fid, fo, do, ln, size in src.pieces:
+                    fields.setdefault(fid, bytearray(
+                        self.given(w, node, last, fid, size)))
 
             def put(pieces, some):
                 for fid, fo, do, ln, size in pieces:
@@ -3621,6 +3637,77 @@ class Direct:
     def say(self, depth, text):
         if self.trace is not None and len(self.trace) < 400:
             self.trace.append("  " * max(0, 40 - depth) + text)
+
+    def diagnose(self, w, target, most=60, say=print):
+        """Why a witness's run does not take an outcome, for whoever
+        improves the search: the time of the decision that is used, where
+        the run had what it tests from, and every change the search
+        would make for it, with where its run first differs."""
+        g = self.g
+        d, want = target
+        r = self.play(w)
+        node = self.as_node(w, r.events, r.externals)
+        at = next((i for i in range(len(node.trail) - 1, -1, -1)
+                   if node.trail[i] == (d, not want)), None)
+        say(f"run: {len(node.trail)} decisions, {len(node.externals)} things "
+            f"asked; {(d, want) in set(node.trail) and 'takes it' or 'does not take it'}")
+        if at is None:
+            b = self.block(node.trail, target, node.last)
+            if b is None:
+                say(f"decision {d} is not come to, and no decision of the "
+                    f"run is known to lead to it")
+                return
+            x, o = node.trail[b[1]]
+            say(f"decision {d} is not come to: decision {x} (line "
+                f"{self.lines.get(x)}) went {o} at {b[1]}, {b[0]} levels "
+                f"above it; that one instead")
+            at, d, want = b[1], x, not o
+        e = node.events[at]
+        say(f"decision {d} (line {self.lines.get(d)}) at {at}: "
+            + json.dumps(e.get("parts"))[:400])
+
+        def field(fid):
+            f = self.t.fields[fid] if fid is not None else None
+            return f["name"] if f else "?"
+        for part in e.get("parts", []):
+            for side in ("left", "right"):
+                name, item, some = self.operand(part, side)
+                if not name:
+                    continue
+                srcs = self.sources(item, node, at, some)
+                say(f"  {name}: {len(srcs)} places it is had from")
+                for s in srcs[:8]:
+                    say(f"    {s.kind} k={s.k} lag={s.lag} "
+                        + ", ".join(f"{field(fid)}[{fo}:{fo + ln}]"
+                                    for fid, fo, do, ln, size in s.pieces)
+                        + ("" if not s.fixed else " | record says " + ", ".join(
+                            f"{field(p[0][0])}={v!r}" for p, v in s.fixed))
+                        + ("" if not s.parts else f" | {len(s.parts)} parts"))
+        cands = self.changes(node, at)
+        say(f"changes: {len(cands)} (the first {min(most, len(cands))} run)")
+        base = list(node.trail)
+        wits = [w2 for w2, _, _, _ in cands[:most]]
+        for (w2, how, item, rank), dg in zip(cands[:most], self.plays(wits)):
+            trail = [tuple(x) for x in dg.get("trail", ())]
+            if not dg.get("end"):
+                verdict = "the run does not end"
+            elif (d, want) in set(trail):
+                verdict = "TAKES IT"
+            else:
+                j = next((i for i, (a, b) in enumerate(zip(base, trail))
+                          if a != b), min(len(base), len(trail)))
+                if j >= len(base) and j >= len(trail):
+                    verdict = "changes nothing"
+                elif j <= at:
+                    x = trail[j] if j < len(trail) else None
+                    verdict = (f"differs first at {j}: decision "
+                               f"{base[j][0] if j < len(base) else '-'} (line "
+                               f"{self.lines.get(base[j][0]) if j < len(base) else '-'})"
+                               f" went {x[1] if x else 'nowhere'} instead of "
+                               f"{base[j][1] if j < len(base) else '-'}")
+                else:
+                    verdict = f"same up to the decision, which still goes {not want}"
+            say(f"  {how[:90]} -> {verdict}")
 
     def explain(self, target, seconds=40):
         """One pursuit of an outcome once more, with what was done on

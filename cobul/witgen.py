@@ -2803,6 +2803,16 @@ def main(argv=None) -> int:
     ap.add_argument("--unreachable", action="store_true",
                     help="with --method paragraph: also ask reach.py which "
                     "outcomes no input takes (--method direct always does)")
+    ap.add_argument("--explain", metavar="DECISION,T|F",
+                    help="no search: for the first witness of --explain-from "
+                    "that comes to the decision, say where its run has what "
+                    "the decision tests from, and what each change the "
+                    "direct search would make for that outcome does")
+    ap.add_argument("--explain-from", metavar="WITNESSES.jsonl",
+                    help="the witnesses for --explain (an earlier run's "
+                    "witnesses.jsonl); --explain-id picks one")
+    ap.add_argument("--explain-id", type=int, metavar="N",
+                    help="with --explain: witness N")
     ap.add_argument("--method", choices=("paragraph", "direct", "both"),
                     default="paragraph",
                     help="how to search: paragraph (fuzz a paragraph, then "
@@ -2868,6 +2878,28 @@ def main(argv=None) -> int:
         before = {sig: signal.signal(sig, stop) for sig in signals}
     interrupted = False
     g.open()
+    if a.explain:
+        from direct import Direct
+        d, _, o = a.explain.partition(",")
+        target = (int(d), o.strip().upper().startswith("T"))
+        rows = [json.loads(x) for x in open(a.explain_from)]
+        if a.explain_id is not None:
+            rows = [x for x in rows if x.get("id") == a.explain_id]
+        else:
+            rows = [x for x in rows
+                    if [target[0], not target[1]] in x.get("outcomes", [])] \
+                or rows
+        if not rows:
+            print("no such witness")
+            return 1
+        w = Witness(rows[0].get("entry"), rows[0].get("results"),
+                    rows[0].get("origin", ""))
+        print(f"witness {rows[0].get('id')}: {rows[0].get('origin', '')[:120]}")
+        dr = Direct(g)
+        g.deadline = time.time() + max(a.seconds, 60)
+        dr.diagnose(w, target)
+        g.close()
+        return 0
     try:
         try:
             if a.method in ("direct", "both"):
