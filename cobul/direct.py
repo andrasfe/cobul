@@ -2891,6 +2891,12 @@ class Direct:
                      + (f" at {at}" if at is not None else "")
                      + (f", before decision {before[0]}'s time {before[1]}"
                         if before else ""))
+        if at is None and any(x == d for x, _ in keep):
+            # (the decision was made to go one way for this very
+            # purpose: it is not turned back on the way there)
+            if tr:
+                self.say(depth, "  given up: it is kept as it went")
+            return
         if depth <= 0 or self.left <= 0 or time.time() >= g.deadline \
                 or self.aim in g.covered:
             if tr:
