@@ -184,6 +184,10 @@ def test_items_set_by_name_from_the_input(tmp_path_factory):
     IN-TEXT = 'ON': the record has to say both."""
     out, summary = search(tmp_path_factory, "byname", own_program("BYNAME"))
     assert summary["outcomes_covered"] == summary["outcomes_possible"] == 42
+    # several WHENs of the routine's EVALUATE are taken by one run that
+    # has a record for each
+    assert any("records, one for each" in w["origin"]
+               for w in witnesses(out)), [w["origin"] for w in witnesses(out)]
     def names(w):
         return {bytes.fromhex(v["hex"]).decode("latin-1").strip()
                 for r in w["results"]
