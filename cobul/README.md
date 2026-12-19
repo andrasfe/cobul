@@ -1132,6 +1132,14 @@ left open, by kind, and writes `blocked.jsonl` (`blockers`).
   is moved into the one is in the other. And an item with no place of
   its own gets one made of the places of its parts.
   `programs/VIEWPART.cbl`: 23 of 24 (21).
+- **A row of WHENs in one run** (`ladder`). EVALUATE what-was-read WHEN
+  this WHEN that, a hundred of them, in a routine that reads record
+  after record: each WHEN is taken by a record that says its value, and
+  one run can have a record for each. The record that was read is put
+  in front of itself up to 48 times, each with the value of another
+  WHEN nobody has taken. A program under a harness with by-name records
+  for 113 items: 535 of 606 outcomes after 10 s (about 420), and 196
+  witnesses for the same coverage in the end (473).
 - **The outcome the list tried least comes first** (`tries`): one that
   a hundred runs come near and none takes is not tried from each of
   them before the next is tried once. A program under a harness with

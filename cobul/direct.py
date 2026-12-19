@@ -50,6 +50,8 @@ VARIED = 2          # runs in which each call is given each other result
 CACHED = 1500       # runs kept as nodes for the pursuits
 LISTED = 150000     # past this the list takes only what aims at something new
 ALTS = 2            # reads before the last that an item's bytes may be from
+LADDER = 48         # records in one run, one for each WHEN of a row
+LADDER_MIN = 4      # WHENs of a row that are open before that is done
 SCAN = 40000        # decisions of a run gone back through for what set an item
 HOT = 300           # runs whose events are held in memory
 WRITERS = 6         # decisions that could set an item, tried for one decision
@@ -1101,6 +1103,7 @@ class Direct:
         self.like = {}              # decision -> what it is like (blockers)
         self.items = None           # (record, from, size) -> the item there
         self.tries = {}             # outcome -> times the list tried for it
+        self.laddered = set()       # (run, first decision of a row): done
         self.began = {}             # outcome -> runs its pursuits began from
         self.lags = {}              # (decision, record, from, size) ->
         #                             {which read before it: times shown}
@@ -2215,6 +2218,72 @@ class Direct:
                 0 if took else self.tries.get(target, 0) // self.span(wt),
                 -wt, cost, -wid, self.count, target, (node, i), why))
 
+    def ladder(self, node, i):
+        """A row of tests of one thing that was read against one value
+        after the other (EVALUATE what-was-read WHEN this WHEN that ...,
+        a hundred of them, in a routine that reads record after record):
+        each WHEN is taken by a record that says its value, and one run
+        can have a record for each.  So, once for a run and a row: the
+        record that was read, again and again in front of itself, each
+        time with the value of another WHEN nobody has taken.  [(witness,
+        what was done)]; empty when the decision is not in such a row."""
+        g, trail = self.g, node.trail
+
+        def test(j):
+            """(what is tested, the value) of a decision that is one
+            comparison of something with a literal for equality and came
+            out false"""
+            if not 0 <= j < len(trail) or trail[j][1]:
+                return None
+            parts = node.events[j].get("parts", ())
+            if len(parts) != 1 or parts[0].get("op") != "=":
+                return None
+            name, item, some = self.operand(parts[0], "left")
+            v = parts[0].get("right")
+            if not name or not isinstance(v, str) \
+                    or self.operand(parts[0], "right")[0]:
+                return None
+            return name, item, some, v
+        here = test(i)
+        if here is None:
+            return []
+        lo = hi = i
+        while (test(lo - 1) or (None,))[0] == here[0]:
+            lo -= 1
+        while (test(hi + 1) or (None,))[0] == here[0]:
+            hi += 1
+        if (node.wit.key(), trail[lo][0]) in self.laddered:
+            return []
+        todo, seen = [], set()
+        for j in range(lo, hi + 1):
+            d = trail[j][0]
+            if (d, True) not in g.covered and d not in seen:
+                seen.add(d)
+                todo.append(test(j)[3])
+        if len(todo) < LADDER_MIN:
+            return []
+        self.laddered.add((node.wit.key(), trail[lo][0]))
+        src = next((s for s in self.sources(here[1], node, lo, here[2])
+                    if s.kind == "res"), None)
+        if src is None:
+            return []
+        out = []
+        for a in range(0, len(todo), LADDER):
+            w2 = node.wit
+            for v in todo[a:a + LADDER]:
+                data = self.encode(src.f, v)
+                if data is None:
+                    data = v.encode("latin-1", "replace")
+                # the record once more, in front of itself, with that value
+                w2 = self.padded(w2, node.externals, src.k)
+                w2.results.insert(src.k, json.loads(json.dumps(
+                    w2.results[src.k])))
+                w2 = self.with_bytes(w2, src, data)
+                w2.base = None
+            out.append((w2, f"{len(todo[a:a + LADDER])} records, one for "
+                            f"each of as many values of {here[0]}"))
+        return out
+
     @staticmethod
     def span(weight):
         """How many times an outcome is tried in one turn of the list:
@@ -2322,7 +2391,17 @@ class Direct:
                     continue
                 # a decision of a run: what could be changed for it
                 e = node.events[i]
-                for w2, how, _, _ in self.changes(node, i):
+                rows = self.ladder(node, i) if prio == 0 else []
+                for w2, how in rows:
+                    key = w2.key()
+                    if key not in self.tried:
+                        self.tried.add(key)
+                        self.stats["candidates"] += 1
+                        self.stats["ladders"] = self.stats.get("ladders", 0) + 1
+                        self.pending.append((
+                            prio, target, w2, f"{why} with {how}, for "
+                            f"decision {e['id']} at line {e['at']['line']}"))
+                for w2, how, _, _ in ([] if rows else self.changes(node, i)):
                     key = w2.key()
                     if key in self.tried:
                         continue
