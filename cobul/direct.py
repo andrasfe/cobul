@@ -30,6 +30,7 @@ import bisect
 import collections
 import heapq
 import itertools
+import math
 import json
 import os
 import time
@@ -2208,10 +2209,19 @@ class Direct:
             # them before the next outcome is tried once.  Of those,
             # first what opens most of the program: a WHEN that sets one
             # item waits for an IF that performs the next part)
+            wt = self.static.weight(target)
             heapq.heappush(self.heap, (
-                1 if took else 0, 0 if took else self.tries.get(target, 0),
-                -self.static.weight(target), cost, -wid,
-                self.count, target, (node, i), why))
+                1 if took else 0,
+                0 if took else self.tries.get(target, 0) // self.span(wt),
+                -wt, cost, -wid, self.count, target, (node, i), why))
+
+    @staticmethod
+    def span(weight):
+        """How many times an outcome is tried in one turn of the list:
+        once for one that opens nothing more, a dozen times for one that
+        thousands of others wait behind.  (It is tried from another run
+        each time, and the run it can be had from may be the tenth.)"""
+        return 1 + int(math.log2(1 + max(weight, 0)))
 
     def vary(self, node):
         """Each thing a witness asked of the outside with each other
@@ -2293,12 +2303,12 @@ class Direct:
                 node, i = what
                 if prio == 0 and target is not None:
                     done = self.tries.get(target, 0)
-                    if done > tries:
+                    if done // self.span(-wt) > tries:
                         # tried from another run meanwhile: back in line
                         self.count += 1
-                        heapq.heappush(self.heap, (prio, done, wt, cost, 0,
-                                                   self.count, target, what,
-                                                   why))
+                        heapq.heappush(self.heap, (
+                            prio, done // self.span(-wt), wt, cost, 0,
+                            self.count, target, what, why))
                         continue
                     self.tries[target] = done + 1
                 if i is None:
@@ -3390,6 +3400,24 @@ class Direct:
                     g.log(f"direct:   {n:5d}  of them wait for decision {d} "
                           f"(line {line}) to go the other way")
                     g.log(f"direct:          {self.like.get(d, '')}")
+            # ... and when runs did get past the decision most wait
+            # for: where those runs end.  (What is behind it is still
+            # counted to it when nothing says which later decision keeps
+            # a run from going on: a paragraph left, the program ended.)
+            for (d, line), n in sorted(at_one.items(), key=lambda x: -x[1])[:1]:
+                past = [x for o in (True, False) for x in self.went.get((d, o), ())]
+                both = {o for o in (True, False) if (d, o) in g.covered}
+                if n >= 10 and len(both) == 2:
+                    ends = {}
+                    for node in past:
+                        if node.trail:
+                            ends[node.trail[-1]] = ends.get(node.trail[-1], 0) + 1
+                    g.log(f"direct:          decision {d} has gone both ways; "
+                          f"the runs that come to it end at: " + ", ".join(
+                              f"decision {x} (line {self.lines.get(x)}) "
+                              f"{'true' if o else 'false'} ({k} runs)"
+                              for (x, o), k in sorted(
+                                  ends.items(), key=lambda v: -v[1])[:6]))
             # the one most of them wait for, once more, with its steps
             # (COBUL_DIRECT_LOG: the three most waited for, however few)
             every = bool(os.environ.get("COBUL_DIRECT_LOG"))
