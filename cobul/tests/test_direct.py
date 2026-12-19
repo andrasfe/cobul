@@ -122,32 +122,28 @@ def test_a_record_looked_at_ahead_and_held(tmp_path_factory):
 
 def test_a_copy_of_items_that_records_set(tmp_path_factory):
     """programs/COPYSET.cbl: what the main line tests is a copy of items
-    that records set by name; a date is a copy of three (year, month,
-    day), each set by a record of its own, and the first test is on all
-    six digits.  The records are looked for where the item is copied
-    from, and one change puts in a record for each part."""
+    that records set by name (an override route or a route made of three
+    items, each set by a record of its own).  The records are looked for
+    where the item is copied from."""
     out, summary = search(tmp_path_factory, "copyset", own_program("COPYSET"))
-    assert summary["outcomes_possible"] == 30
-    assert summary["outcomes_covered"] == 30
+    assert summary["outcomes_possible"] == 28
+    assert summary["outcomes_covered"] == 28
     how = [w["origin"] for w in witnesses(out)]
-    assert any("a record that sets it" in x or "part by part"
-               in x for x in how if "RUN-DATE" in x), how
+    assert any("a record that sets it" in x for x in how if "USE-" in x), how
 
 
-def test_a_date_put_together_part_by_part(tmp_path_factory):
-    """programs/VIEWPART.cbl: the month, the day and the year of a card
-    date are each set by a record of their own; the card date is moved
-    as one group into a work area; a second description of that area
-    (REDEFINES) names its parts, and the run date is filled from those
-    with one MOVE a part.  What the run date holds is followed part by
-    part, through the second description, back to the three records.
-    (One outcome is left: no value moved into the numeric parts makes
-    the date not numeric.)"""
+def test_a_key_put_together_part_by_part(tmp_path_factory):
+    """programs/VIEWPART.cbl: records set the items of a parcel by name;
+    the parcel is moved as one into a buffer, a second description of the
+    buffer (REDEFINES) names its parts, and a key is filled from those in
+    another order, one MOVE a part.  What the key holds is followed part
+    by part, through the second description, back to the records (17 of
+    20 without that)."""
     out, summary = search(tmp_path_factory, "viewpart", own_program("VIEWPART"))
-    assert summary["outcomes_possible"] == 24
-    assert summary["outcomes_covered"] >= 23
+    assert summary["outcomes_possible"] == 20
+    assert summary["outcomes_covered"] == 20
     how = [w["origin"] for w in witnesses(out)]
-    assert any("a record that sets it" in x for x in how if "RUN-" in x), how
+    assert any("part by part" in x for x in how if "PICK-KEY" in x), how
 
 
 def test_an_early_end_stands_in_front_of_what_comes_later(tmp_path_factory):

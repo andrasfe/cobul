@@ -1184,8 +1184,8 @@ class Direct:
         if not out and part is None and f.get("type") == "group" \
                 and node is not None and node.externals:
             # nothing has the item whole.  Its parts may each be had
-            # (a date that is filled with three MOVEs, from three
-            # places): one Src that gives each part its bytes
+            # (a key filled with one MOVE a part, each from another
+            # place): one Src that gives each part its bytes
             parts = []
             for x in self.t.elementary(f["id"]):
                 if self.t.dims(x) or x.get("name") in (None, "FILLER"):
@@ -1365,9 +1365,9 @@ class Direct:
 
     def by_parts(self, r, lo, n, f, node, at):
         """Some bytes that no record sets whole (by_name) but in which
-        items are that records set, each its own (the year, the month
-        and the day of a date; the test is on the date): one Src that
-        puts in a record for each.  None when there are none."""
+        items are that records set, each its own (the parts of a code;
+        the test is on the whole code): one Src that puts in a record
+        for each.  None when there are none."""
         spans = []
         for d0, d1, need, taken, feed, arm in self.static.recipes().get(r, ()):
             if lo <= d0 and d1 <= lo + n and (d0, d1) != (lo, lo + n) \
@@ -3168,8 +3168,8 @@ class Direct:
                             keep=kept(n2, other)), 2)
                     elif n2.before(other, None) is not None:
                         # the other thing is moved now, and with what
-                        # it holds the run no longer comes here (the
-                        # date that is given is not a date yet): back
+                        # it holds the run no longer comes here (it has
+                        # no value that passes an earlier test yet): back
                         # to this decision first, with that kept
                         yield from itertools.islice(self.achieve(
                             n2, goal, free, depth - 1, why,

@@ -1,117 +1,81 @@
        IDENTIFICATION DIVISION.
        PROGRAM-ID. VIEWPART.
-      * A date that is put together part by part.  The record a
-      * routine reads sets items by name (as in BYNAME): the month,
-      * the day and the year of a card date, each by a record of its
-      * own.  The card date is moved as one group into a work area;
-      * a second description of that area (REDEFINES) names its parts;
-      * and the run date is filled from those, one MOVE a part.  The
-      * first test is on the whole run date.  For the tests of
-      * direct.py: what an item holds is followed part by part,
-      * through the second description, back to the three records.
+      * A key put together part by part.  Records a routine reads set
+      * the items of a parcel by name (as in BYNAME): its zone, its
+      * shelf, its bin and its weight.  The parcel is moved as one into
+      * a buffer; a second description of the buffer (REDEFINES) names
+      * its parts; and the pick key is filled from those in another
+      * order, one MOVE a part.  The first test is on the whole pick
+      * key.  For the tests of direct.py: what an item holds is
+      * followed part by part, through the second description, back to
+      * the records.
        ENVIRONMENT DIVISION.
        INPUT-OUTPUT SECTION.
        FILE-CONTROL.
            SELECT IN-FILE ASSIGN TO 'INPUT'
                ORGANIZATION IS SEQUENTIAL FILE STATUS IS IN-ST.
-           SELECT CARD-FILE ASSIGN TO 'CARDS'
-               ORGANIZATION IS SEQUENTIAL FILE STATUS IS CARD-ST.
        DATA DIVISION.
        FILE SECTION.
        FD  IN-FILE.
        01  IN-REC.
            05 IN-KIND          PIC X(4).
            05 IN-NAME          PIC X(8).
-           05 IN-TEXT          PIC X(6).
-       FD  CARD-FILE.
-       01  CARD-REC.
-           05 CARD-KIND        PIC X(2).
-           05 CARD-DATE.
-              10 CARD-MM       PIC X(2).
-              10 FILLER        PIC X.
-              10 CARD-DD       PIC X(2).
-              10 FILLER        PIC X.
-              10 CARD-YY       PIC X(2).
-           05 FILLER           PIC X(70).
+           05 IN-TEXT          PIC X(4).
+           05 IN-NUM           PIC 9(4).
        WORKING-STORAGE SECTION.
        01  IN-ST               PIC XX.
-       01  CARD-ST             PIC XX.
        01  IN-END              PIC X VALUE 'N'.
-       01  TODAY-PARTS.
-           05 T-CC             PIC 99.
-           05 T-YY             PIC 99.
-           05 T-MM             PIC 99.
-           05 T-DD             PIC 99.
-       01  EDIT-DATE.
-           05 E-MM             PIC XX.
-           05 FILLER           PIC X VALUE '/'.
-           05 E-DD             PIC XX.
-           05 FILLER           PIC X VALUE '/'.
-           05 E-YY             PIC XX.
-       01  WORK-AREA.
-           05 WORK-DATE        PIC X(8).
-           05 FILLER           PIC X(72).
-       01  WORK-VIEW REDEFINES WORK-AREA.
-           05 V-MM             PIC XX.
-           05 FILLER           PIC X.
-           05 V-DD             PIC XX.
-           05 FILLER           PIC X.
-           05 V-YY             PIC XX.
-           05 FILLER           PIC X(72).
-       01  RUN-DATE.
-           05 RUN-YY           PIC 99.
-           05 RUN-MM           PIC 99.
-           05 RUN-DD           PIC 99.
-       01  SHIFT-CODE          PIC 9 VALUE 0.
+       01  PARCEL.
+           05 PC-ZONE          PIC X(3) VALUE SPACES.
+           05 PC-SHELF         PIC X(2) VALUE SPACES.
+           05 PC-BIN           PIC X(4) VALUE SPACES.
+           05 PC-WEIGHT        PIC 9(4) VALUE 0.
+       01  BUFFER.
+           05 BUF-HEAD         PIC X(13).
+           05 FILLER           PIC X(27) VALUE SPACES.
+       01  BUF-VIEW REDEFINES BUFFER.
+           05 V-ZONE           PIC X(3).
+           05 V-SHELF          PIC X(2).
+           05 V-BIN            PIC X(4).
+           05 FILLER           PIC X(31).
+       01  PICK-KEY.
+           05 K-BIN            PIC X(4).
+           05 K-ZONE           PIC X(3).
+           05 K-SHELF          PIC X(2).
+       01  HEAVY               PIC X VALUE 'N'.
        PROCEDURE DIVISION.
        MAIN-PARA.
            OPEN INPUT IN-FILE
            PERFORM READ-PARMS
-           PERFORM GET-DATE
-           IF RUN-DATE NOT NUMERIC
-              DISPLAY 'NO RUN DATE'
-              GO TO DONE
+           MOVE PARCEL TO BUF-HEAD
+           MOVE V-BIN   TO K-BIN
+           MOVE V-ZONE  TO K-ZONE
+           MOVE V-SHELF TO K-SHELF
+           IF PICK-KEY = 'B017C12A4'
+              DISPLAY 'THE FIRST PICK'
            END-IF
-           IF RUN-MM < 1 OR RUN-MM > 12
-              DISPLAY 'NO SUCH MONTH'
-              GO TO DONE
+           IF K-ZONE = 'C12' AND K-SHELF NOT = 'A4'
+              DISPLAY 'ZONE C12, ANOTHER SHELF'
            END-IF
-           IF RUN-MM = 12 AND RUN-DD > 24
-              DISPLAY 'YEAR END RUN'
+           IF PC-WEIGHT > 2500
+              MOVE 'Y' TO HEAVY
            END-IF
-           IF RUN-YY > 90
-              DISPLAY 'AN OLD CARD'
-           END-IF.
-       DONE.
+           IF HEAVY = 'Y' AND K-BIN(1:1) = 'B'
+              DISPLAY 'HEAVY, IN A BULK BIN'
+           END-IF
            CLOSE IN-FILE
            STOP RUN.
-       GET-DATE.
-           IF CARD-MM = ZERO
-              MOVE FUNCTION CURRENT-DATE (1:8) TO TODAY-PARTS
-              MOVE T-MM TO E-MM
-              MOVE T-DD TO E-DD
-              MOVE T-YY TO E-YY
-              MOVE EDIT-DATE TO WORK-DATE
-              IF SHIFT-CODE = 0
-                 NEXT SENTENCE
-              ELSE
-                 MOVE '01' TO V-DD
-           ELSE
-              MOVE CARD-DATE TO WORK-DATE.
-           MOVE V-MM TO RUN-MM
-           MOVE V-DD TO RUN-DD
-           MOVE V-YY TO RUN-YY.
        READ-PARMS.
            READ IN-FILE
               AT END MOVE 'Y' TO IN-END
            END-READ
-           IF IN-END = 'N' AND IN-KIND = 'PARM'
+           IF IN-END = 'N' AND IN-KIND = 'ITEM'
               EVALUATE IN-NAME
-                 WHEN 'MONTH'   MOVE IN-TEXT TO CARD-MM
-                 WHEN 'DAY'     MOVE IN-TEXT TO CARD-DD
-                 WHEN 'YEAR'    MOVE IN-TEXT TO CARD-YY
-                 WHEN 'SHIFT'   MOVE IN-TEXT TO SHIFT-CODE
-                 WHEN OTHER     CONTINUE
+                 WHEN 'ZONE'     MOVE IN-TEXT TO PC-ZONE
+                 WHEN 'SHELF'    MOVE IN-TEXT TO PC-SHELF
+                 WHEN 'BIN'      MOVE IN-TEXT TO PC-BIN
+                 WHEN 'WEIGHT'   MOVE IN-NUM  TO PC-WEIGHT
+                 WHEN OTHER      CONTINUE
               END-EVALUATE
               GO TO READ-PARMS
            END-IF.

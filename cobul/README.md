@@ -1051,8 +1051,9 @@ left open, by kind, and writes `blocked.jsonl` (`blockers`).
   `PERFORM`, in that paragraph and in every paragraph it goes on to
   perform, is reached only when the decision goes the other way. This is
   passed up through the PERFORMs, and a paragraph that nothing performs
-  is taken to be come to from the one before it. Without it a program
-  that gives up early left thousands of outcomes with "no run comes near".
+  is taken to be come to from the one before it. Without it the
+  decisions after such a paragraph were left with "no run comes near"
+  (`programs/EARLYEND.cbl`).
 - **Changes are worked out when their turn comes** (`expand`, `sweep`):
   each decision of a run goes on the list, and what could be changed for
   it is made only when it is taken off. Working it all out for every run
@@ -1118,33 +1119,29 @@ left open, by kind, and writes `blocked.jsonl` (`blockers`).
   method 11).
 - **Records that set what an item is a copy of, and an item set part
   by part** (`by_parts`). What a decision tests may be a copy of an item
-  that records set by name (IF ... MOVE one date ELSE MOVE another), or
-  of several: the year, the month and the day each have a record, and
-  the test is `IF the-date NOT NUMERIC`. The records are looked for at
-  every place the run copied the item from; where none sets all of it,
-  one change puts in a record for each item inside it.
-  `programs/COPYSET.cbl`: 30 of 30 in a second.
+  that records set by name (IF ... MOVE one thing ELSE MOVE another), or
+  a group whose items each have a record of their own while the test is
+  on the whole group. The records are looked for at every place the run
+  copied the item from; where none sets all of it, one change puts in a
+  record for each item inside it. `programs/COPYSET.cbl`: 28 of 28.
 - **Part by part, through a second description** (`sources_of`, `rec`).
-  An item that nothing has whole may be filled with one MOVE a part,
-  from the parts of a second description (REDEFINES) of a work area
-  that was filled by one group MOVE from a record whose parts records
-  set by name. A record that redefines another is the same bytes: what
-  is moved into the one is in the other. And an item with no place of
-  its own gets one made of the places of its parts.
-  `programs/VIEWPART.cbl`: 23 of 24 (21).
+  A record that redefines another is the same bytes: what is moved into
+  the one is in the other. And an item that nothing has whole (filled
+  with one MOVE a part) gets a place made of the places of its parts.
+  `programs/VIEWPART.cbl`: 20 of 20 (17 without it).
 - **A row of WHENs in one run** (`ladder`). EVALUATE what-was-read WHEN
   this WHEN that, a hundred of them, in a routine that reads record
   after record: each WHEN is taken by a record that says its value, and
   one run can have a record for each. The record that was read is put
   in front of itself up to 48 times, each with the value of another
-  WHEN nobody has taken. A program under a harness with by-name records
-  for 113 items: 535 of 606 outcomes after 10 s (about 420), and 196
-  witnesses for the same coverage in the end (473).
+  WHEN nobody has taken. CardDemo's `CBTRN02C` under Specter's mock
+  harness, with by-name records for 113 items: 535 of 606 outcomes after
+  10 s (about 420), and 196 witnesses for the same coverage (473).
 - **The outcome the list tried least comes first** (`tries`): one that
   a hundred runs come near and none takes is not tried from each of
-  them before the next is tried once. A program under a harness with
-  by-name records for 100 items: full coverage of what can be reached in
-  60 s instead of 210.
+  them before the next is tried once. CardDemo's `CBTRN02C` under
+  Specter's mock harness, with by-name records for 100 items: full
+  coverage of what can be reached in 60 s instead of 210.
 - **A pursuit that failed** starts the next time from the runs it did
   not get to, with more to spend; it also starts from runs that went
   wrong far above the outcome, and at the decision such a run is
