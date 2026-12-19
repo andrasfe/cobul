@@ -1092,6 +1092,28 @@ left open, by kind, and writes `blocked.jsonl` (`blockers`).
   written the item since** (a literal moved in when there was no more to
   read); and a record that brings one value in is not made into the
   record for another (`bringers`, `undoes`).
+- **A record that sets an item, put in directly** (`recipes`, `by_name`).
+  What a record has to say for a WHEN to set an item is in the code:
+  the tests around the MOVE that are "item = literal" (`IN-KIND =
+  'PARM'`, `IN-NAME = 'LIMIT'`), and where the value is taken from. A
+  decision on such an item gets, as one more place its value can come
+  from, a record with those literals and the value, put in front of what
+  the routine read last before the decision. The list then turns such a
+  decision with one run for each value, without a pursuit.
+- **A file does not go on after its end** (`no_gap`), and **a read that
+  now gives a record gives an empty one** (with no fields said the
+  record would be as the read before left it: the same record once more).
+  A witness in which a file has a record after "no more" is no file, and
+  a program that remembers the end would not look at the record.
+- **A run that is gone on from has its results as the run gave them**,
+  one for each thing it asked, in order (as a witness that is kept has).
+- Of the runs that come to a decision the shorter are tried first; the
+  other results of what a witness asked are made when their turn comes.
+
+On the generated program of this kind (600 items set by name, 30
+paragraphs that go on to the next on a test of such items), 300 seconds:
+35 of 35 paragraphs and 2,669 of 2,706 outcomes. `programs/BYNAME.cbl`:
+36 of 36 in one second.
 
 `--method both` gives this search four fifths of the time (it ends before
 that when a round of its pursuits takes nothing), then the first search.

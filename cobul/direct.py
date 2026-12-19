@@ -31,6 +31,7 @@ import collections
 import heapq
 import itertools
 import json
+import os
 import time
 from pathlib import Path
 
@@ -46,6 +47,7 @@ KNOWN = 12          # values of one item that are remembered
 KEYS = 8000         # keys of one table that are tried
 VARIED = 2          # runs in which each call is given each other result
 CACHED = 1500       # runs kept as nodes for the pursuits
+LISTED = 150000     # past this the list takes only what aims at something new
 SCAN = 40000        # decisions of a run gone back through for what set an item
 HOT = 300           # runs whose events are held in memory
 WRITERS = 6         # decisions that could set an item, tried for one decision
@@ -124,6 +126,8 @@ class Static:
         self._writers, self._by_root, self._copied = {}, None, None
         self._touch = {}
         self._under, self._weight, self._rweight = None, {}, {}
+        self.cond = {}          # decision -> its condition, as the code has it
+        self._recipes = None
         self._copy_at = None
         self._feed = None       # line of the last statement that reads,
                                 # calls or performs, in the paragraph so far
@@ -403,6 +407,7 @@ class Static:
         self.label_of[d] = label
         self._n += 1
         self.seq.setdefault(d, self._n)
+        self.cond.setdefault(d, cond)
         self.fields_of.setdefault(d, set()).update(self.items_in(cond, set()))
 
     def leaving(self, stack, label, end=False):
@@ -682,6 +687,85 @@ class Static:
                 break
         return out
 
+    def equal(self, cond):
+        """What a condition asks for when it is true, when it is "item =
+        literal" or several of those joined by AND: [(record, from, to,
+        bytes)]; None for any other condition."""
+        if not isinstance(cond, dict):
+            return None
+        if "and" in cond:
+            out = []
+            for c in cond["and"]:
+                got = self.equal(c)
+                if got is None:
+                    return None
+                out += got
+            return out
+        if cond.get("cmp") != "=":
+            return None
+        for a, b in ((cond.get("l"), cond.get("r")),
+                     (cond.get("r"), cond.get("l"))):
+            place = self.exact(a)
+            if place is None or not isinstance(b, dict) \
+                    or not isinstance(b.get("s"), str):
+                continue
+            if place[3] is not None and place[3]["type"] == "numeric":
+                continue
+            size = place[2] - place[1]
+            data = b["s"].encode("latin-1", "replace")[:size].ljust(size, b" ")
+            return [(place[0], place[1], place[2], data)]
+        return None
+
+    def needs(self, arm):
+        """What has to be where for an arm to be taken, as far as the
+        code says it plainly: the arm's own test and the tests around it
+        that have to be true, each "item = literal".  None when the arm
+        is not the true side of such a test."""
+        out, a, first, n = [], arm, True, 0
+        while a is not None and n < 4000:
+            d, o = a
+            got = self.equal(self.cond.get(d)) if o else None
+            if first and got is None:
+                return None
+            out += got or []
+            first = False
+            a = self.parent.get(d)
+            n += 1
+        return out
+
+    def recipes(self):
+        """Items that are set under a test of what a record says (WHEN
+        'LIMIT' MOVE IN-NUM TO P-LIMIT; WHEN 'FLAG' IF IN-TEXT = 'Y' SET
+        ...): {record of the item: [(from, to, what the record has to
+        say, where in the record the value is taken from or None for a
+        fixed value, the line of the statement that read)]}"""
+        if self._recipes is None:
+            self._recipes = {}
+            seen = set()
+            for c in self.copies:
+                dr, d0, d1, sr, s0, size, sfid, dfid, arm, feed = c
+                need = self.needs(arm) if arm is not None else None
+                if need:
+                    seen.add((arm, dr, d0, d1))
+                    self._recipes.setdefault(dr, []).append(
+                        (d0, d1, need, (sr, s0, size, sfid, dfid), feed, arm))
+            feeds = {}
+            for c in self.copies:
+                if c[8] is not None:
+                    feeds.setdefault(c[8], c[9])
+            for arm, wrote in self.own_w.items():
+                need = None
+                for root, lo, hi in wrote:
+                    if (arm, root, lo, hi) in seen:
+                        continue
+                    if need is None:
+                        need = self.needs(arm) or ()
+                    if not need:
+                        break
+                    self._recipes.setdefault(root, []).append(
+                        (lo, hi, need, None, feeds.get(arm), arm))
+        return self._recipes
+
     def weight(self, arm):
         """How many decisions an arm opens: those under it, and those
         of the paragraphs performed under it, and of those they perform.
@@ -912,16 +996,21 @@ class Src:
     the item).  status: the status of the k-th, a file statement.
     n: how many bytes; f: the item a value is made into bytes for."""
     __slots__ = ("kind", "n", "f", "item", "size", "off", "k", "pieces",
-                 "node")
+                 "node", "fixed", "tag")
 
     def __init__(self, kind, n, f, item=None, size=0, off=0, k=None,
-                 pieces=(), node=None):
+                 pieces=(), node=None, fixed=(), tag=None):
         self.kind, self.n, self.f = kind, n, f
         self.item, self.size, self.off = item, size, off
         self.k, self.pieces, self.node = k, tuple(pieces), node
+        # byname: a record put in front of the k-th thing asked, that
+        # says what `fixed` has ((pieces, bytes) ...) and has the value
+        # at `pieces`
+        self.fixed, self.tag = tuple(fixed), tag
 
     def key(self):
-        return (self.kind, self.item, self.off, self.n, self.k, self.pieces)
+        return (self.kind, self.item, self.off, self.n, self.k, self.pieces,
+                self.tag)
 
     def __eq__(self, other):
         return isinstance(other, Src) and self.key() == other.key()
@@ -1094,6 +1183,68 @@ class Direct:
         for r, lo, k, fid, sure, nth, feed, under in origins:
             if not sure:
                 add(of(r, lo, k, fid, nth, feed, under))
+        if node is not None and node.externals:
+            for src in self.by_name(root["id"], off, n, f, node, at):
+                add(src)
+        return out
+
+    def pieces_at(self, node, k, r, lo, n):
+        """The bytes (record, from, size), or what they are a copy of,
+        as pieces of what the k-th thing a run asked can fill"""
+        for r2, lo2, n2 in ((r, lo, n), *(
+                x[:3] for x in self.static.origins(r, lo, n) if x[3] is None)):
+            ks, rows = self.filled(node).get(r2, ((), ()))
+            j = bisect.bisect_left(ks, k)
+            if j < len(ks) and ks[j] == k:
+                got = []
+                for po, pn, fid in rows[j][2]:
+                    a, b = max(po, lo2), min(po + pn, lo2 + n2)
+                    if a < b:
+                        got.append((fid, a - po, a - lo2, b - a, pn))
+                if got:
+                    return got
+        return []
+
+    def by_name(self, r, lo, n, f, node, at):
+        """An item that a routine sets from a record that names it
+        (Static.recipes): a record put in front of what the routine read
+        last before the decision, that says the name and has the value.
+        Srcs, two at most."""
+        out = []
+        upto = len(node.externals) if at is None else node.ext[at]
+        for d0, d1, need, taken, feed, arm in self.static.recipes().get(r, ()):
+            if not (d0 <= lo and lo + n <= d1) or feed is None:
+                continue
+            value, enc = None, f
+            if taken is not None:
+                sr, s0, size, sfid, dfid = taken
+                if self.static.bytewise(sfid, dfid):
+                    if lo - d0 + n > size:
+                        continue
+                    value = (sr, s0 + lo - d0, n)
+                elif lo == d0 and lo + n == d1 and sfid is not None:
+                    value, enc = (sr, s0, size), self.t.fields[sfid]
+                else:
+                    continue
+            # what the routine read last before the decision
+            k = next((j for j in range(upto - 1, max(upto - 4000, -1), -1)
+                      if node.lines[j] == feed
+                      or node.froms[j] and node.froms[j][-1] == feed), None)
+            if k is None:
+                continue
+            pieces = self.pieces_at(node, k, *value) if value else []
+            fixed = []
+            for rr, a, b, data in need:
+                got = self.pieces_at(node, k, rr, a, b - a)
+                if got:
+                    fixed.append((tuple(got), data))
+            if not fixed or value and not pieces:
+                continue        # the record does not say that: no recipe
+            out.append(Src("byname", value[2] if value else n, enc, k=k,
+                           pieces=pieces, node=node, fixed=fixed,
+                           tag=(feed, arm)))
+            if len(out) >= 2:
+                break
         return out
 
     def held_at(self, r, lo, k):
@@ -1245,8 +1396,63 @@ class Direct:
             new.pop("hex", None)
         if "fields" in r:
             new["fields"] = {**old.get("fields", {}), **r["fields"]}
+        x = node.externals[k] if k < len(node.externals) else {}
+        was = str(old.get("status") or (x.get("result") or {})
+                  .get("status") or "")
+        if x.get("_op") == "file" and str(r.get("status", ""))[:1] == "0" \
+                and was[:1] not in ("0", "") and not new.get("fields"):
+            # a read that gave nothing now gives a record: an empty one.
+            # (With no fields said, the record would be as the read
+            # before left it: the same record once more, and a routine
+            # that reads until the kind changes would never end.)
+            got = self.blank(x)
+            if got:
+                new["fields"] = got
         w2.results[k] = new
         w2.base = (k, old)          # see realign
+        if str(new.get("status", ""))[:1] == "0":
+            self.no_gap(w2, node, k)
+        return w2
+
+    def blank(self, x):
+        """An empty record for a file statement of a run: every item it
+        can fill, zeros; None when that is too much to say"""
+        out, total = {}, 0
+        for iname in x.get("arg_fields") or ():
+            for _, _, pn, pf in self.place_of(iname):
+                total += pn
+                out[f"#{pf['id']}"] = {"hex": "00" * pn}
+        return out if out and total <= 8192 else None
+
+    def no_gap(self, w2, node, k):
+        """A witness that gives the k-th thing asked a record: the same
+        statement on the same file must not have said "no more" before
+        (a file does not go on after its end, and a program that
+        remembers the end would not look at the record).  Every earlier
+        end becomes an empty record.  In place."""
+        ext = node.externals
+        if k >= len(ext) or ext[k].get("_op") != "file":
+            return w2
+        cmd = ext[k]["_cmd"]
+        for j in range(min(k, len(ext))):
+            x = ext[j]
+            if x["_cmd"] != cmd:
+                continue
+            r = w2.results[j] if j < len(w2.results) else {}
+            st = str(r.get("status") or (x.get("result") or {})
+                     .get("status") or "")
+            if st[:1] != "1":
+                continue
+            new = {**r, "_cmd": cmd, "_op": "file", "status": "00"}
+            if x.get("_from"):
+                new["_from"] = x["_from"]
+            if not new.get("fields"):
+                got = self.blank(x)
+                if got:
+                    new["fields"] = got
+            while len(w2.results) <= j:
+                w2.results.append({})
+            w2.results[j] = new
         return w2
 
     def given(self, w, node, k, fid, size):
@@ -1271,6 +1477,8 @@ class Direct:
             r = w.results[src.k] if src.k < len(w.results) else {}
             return str(r.get("status") or src.node.externals[src.k]
                        .get("result", {}).get("status") or "00").encode()
+        if src.kind == "byname":
+            return b"\0" * src.n       # there is no such record yet
         out = bytearray(src.n)
         for fid, fo, do, ln, size in src.pieces:
             out[do:do + ln] = self.given(w, src.node, src.k, fid, size)[fo:fo + ln]
@@ -1330,6 +1538,27 @@ class Direct:
         if src.kind == "status":
             return self.with_result(w, node, k,
                                     {"status": data.decode("latin-1")})
+        if src.kind == "byname":
+            # one more record, in front of the k-th thing asked
+            fields = {}
+
+            def put(pieces, some):
+                for fid, fo, do, ln, size in pieces:
+                    buf = fields.setdefault(fid, bytearray(size))
+                    buf[fo:fo + ln] = bytes(some[do:do + ln]).ljust(ln, b" ")
+            for pieces, some in src.fixed:
+                put(pieces, some)
+            put(src.pieces, data)
+            x = node.externals[k]
+            w2 = self.padded(w, node.externals, k)
+            self.no_gap(w2, node, k)
+            w2.results.insert(k, {
+                "status": "00", "_cmd": x["_cmd"], "_name": x.get("_name"),
+                **({"_op": x["_op"]} if x["_op"] != "call" else {}),
+                **({"_from": x["_from"]} if x.get("_from") else {}),
+                "fields": {f"#{fid}": {"hex": bytes(buf).hex()}
+                           for fid, buf in fields.items()}})
+            return w2
         w2 = w
         for fid, fo, do, ln, size in src.pieces:
             new = data[do:do + ln]
@@ -1342,6 +1571,7 @@ class Direct:
         if w2 is not w:
             was = self.padded(w, node.externals, k).results[k]
             w2.base = (k, dict(was))    # see realign
+            self.no_gap(w2, node, k)
         return w2
 
     # ------------------------------------------------------ changes
@@ -1447,8 +1677,11 @@ class Direct:
                 and "@result" not in pinned \
                 and node.lines[k] == e.get("at", {}).get("line"):
             x = node.externals[k]
-            results += [(k, r) for r in self.g.results_to_try(
-                x["_cmd"], x.get("arg_fields") or [])]
+            # (for a file first the plainest: there was a record, with
+            # nothing in it that the program then goes on from)
+            results += [(k, r) for r in (
+                *([{"status": "00"}] if x["_op"] == "file" else []),
+                *self.g.results_to_try(x["_cmd"], x.get("arg_fields") or []))]
         for part in e.get("parts", []):
             op = part["op"]
             for side, other in (("left", "right"), ("right", "left")):
@@ -1512,8 +1745,11 @@ class Direct:
                             data = v.encode("latin-1", "replace")
                     out.append((self.with_bytes(w, src, data),
                                 f"{name} {'=' if kind == 'value' else 'bytes'} "
-                                f"{v!r}" + (" (where it is copied from)"
-                                            if i else ""), name, rank + i))
+                                f"{v!r}" + (
+                                    " (a record that sets it)"
+                                    if src.kind == "byname" else
+                                    " (where it is copied from)" if i else ""),
+                                name, rank + i))
         return out
 
     # ------------------------------------------------- known runs
@@ -1653,6 +1889,21 @@ class Direct:
                 ext.append(len(lines))
         if externals is None:
             externals = g.externals_of(w, events)
+        if w.id is None:
+            # (a witness that is kept has its results as its run gave
+            # them, one for each thing asked, in order: witgen's
+            # consider().  A run that is only gone on from gets the
+            # same: what was prepared for a call that was not made, or
+            # stands at another call's place, would be taken for what
+            # this call was given)
+            had = w
+            w = had.clone()
+            w.parents = list(had.parents)
+            w.results = [{**x["result"], "_cmd": x["_cmd"],
+                          "_name": x["_name"],
+                          **({"_op": x["_op"]} if x["_op"] != "call" else {}),
+                          **({"_from": x["_from"]} if x.get("_from") else {})}
+                         for x in externals]
         self.learn(decisions)
         node = Node(w, decisions, ext, externals, lines, owner=self)
         self.touch(node)
@@ -1726,28 +1977,42 @@ class Direct:
         seen = {}
         wid = w.id if w.id is not None else -1
         why = "w%04d" % wid if wid >= 0 else "a run"
-        for i, e in enumerate(node.events):
-            k = seen.get(e["id"], 0)
-            seen[e["id"]] = k + 1
+        # (of the runs that come to a decision the shorter ones are the
+        # cheaper to change: a long run is made again for every value)
+        cost = len(node.trail) // 512
+        full = len(self.heap) > LISTED
+        for i, (d, o) in enumerate(node.trail):
+            k = seen.get(d, 0)
+            seen[d] = k + 1
             if k >= OCCURRENCES:
                 continue
-            target = (e["id"], not e["outcome"])
+            target = (d, not o)
+            took = target in g.covered
+            if took and full:
+                continue        # the list is long enough without those
             self.count += 1
             # (first what opens most of the program: a WHEN that sets
             # one item waits for an IF that performs the next part)
             heapq.heappush(self.heap, (
-                0 if target not in g.covered else 1,
-                -self.static.weight(target), -wid, self.count, target,
-                (node, i), why))
+                1 if took else 0, -self.static.weight(target), cost, -wid,
+                self.count, target, (node, i), why))
 
     def vary(self, node):
         """Each thing a witness asked of the outside with each other
         result, and more rounds of what it asked again and again: more
         records of a file (witgen's results_to_try and more_rounds, with
-        its count of how often each was tried)."""
-        g, w = self.g, node.wit
-        if w.id is None:
+        its count of how often each was tried).  On the list as one
+        thing; the changes are made when its turn comes (varied())."""
+        if node.wit.id is None or not node.externals:
             return
+        self.count += 1
+        heapq.heappush(self.heap, (0, -1, len(node.trail) // 512,
+                                   -node.wit.id, self.count, None,
+                                   (node, None), "w%04d" % node.wit.id))
+
+    def varied(self, node):
+        """See vary(): [(witness, what was done)]"""
+        g, w = self.g, node.wit
         cands = []
         for k, x in enumerate(node.externals):
             # (a routine that reads for whoever performs it is a call
@@ -1763,16 +2028,7 @@ class Direct:
                               f"w{w.id:04d} with "
                               f"{x['_cmd'].split('(')[0].strip()} "
                               f"({what[0]} {what[1]!r})"))
-        cands += g.more_rounds(w)
-        for w2, why in cands:
-            key = w2.key()
-            if key in self.tried:
-                continue
-            self.tried.add(key)
-            self.count += 1
-            self.stats["candidates"] += 1
-            heapq.heappush(self.heap,
-                           (0, -1, -w.id, self.count, None, w2, why))
+        return cands + g.more_rounds(w)
 
     def absorb(self):
         g = self.g
@@ -1804,22 +2060,30 @@ class Direct:
                     continue
                 if not self.heap:
                     break
-                prio, wt, _, _, target, what, why = heapq.heappop(self.heap)
+                prio, wt, cost, _, _, target, what, why = \
+                    heapq.heappop(self.heap)
                 if prio == 0 and target is not None and target in g.covered:
-                    self.count += 1
-                    heapq.heappush(self.heap, (1, wt, 0, self.count, target,
-                                               what, why))
+                    if len(self.heap) < LISTED:
+                        self.count += 1
+                        heapq.heappush(self.heap, (1, wt, cost, 0, self.count,
+                                                   target, what, why))
                     continue
                 if prio == 1 and (only_new or batch and batch[0][0] == 0):
                     self.count += 1
-                    heapq.heappush(self.heap, (prio, wt, 0, self.count,
+                    heapq.heappush(self.heap, (prio, wt, cost, 0, self.count,
                                                target, what, why))
                     break
-                if not isinstance(what, tuple):
-                    batch.append((prio, target, what, why))
+                node, i = what
+                if i is None:
+                    # other results for what a witness asked, more rounds
+                    for w2, how in self.varied(node):
+                        key = w2.key()
+                        if key not in self.tried:
+                            self.tried.add(key)
+                            self.stats["candidates"] += 1
+                            self.pending.append((prio, None, w2, how))
                     continue
                 # a decision of a run: what could be changed for it
-                node, i = what
                 e = node.events[i]
                 for w2, how, _, _ in self.changes(node, i):
                     key = w2.key()
@@ -2809,7 +3073,7 @@ class Direct:
     def pursuits(self, failed, seconds):
         """Pursuits for a while: the outcomes nearest to a known run
         first, of those the ones that open most, those that failed
-        before last.  True when one was taken."""
+        before last.  (was one taken?, were all of them tried?)"""
         g = self.g
         until = min(g.deadline, time.time() + seconds)
         ranked = []
@@ -2821,17 +3085,24 @@ class Direct:
                 wt = self.static.weight(t)
                 ranked.append((failed.get(t, 0), 0 if wt else 1, lv, -wt, t))
         ranked.sort()
-        got = False
+        got, done = False, True
         for fails, _, _, _, t in ranked:
             if time.time() >= until:
+                done = False        # the time was up before all were tried
                 break
             if t in g.covered:
                 continue
-            if self.pursue(t, PER_TARGET):
+            t0, r0 = time.time(), self.stats["runs"]
+            ok = self.pursue(t, PER_TARGET)
+            if os.environ.get("COBUL_DIRECT_LOG"):
+                g.log(f"direct: pursuit of {t}: {'taken' if ok else 'not'} "
+                      f"in {time.time() - t0:.1f}s, "
+                      f"{self.stats['runs'] - r0} runs")
+            if ok:
                 got = True
             else:
                 failed[t] = fails + 1
-        return got
+        return got, done
 
     def open_targets(self):
         g = self.g
@@ -2871,17 +3142,22 @@ class Direct:
         while time.time() < g.deadline and self.open_targets():
             before = len(g.covered)
             more = self.sweep(only_new=True, seconds=turn)
-            took = self.pursuits(failed, turn)
+            took, all_of_them = self.pursuits(failed, turn)
             if len(g.covered) > before:
                 idle = 0
                 continue
-            if more:
-                continue            # the list is not done with
+            if more or not all_of_them:
+                continue            # neither is done with
             # neither got anything: what is left on the list (changes
             # for outcomes that are taken already may show others)
             self.sweep(seconds=turn)
-            idle = idle + 1 if len(g.covered) == before else 0
-            if idle >= 2 or not self.heap and not self.pending and not took:
+            if len(g.covered) > before:
+                idle = 0
+                continue
+            # the list is empty and every pursuit was tried and failed,
+            # twice over: that is all there is to do
+            idle += 1
+            if idle >= 2 and not self.heap and not self.pending:
                 break
         wrong = sorted(set(g.unreachable or ()) & g.covered)
         if wrong:
