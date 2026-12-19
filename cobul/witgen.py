@@ -985,12 +985,16 @@ class Gen:
         nothing but data items, so the run does the same).  The copy is
         the caller's to shut; None when there is no such stop."""
         d = next((x for x in self.table.decisions if x["id"] == dec), None)
+        self.probe_why = "the decision has no probe"
         if d is None or d.get("probe") is None:
             return None
         anchor = d.get("anchor", -1)
         if anchor >= 0:
             stops = {"cmd": "stops", "events": ["anchor"],
                      "anchors": [anchor]}
+        elif d.get("para") is None:
+            self.probe_why = "the decision's paragraph is not known"
+            return None
         else:
             para = self.table.paragraphs[d["para"]]["name"]
             stops = {"cmd": "stops", "events": ["boundary"], "paras": [para]}
@@ -1007,26 +1011,39 @@ class Gen:
                 {"cmd": "continue"}]
         c = self.root.rerun(self.m0, max_events=self.max_events, then=then)
         c.conn.settimeout(self.timeout)
-        seen = n = 0
+        seen = n = here = 0
+        # (why there is no copy, for the search's log: probe_why)
+        self.probe_why = "the run ended before the decision's turn"
         try:
             stop = c.next_stop()
-            while stop is not None and n < most:
+            while stop is not None:
+                if n >= most:
+                    self.probe_why = f"more than {most} stops on the way"
+                    break
                 n += 1
                 e = stop["event"]
                 if e["ev"] == "prog_exit" and e["prog"] == self.driver.program:
+                    if not here:
+                        self.probe_why = "the run never stopped where " \
+                                         "the probe begins"
+                    elif not seen:
+                        self.probe_why = "the probe never came to the " \
+                                         "decision from where it begins"
                     break
                 if e.get("prog") == self.program and (
                         e["ev"] == "anchor" or e["ev"] == "boundary"
                         and e.get("kind") != "return"):
+                    here += 1
                     r = c.probe(d["probe"], [[]], brief=True)
                     if any(x["id"] == dec
                            for x in r[0].get("decisions", ())):
                         seen += 1
                         if seen == nth:
+                            self.probe_why = None
                             return c
                 stop = c.cont()
-        except (CobulError, OSError, socket.timeout):
-            pass
+        except (CobulError, OSError, socket.timeout) as exc:
+            self.probe_why = f"error: {type(exc).__name__}: {exc}"[:120]
         self.shut(c)
         return None
 

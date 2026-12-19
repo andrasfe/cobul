@@ -60,6 +60,7 @@ SOON = 8000         # events a change for such a run gets past the loop
 PROBE_ALL = 20000   # an item with no more values than this: all are probed
 STUCK_SHARE = 0.2   # of the time, for runs that do not end, at most ...
 STUCK_ONE = 0.01    # ... and for one of them
+STUCK_NEW = 0.04    # ... for one that took something no other run takes
 LATER_DEEP = 40     # records put in place of a file's end for one such run
 LATER_TRIES = 16    # records tried in one place, changes tried for one of them
 LATER_RUNS = 1000   # runs made for that, for one such run
@@ -1125,6 +1126,7 @@ class Direct:
                          if x.get("probe") is not None}
         self.probed_seen = set()
         self.stuck_secs = 0.0       # time given to runs that do not end
+        self.stuck_most = 0.0       # until when one that took something new may go on
         self.probe_secs = 0.0       # time given to probes
         self.seconds = 1.0          # the time of the search (run())
         self.probe_misses = {}      # (decision, input) -> probes with no hit
@@ -2139,9 +2141,13 @@ class Direct:
                 # of them a little of it: in a large program what is done
                 # for them would take all of it)
                 t0 = time.time()
+                left = t0 + STUCK_SHARE * self.seconds - self.stuck_secs
+                # (one that took something new before its loop may have
+                # more: see later())
+                self.stuck_most = min(
+                    g.deadline, left, t0 + max(STUCK_NEW * self.seconds, 8.0))
                 was, g.deadline = g.deadline, min(
-                    g.deadline, t0 + max(STUCK_ONE * self.seconds, 2.0),
-                    t0 + STUCK_SHARE * self.seconds - self.stuck_secs)
+                    g.deadline, t0 + max(STUCK_ONE * self.seconds, 2.0), left)
                 try:
                     got = self.unstick(w, dg)
                 finally:
@@ -2230,6 +2236,18 @@ class Direct:
         else:
             self.soon = g.max_events
         soon = self.soon
+        # A loop that asks for nothing cannot be ended by what it is
+        # given in it.  When a file was at its end before, the loop's
+        # tests get the first part of this run's time and the later end
+        # the rest: in a large program the tests alone would take it all.
+        quiet = bool(node.ext) and node.ext[-1] == node.ext[
+            min(first, len(node.ext) - 1)]
+        until = g.deadline
+        if quiet and not depth and any(
+                x.get("_op") == "file" and str((x.get("result") or {}).get(
+                    "status", ""))[:1] == "1" for x in node.externals):
+            now = time.time()
+            until = now + 0.4 * max(g.deadline - now, 0.0)
         turns = []                  # (decision, time, it leads into a loop)
         for x in guards:
             o = next(iter(ways[x]))
@@ -2272,7 +2290,7 @@ class Direct:
         # be another run, not this one with an end)
         turns = [t for t in turns if t[1] >= floor]
         for x, at, into in turns:
-            if time.time() >= g.deadline:
+            if time.time() >= min(g.deadline, until):
                 break
             made = self.changes(node, at)[:UNSTICK_TRIES]
             # (what ended a run in this loop before, first and alone)
@@ -2478,6 +2496,8 @@ class Direct:
             if not new and not depth:
                 # (a run with an end, to go on from: worth less)
                 self.later_left = min(self.later_left, LATER_FEW)
+            elif new and not depth and self.stuck_most > g.deadline:
+                g.deadline = self.stuck_most    # (plays() puts it back)
         if not gain[0] or depth >= LATER_DEEP or self.later_left <= 0:
             note(f"{'  ' * depth}no later end is tried: "
                  + ("the loop is not known" if not gain[0]
@@ -3360,6 +3380,9 @@ class Direct:
         c = g.probe_copy(node.wit, d, nth)
         self.stats["probe_copies"] = self.stats.get("probe_copies", 0) + 1
         if c is None:
+            # (why not, counted: the log's direct line says it)
+            why_not = self.stats.setdefault("probe_none", {})
+            why_not[g.probe_why] = why_not.get(g.probe_why, 0) + 1
             return None
         cands = []
         try:
@@ -4379,6 +4402,8 @@ class Direct:
         would make for it, with where its run first differs."""
         g = self.g
         d, want = target
+        # (the time runs that do not end get: as in a search of 25 minutes)
+        self.seconds = max(self.seconds, 1500.0)
         r = self.play(w)
         node = self.as_node(w, r.events, r.externals)
         at = next((i for i in range(len(node.trail) - 1, -1, -1)

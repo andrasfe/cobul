@@ -1208,8 +1208,13 @@ left open, by kind, and writes `blocked.jsonl` (`blockers`).
   turn past what the witness gives. `programs/ENDLESS.cbl`: 12 of 12 (3).
   Runs that do not end get a fifth of the search's time at most, and each
   of them a hundredth (`STUCK_SHARE`, `STUCK_ONE`): in a large program the
-  runs made for them would take it all. The log's `stuck_s` and `probe_s`
-  are the seconds given to them and to probes.
+  runs made for them would take it all; one that took something no other
+  run takes before its loop may have four hundredths (`STUCK_NEW`). When
+  the loop asks for nothing and a file was at its end before, the loop's
+  tests get the first two fifths of that and the later end the rest. The
+  log's `stuck_s` and `probe_s` are the seconds given to them and to
+  probes, and `probe_none` says why a copy could not be stopped where a
+  probe begins, with how often.
   A change counts as this run with an end when the run is as it was
   until it reads what the change gives, and still takes what it took up
   to the loop that no other run does. The changes tried are runs that
