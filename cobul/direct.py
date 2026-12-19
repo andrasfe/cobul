@@ -58,6 +58,10 @@ PARTIAL = 20000     # events of such a run looked at
 PARTIAL_FINE = 6000 # ... more, when it is looked at decision by decision
 SOON = 8000         # events a change for such a run gets past the loop
 PROBE_ALL = 20000   # an item with no more values than this: all are probed
+PROBE_PAIRS = 12000 # trials for two inputs of a probe at once
+PROBE_SECS = 2.0    # seconds of trials for one input of a probe, or two
+PROBE_CHUNK = 500   # trials asked for at a time
+PAIR_SHARE = 0.1    # of the time, for two inputs at once, at most
 STUCK_SHARE = 0.2   # of the time, for runs that do not end, at most ...
 STUCK_ONE = 0.01    # ... and for one of them
 STUCK_NEW = 0.04    # ... for one that took something no other run takes
@@ -1128,6 +1132,7 @@ class Direct:
                          if x.get("probe") is not None}
         self.probed_seen = set()
         self.stuck_secs = 0.0       # time given to runs that do not end
+        self.pair_secs = 0.0        # time given to two inputs at once
         self.carry = {}             # loop -> a later end to go on with
         self.carry_dead = {}        # loop -> times it got no further
         self.root_sig = None        # the loop of the run looked at now
@@ -1624,6 +1629,26 @@ class Direct:
             got = self.blank(x)
             if got:
                 new["fields"] = got
+        if w2.rules and "fields" in r and x.get("_op") == "file":
+            # The witness has a rule for this statement (what it gives
+            # has, in some bytes, what the program wants then), and the
+            # bytes the rule gives are changed here: this record is
+            # given as it is, one the program does not want.
+            had = old.get("fields", {})
+            for rule in w2.rules:
+                if rule["file"] != x.get("_name") \
+                        or rule.get("stmt") != x["_cmd"].split(" ")[1]:
+                    continue
+                for name, spec in rule["fields"].items():
+                    a, b = (v.get("hex") if isinstance(v, dict) else None
+                            for v in (had.get(name), r["fields"].get(name)))
+                    if not isinstance(spec, dict) or b is None:
+                        continue
+                    lo = 2 * int(spec.get("at") or 0)
+                    hi = lo + 2 * int(spec["len"]) if spec.get("len") \
+                        else len(b)
+                    if (a or "00" * (len(b) // 2))[lo:hi] != b[lo:hi]:
+                        new["free"] = True
         w2.results[k] = new
         w2.base = (k, old)          # see realign
         if str(new.get("status", ""))[:1] == "0":
@@ -1817,12 +1842,27 @@ class Direct:
         w2 = w
         for fid, fo, do, ln, size in src.pieces:
             new = data[do:do + ln]
+            cur = self.given(w2, node, k, fid, size) if w.rules \
+                or ln != size else None
             if ln != size:
                 # part of an item: the rest of it as it is
-                cur = self.given(w2, node, k, fid, size)
                 new = cur[:fo] + new + cur[fo + ln:]
             w2 = self.g.apply_source(w2, ("res", k, fid), "hex", new.hex(),
                                      node.externals)
+            if w.rules and k < len(w2.results) and k < len(node.externals):
+                # (bytes a rule of the witness gives are changed: this
+                # record is given as it is, see with_result)
+                x = node.externals[k]
+                for rule in w.rules:
+                    spec = rule["fields"].get(f"#{fid}")
+                    if rule["file"] != x.get("_name") or not spec \
+                            or x.get("_op") != "file" \
+                            or rule.get("stmt") != x["_cmd"].split(" ")[1]:
+                        continue
+                    lo = int(spec.get("at") or 0)
+                    hi = lo + int(spec.get("len") or size)
+                    if bytes(cur[lo:hi]) != bytes(new[lo:hi]):
+                        w2.results[k]["free"] = True
         if w2 is not w:
             was = self.padded(w, node.externals, k).results[k]
             w2.base = (k, dict(was))    # see realign
@@ -2164,6 +2204,7 @@ class Direct:
                     self.stuck_secs += time.time() - t0
                 if got is not None:
                     w.results, digests[i] = got[0].results, got[1]
+                    w.rules = list(got[0].rules)
         return digests
 
     def unstick(self, w, dg, depth=0, r=None, gain=None, ended=(), floor=0,
@@ -2235,6 +2276,12 @@ class Direct:
                 r = self.partial(w)
         node = self.as_node(w, r.events, r.externals)
         given = len(w.results)
+        if depth < LATER_DEEP and time.time() < g.deadline:
+            got = self.ruled(w, node, depth, note)
+            if got is not None:
+                self.stats["unstuck"] = self.stats.get("unstuck", 0) + 1
+                self.stuck_seen[key] = got
+                return got
         # The changes tried for this run are runs that end soon after
         # the loop or not at all: they get as many events as the run
         # made up to the loop twice over, and some.  (One that is gone
@@ -2434,6 +2481,87 @@ class Direct:
             self.stats["unstuck"] = self.stats.get("unstuck", 0) + 1
             self.stuck_seen[key] = got
         return got
+
+    def rule_of(self, node):
+        """A run that does not end, and near its end compares an item of
+        what a file statement gave with an item the program holds, that
+        nothing it was given says (the name of the card it wants now),
+        and finds them different: a program that reads until it finds
+        the record it wants.  The rule for "answers": what that statement
+        gives has there what the program holds then.  None when the run
+        shows no such comparison."""
+        seen = 0
+        for at in range(len(node.events) - 1, -1, -1):
+            e = node.events[at]
+            if e.get("ev") != "decision" or e.get("prog") != self.g.program:
+                continue
+            seen += 1
+            if seen > 3000:
+                break
+            for part in e.get("parts", ()):
+                if (part.get("op"), part.get("result")) not in (
+                        ("=", False), ("<>", True)):
+                    continue
+                sides = [self.operand(part, side)
+                         for side in ("left", "right")]
+                if not all(x[0] for x in sides):
+                    continue
+                for (_, item, some), (_, own, osome) in (sides, sides[::-1]):
+                    held = self.locate(own)
+                    if osome is not None or held is None                             or self.t.dims(held[0])                             or self.sources(own, node, at):
+                        continue    # (the other has to be the program's)
+                    for src in self.sources(item, node, at, some):
+                        if src.kind != "res" or len(src.pieces) != 1                                 or src.k is None                                 or src.k >= len(node.externals):
+                            continue
+                        x = node.externals[src.k]
+                        fid, fo, do, ln, _ = src.pieces[0]
+                        if x.get("_op") != "file" or do or fid is None:
+                            continue
+                        return {"file": x["_name"],
+                                "stmt": x["_cmd"].split(" ")[1],
+                                "fields": {f"#{fid}": {
+                                    "same": f"#{held[0]['id']}",
+                                    "at": fo, "len": ln}}}
+        return None
+
+    def ruled(self, w, node, depth, note):
+        """unstick(): the run with the rule its end shows (rule_of), when
+        it has none yet for that statement.  With the rule every such
+        search finds its record, in one run, where a record at a time
+        would take a run for each.  (witness, digest) when the run ends
+        or gets further and is then given an end; else None."""
+        g = self.g
+        rule = self.rule_of(node)
+        if rule is None or any(
+                r["file"] == rule["file"] and r.get("stmt") == rule["stmt"]
+                for r in w.rules):
+            return None
+        w2 = w.clone(w.origin)
+        w2.rules = [*w.rules, rule]
+        for r in w2.results:
+            # (where the witness says the file was at its end, the rule
+            # gives a record: the end is what kept the program waiting)
+            if r.get("_op") == "file" and r.get("_name") == rule["file"] \
+                    and r.get("_cmd", "").split(" ")[1:2] == [rule["stmt"]] \
+                    and str(r.get("status", ""))[:1] == "1" \
+                    and not r.get("fields"):
+                del r["status"]
+        self.stats["rules"] = self.stats.get("rules", 0) + 1
+        self.stats["runs"] += 1
+        dg = self.plays([w2], unstick=False)[0]
+        note(f"{'  ' * depth}  a rule: what {rule['file']} gives has what "
+             f"the program wants then: the run "
+             + ("ends" if dg.get("end") else "does not end"))
+        if dg.get("end"):
+            return w2, dg
+        r2 = self.partial(w2)
+        if len(r2.externals) <= len(node.externals):
+            return None             # (no further than without)
+        t2 = [(e["id"], e["outcome"]) for e in r2.events
+              if e.get("ev") == "decision" and e.get("prog") == g.program]
+        note(f"{'  ' * depth}  with it the run gets further: "
+             f"{len(r2.externals)} things asked ({len(node.externals)})")
+        return self.unstick(w2, {"end": False, "trail": t2}, depth + 1, r2)
 
     def carried(self):
         """A later end that the time was up for, for a run in this loop
@@ -3492,14 +3620,8 @@ class Direct:
                 continue
             for x in (self.t.elementary(fid) if f["type"] == "group" else [f]):
                 if not self.t.dims(x):
-                    found += self.sources(x["name"], node, at)[:3]
-        for src in found:
-            # (an input that was tried for this decision twice to no
-            # avail is not tried again)
-            if src not in inputs and self.probe_misses.get(
-                    (d, src.f["name"]), 0) < 2:
-                inputs.append(src)
-        if not inputs:
+                    found += self.sources(x["name"], node, at)[:12]
+        if not found:
             return None
         nth = sum(1 for x, _ in node.trail[:at + 1] if x == d)
         c = g.probe_copy(node.wit, d, nth)
@@ -3515,6 +3637,23 @@ class Direct:
         try:
             n = info["probe"]
             saves = info.get("probe_saves")
+            # An item may be had from several places (the same routine
+            # looks at one date after another, each copied from another
+            # place; what the program was called with and what a screen
+            # gave).  Where the copy is stopped the item has its value:
+            # a place that holds another value now is not where it has
+            # it from.  Eight places for an item, those first.
+            pool = []
+            for src in self.same_now(c, node, found):
+                if sum(1 for x in pool
+                       if x.f["name"] == src.f["name"]) < 8 \
+                        and src not in pool:
+                    pool.append(src)
+            for src in pool:
+                # (an input that was tried for this decision twice to no
+                # avail is not tried again)
+                if self.probe_misses.get((d, src.f["name"]), 0) < 2:
+                    inputs.append(src)
             base = c.probe(n, [[]], brief=True,
                            bases=saves)[0].get("decisions", [])
             way = [(x["id"], x["outcome"]) for x in base if x["id"] != d]
@@ -3533,11 +3672,27 @@ class Direct:
                                None)
                     out.append(None if got is None else got != o)
                 return out
-            for src in inputs[:16]:
+            # (the probe is told the item, not where it is had from: it
+            # is asked once for an item, and what it finds is put in
+            # each place)
+            first, others = [], {}
+            for src in inputs:
+                name = src.f["name"]
+                if name in others:
+                    others[name].append(src)
+                else:
+                    others[name] = []
+                    first.append(src)
+            for src in first[:16]:
                 f = src.f
+                rest = others[f["name"]]
                 if f.get("type") != "numeric":
-                    cands += self.probed_text(c, n, judge, node, src, compared,
-                                              d, saves)
+                    got = self.probed_text(c, n, judge, node, src, compared,
+                                           d, saves)
+                    cands += got
+                    for _, how, data in got:
+                        cands += [(self.with_bytes(node.wit, s2, data), how)
+                                  for s2 in rest]
                     continue
                 v = self.number_in(node.wit, src)
                 if v is None:
@@ -3548,8 +3703,7 @@ class Direct:
                 def trial(x):
                     return [{"name": f["name"], "value": f"{x:.{scale}f}"}]
                 xs = self.numbers_to_probe(v, f)
-                rs = judge(c.probe(n, [trial(x) for x in xs], brief=True,
-                                   bases=saves))
+                rs = judge(self.trials(c, n, [trial(x) for x in xs], saves))
                 hits = [x for x, r in zip(xs, rs) if r]
                 if not hits and (d, f["name"]) not in self.probed_all:
                     # (then every value, once for a decision and input)
@@ -3557,12 +3711,10 @@ class Direct:
                     more = [x for x in self.all_numbers(v, f)
                             if x not in set(xs)]
                     if more:
-                        rs2 = judge(c.probe(n, [trial(x) for x in more],
-                                            brief=True, bases=saves))
+                        rs2 = judge(self.trials(c, n, [trial(x) for x in more],
+                                                saves))
                         xs, rs = xs + more, rs + rs2
                         hits = [x for x, r in zip(xs, rs) if r]
-                self.stats["probe_trials"] = \
-                    self.stats.get("probe_trials", 0) + len(xs)
                 if not hits:
                     key = (d, f["name"])
                     self.probe_misses[key] = self.probe_misses.get(key, 0) + 1
@@ -3588,9 +3740,17 @@ class Direct:
                     else:
                         lo = mid
                 for x in dict.fromkeys([hi, best, *hits[:2]]):
-                    w2 = self.with_number(node.wit, src, x)
-                    if w2 is not None:
-                        cands.append((w2, f"{f['name']} = {x:g} (probe)"))
+                    for s2 in (src, *rest):
+                        w2 = self.with_number(node.wit, s2, x)
+                        if w2 is not None:
+                            cands.append((w2, f"{f['name']} = {x:g} (probe)"))
+            cands = [(w2, how) for w2, how, *_ in cands if w2 is not None]
+            if not cands and len({x.f["name"] for x in pool}) >= 2:
+                t1 = time.time()
+                if self.pair_secs < PAIR_SHARE * self.seconds:
+                    cands += self.probed_pairs(c, n, judge, node, pool,
+                                               compared, d, saves)
+                self.pair_secs += time.time() - t1
         except (CobulError, OSError, socket.timeout):
             pass
         finally:
@@ -3599,9 +3759,188 @@ class Direct:
             return None
         self.stats["probe_cands"] = self.stats.get("probe_cands", 0) + len(cands)
         hit = self.many(cands, want, why)
+        if os.environ.get("COBUL_PROBE_LOG"):
+            g.log(f"probe: {want} at {at}: {[h for _, h in cands][:4]} -> "
+                  f"{'taken' if hit is not None else 'not'}")
         if hit is not None:
             self.stats["probe_hits"] = self.stats.get("probe_hits", 0) + 1
         return hit
+
+    def trials(self, c, n, trials, saves, secs=PROBE_SECS):
+        """The results of a probe's trials, asked for some at a time and
+        for no longer than `secs`: a probe is mostly a few statements,
+        but it may be much of a long paragraph, or a loop.  A trial that
+        was not made has no result ({}: the way is not the same)."""
+        out, t0 = [], time.time()
+        for i in range(0, len(trials), PROBE_CHUNK):
+            if out and time.time() - t0 > secs:
+                self.stats["probe_cut"] = self.stats.get("probe_cut", 0) + 1
+                break
+            out += c.probe(n, trials[i:i + PROBE_CHUNK], brief=True,
+                           bases=saves)
+        self.stats["probe_trials"] = self.stats.get("probe_trials", 0) \
+            + len(out)
+        return out + [{}] * (len(trials) - len(out))
+
+    def same_now(self, c, node, srcs):
+        """probed(): the places an item may be had from, those that hold
+        what the item holds now (in the copy, stopped where the probe
+        begins) first, then those that cannot be compared; the others
+        only when none is left."""
+        now, seen = {}, {}
+        ids = {s.f["id"]: s.f["name"] for s in srcs
+               if s.f.get("id") is not None}
+        try:
+            # (one question for all of them; by number, a name may be
+            # that of several items)
+            for x in c.get(*ids, raw=True) if ids else ():
+                name = ids.get(x.get("id"))
+                seen[name] = seen.get(name, 0) + 1
+                if name and x.get("hex") is not None:
+                    now[name] = bytes.fromhex(x["hex"])
+        except CobulError:
+            return list(srcs)
+        for name, n in seen.items():
+            if n != 1:
+                now.pop(name, None)     # (a table: no one value)
+
+        def alike(a, b):
+            if a == b:
+                return True
+            x = a.replace(b"\0", b"0").strip() or b"0"
+            y = b.replace(b"\0", b"0").strip() or b"0"
+            return x.isdigit() and y.isdigit() and int(x) == int(y)
+        out = []
+        for name in dict.fromkeys(s.f["name"] for s in srcs):
+            same, unknown, other = [], [], []
+            for s in srcs:
+                if s.f["name"] != name:
+                    continue
+                have = now.get(name)
+                if have is None or s.kind in ("byname", "parts", "status") \
+                        or s.f.get("usage", "DISPLAY") != "DISPLAY":
+                    unknown.append(s)
+                elif alike(self.bytes_of(node.wit, s), have):
+                    same.append(s)
+                else:
+                    other.append(s)
+            out += same + unknown if same or unknown else other
+        return out
+
+    def pair_values(self, node, src, compared):
+        """probed_pairs(): the values one input is given: for a number of
+        one or two digits and a code of one character all there are,
+        else the values the program compares it with and some around
+        the one it has.  [(what the probe is told, what is put in the
+        witness: a number or bytes)]"""
+        f = src.f
+        size = f["size"]
+        base = f["name"].partition("(")[0]
+        known = [*self.known.get(base, ()), *sorted(compared)]
+        if f.get("type") == "numeric":
+            v = self.number_in(node.wit, src)
+            if v is None:
+                return []
+            scale = max(int(f.get("scale") or 0), 0)
+            digits = int(f.get("digits") or size)
+            xs = [x for x in (as_number(k) for k in known) if x is not None]
+            if digits <= 2 and not scale:
+                xs += list(range(10 ** digits))
+            else:
+                xs += self.numbers_to_probe(v, f)[:40]
+            top = 10 ** max(digits - scale, 1)
+            xs = [round(x, scale) for x in xs if 0 <= x < top or (
+                f.get("signed") and -top < x < 0)]
+            return [(f"{x:.{scale}f}", x) for x in dict.fromkeys(xs)]
+        if size == 1:
+            xs = [chr(x) for x in range(32, 127)]
+        else:
+            xs = [x for x in dict.fromkeys(
+                [*known, *self.shaped.get(size, ())])
+                if isinstance(x, str) and len(x) <= size][:60]
+        out = []
+        for x in xs:
+            data = self.encode(f, x)
+            if data is None:
+                data = x.encode("latin-1", "replace").ljust(size)
+            out.append((x, bytes(data)))
+        return out
+
+    def probed_pairs(self, c, n, judge, node, srcs, compared, d, saves=None):
+        """probed() for a decision that no one input turns: two of them
+        at once (a month and a day that are no date together, a code and
+        a key that go together).  Every pair of values of the two is
+        tried in the probe: for two small items that is all there are,
+        in the time of a few whole runs."""
+        # (an item may be had from several places, a record and what
+        # the program was called with: the probe is told the item, and
+        # what it finds is put where the item is had from, each place)
+        places = {}
+        for src in srcs:
+            places.setdefault(src.f["name"], []).append(src)
+        vals = [(ss, xs) for ss, xs in (
+            (ss, self.pair_values(node, ss[0], compared))
+            for ss in list(places.values())[:6]) if xs]
+        out = []
+        until = time.time() + 3 * PROBE_SECS
+        for i, (sa, xa) in enumerate(vals):
+            for sb, xb in vals[i + 1:]:
+                a, b = sa[0], sb[0]
+                key = (d, a.f["name"], b.f["name"])
+                if self.probe_misses.get(key, 0) >= 2:
+                    continue
+                xa2, xb2 = xa, xb
+                while len(xa2) * len(xb2) > PROBE_PAIRS:
+                    if len(xa2) >= len(xb2):
+                        xa2 = xa2[:len(xa2) // 2]
+                    else:
+                        xb2 = xb2[:len(xb2) // 2]
+                # (the values that come first for each, first: those are
+                # what the program compares the items with)
+                both = [xy for _, xy in sorted(
+                    ((i + j, (x, y)) for i, x in enumerate(xa2)
+                     for j, y in enumerate(xb2)), key=lambda t: t[0])]
+                rs = judge(self.trials(c, n, [
+                    [{"name": a.f["name"], "value": x[0]},
+                     {"name": b.f["name"], "value": y[0]}]
+                    for x, y in both], saves,
+                    min(PROBE_SECS, max(until - time.time(), 0.2))))
+                hits = [xy for xy, r in zip(both, rs) if r]
+                if time.time() >= until:
+                    # (the time for pairs is up: the others another time)
+                    if not hits:
+                        return out
+                if not hits:
+                    self.probe_misses[key] = self.probe_misses.get(key, 0) + 1
+                    continue
+                self.stats["probe_pairs"] = self.stats.get("probe_pairs", 0) + 1
+                # (two of them, from both ends: the whole run has more
+                # to say about a value than the probe)
+                some = list(dict.fromkeys([hits[0], hits[-1]]))
+                # (two items a decision tests together are mostly had
+                # from the same record: those places first; then the
+                # first of the one with the first of the other)
+                where = list(dict.fromkeys(
+                    [*((p, q) for p in sa for q in sb
+                       if p.kind == q.kind and p.k == q.k
+                       and getattr(p, "item", None) == getattr(q, "item", None)),
+                     *zip(sa, sb),
+                     *((p, q) for p in sa[:3] for q in sb[:3])]))
+                for pa, pb in where[:10]:
+                    for x, y in some:
+                        w2 = node.wit
+                        for src, (_, v) in ((pa, x), (pb, y)):
+                            if w2 is not None:
+                                w2 = self.with_bytes(w2, src, v) \
+                                    if isinstance(v, bytes) \
+                                    else self.with_number(w2, src, v)
+                        if w2 is not None:
+                            out.append((w2, f"{a.f['name']} = {x[0]!r} and "
+                                            f"{b.f['name']} = {y[0]!r} "
+                                            f"(probe)"))
+                if out:
+                    return out
+        return out
 
     def probed_text(self, c, n, judge, node, src, compared, d, saves=None):
         """probed() for an item of text: every value of a code of one or
@@ -3624,16 +3963,15 @@ class Direct:
             return []
         if size <= 2:
             self.probed_all.add((d, f["name"]))
-        rs = judge(c.probe(n, [[{"name": f["name"], "value": x}] for x in xs],
-                           brief=True, bases=saves))
-        self.stats["probe_trials"] = self.stats.get("probe_trials", 0) + len(xs)
+        rs = judge(self.trials(c, n, [[{"name": f["name"], "value": x}]
+                                      for x in xs], saves))
         out = []
         for x in [x for x, r in zip(xs, rs) if r][:3]:
             data = self.encode(f, x)
             if data is None:
                 data = x.encode("latin-1", "replace").ljust(size)
             out.append((self.with_bytes(node.wit, src, data),
-                        f"{f['name']} = {x!r} (probe)"))
+                        f"{f['name']} = {x!r} (probe)", data))
         return out
 
     def numeric(self, node, at, why):
@@ -4742,6 +5080,18 @@ class Direct:
         if r.end is None:
             g.first_run(seconds)        # (the solver's, when there is one)
         g.consider(zero, r, "nothing set", how="direct")
+        if not g.witnesses and r.end is None:
+            # (it is given an end as any other run that does not end)
+            if os.environ.get("COBUL_DIRECT_LOG"):
+                self.notes = []
+            dg = self.plays([zero])[0]
+            if self.notes is not None:
+                for line in self.notes[:80]:
+                    g.log("note: " + line[:300])
+                self.notes = None
+            if dg.get("end"):
+                g.consider(zero, dg, "nothing set, and what ends its loop",
+                           how="direct")
         if not g.witnesses:
             g.log(f"direct: the run with nothing set does not end "
                   f"({r.error or 'too many events'}), and no other is known")
@@ -4781,6 +5131,7 @@ class Direct:
                   f"although shown impossible: {wrong[:8]}")
             g.unreachable = None
         self.stats["stuck_s"] = round(self.stuck_secs)
+        self.stats["pair_s"] = round(self.pair_secs)
         self.stats["probe_s"] = round(self.probe_secs)
         g.log(f"direct: {self.stats}")
         try:

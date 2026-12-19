@@ -49,6 +49,7 @@ import functools
 import json
 import os
 import random
+import re
 import shutil
 import signal
 import socket
@@ -109,10 +110,16 @@ def parts_sig(e):
 
 
 class Witness:
-    def __init__(self, entry=None, results=None, origin=""):
+    def __init__(self, entry=None, results=None, origin="", rules=None):
         self.entry = dict(entry or {})
         self.results = [dict(r) for r in (results or [])]
         self.origin = origin
+        # "answers" rules: items of what a file statement gives that
+        # hold what the program holds in another item then (a program
+        # that reads until it finds the record it wants).  The results
+        # have the values a run gave; with the rules, another run that
+        # wants other records finds them too.
+        self.rules = list(rules or [])
         self.id = None
         self.cov = set()
         self.ctx = set()
@@ -127,12 +134,14 @@ class Witness:
         self.trail = []             # its decisions in order
 
     def clone(self, origin=""):
-        w = Witness(self.entry, self.results, origin)
+        w = Witness(self.entry, self.results, origin, self.rules)
         w.parents = [self.id]
         return w
 
     def key(self):
-        return json.dumps([self.entry, self.results], sort_keys=True)
+        return json.dumps([self.entry, self.results]
+                          + ([self.rules] if self.rules else []),
+                          sort_keys=True)
 
 
 class Run:
@@ -174,9 +183,10 @@ def _worker_ready(_):
 
 def _worker_play(task):
     """A whole run of a witness, and what it showed."""
-    entry, results, closed, most = task
+    entry, results, closed, most, rules = task
     closed = set(closed)
-    _, run = _WORKER.play(Witness(entry, results), closed=closed, most=most)
+    _, run = _WORKER.play(Witness(entry, results, rules=rules), closed=closed,
+                          most=most)
     return _WORKER.digest(run, closed)
 
 
@@ -308,7 +318,8 @@ class Solving:
         for proposal in found:
             wit = self.witness(*proposal)
             run, = g.plays([wit]) if g.procs is None else \
-                list(g.procs.map(_worker_play, [(wit.entry, wit.results, [], None)]))
+                list(g.procs.map(_worker_play, [(wit.entry, wit.results, [], None,
+                                                  wit.rules)]))
             if x in run["cov"] and run["end"]:
                 break
         worked = x in run["cov"] and run["end"]
@@ -777,8 +788,16 @@ class Gen:
                 if r.get("_op") == "file":
                     e["op"], e["file"] = "file", e.pop("name")
                     e["stmt"] = rest.split(" ")[1]
-                    e.setdefault("status", "00" if e.get("fields") else
-                                 F.usual(e["stmt"], rest.endswith(" NEXT")))
+                    if not any(x["file"] == e["file"]
+                               and x.get("stmt", e["stmt"]) == e["stmt"]
+                               for x in wit.rules):
+                        # (where a rule gives the record, an entry that
+                        # says nothing leaves it to the rule)
+                        e.setdefault("status", "00" if e.get("fields") else
+                                     F.usual(e["stmt"],
+                                             rest.endswith(" NEXT")))
+                    elif e.get("fields"):
+                        e.setdefault("status", "00")
                 elif r.get("_op") == "accept":
                     e["op"] = "accept"
                     del e["name"]
@@ -825,6 +844,10 @@ class Gen:
             if e["op"] == "file":
                 # what the program had in the end, when nobody said
                 result["status"] = e.get("status") or result.get("status", "00")
+                if e.get("ruled"):
+                    # (and what a rule gave: the values of this run)
+                    result["fields"] = {**result.get("fields", {}),
+                                        **e["ruled"]}
             elif e["op"] == "accept":
                 # the value it had in the end: a tape that gives it makes
                 # the same run on another day
@@ -885,6 +908,7 @@ class Gen:
                    **(v if isinstance(v, dict) else {"value": v})}
                   for n, v in wit.entry.items()),
                 {"cmd": "answers", "results": self.answers(wit),
+                 "rules": wit.rules,
                  "calls": "!" + self.program, "otherwise": otherwise,
                  "by_text": self.stand_ins(blank),
                  "ops": self.ops, "ends": self.ends},
@@ -947,6 +971,7 @@ class Gen:
                    **(v if isinstance(v, dict) else {"value": v})}
                   for n, v in wit.entry.items()),
                 {"cmd": "answers", "results": self.answers(wit),
+                 "rules": wit.rules,
                  "calls": "!" + self.program, "otherwise": otherwise,
                  "by_text": self.stand_ins(blank),
                  "ops": self.ops, "ends": self.ends},
@@ -1007,6 +1032,7 @@ class Gen:
                    **(v if isinstance(v, dict) else {"value": v})}
                   for n, v in wit.entry.items()),
                 {"cmd": "answers", "results": self.answers(wit),
+                 "rules": wit.rules,
                  "calls": "!" + self.program, "otherwise": otherwise,
                  "by_text": self.stand_ins(blank),
                  "ops": self.ops, "ends": self.ends},
@@ -1014,6 +1040,7 @@ class Gen:
         c = self.root.rerun(self.m0, max_events=self.max_events, then=then)
         c.conn.settimeout(self.timeout)
         seen = n = here = 0
+        doing = "starting"
         # (why there is no copy, for the search's log: probe_why)
         self.probe_why = "the run ended before the decision's turn"
         try:
@@ -1038,6 +1065,7 @@ class Gen:
                         or e["ev"] == "prog_enter" and anchor < 0
                         and (e.get("to") or {}).get("para") == para):
                     here += 1
+                    doing = f"the probe at its stop {here}"
                     r = c.probe(d["probe"], [[]], brief=True,
                                 bases=d.get("probe_saves"))
                     if r[0].get("error"):
@@ -1051,9 +1079,14 @@ class Gen:
                         if seen == nth:
                             self.probe_why = None
                             return c
+                doing = f"going on after stop {n}" + (
+                    f" (probed {here})" if here else "")
                 stop = c.cont()
         except (CobulError, OSError, socket.timeout) as exc:
-            self.probe_why = f"error: {type(exc).__name__}: {exc}"[:120]
+            # (what the copy was asked last: the same for every copy
+            # that fails the same way, so the counts add up)
+            self.probe_why = (f"error: {type(exc).__name__}: {exc}"[:110]
+                              + "; " + re.sub(r"\d+", "N", doing))
         self.shut(c)
         return None
 
@@ -1187,7 +1220,8 @@ class Gen:
         self.stats["plays"] += len(wits)
         closed = sorted(self.closed())
         return list(self.procs.map(
-            _worker_play, [(w.entry, w.results, closed, most) for w in wits],
+            _worker_play, [(w.entry, w.results, closed, most, w.rules)
+                           for w in wits],
             chunksize=max(len(wits) // (self.threads * 4), 1)))
 
     def values_many(self, tasks):
@@ -2285,6 +2319,7 @@ class Gen:
                     "origin": w.origin, "parents": w.parents,
                     "inputs": self.describe(w),
                     "entry": w.entry, "results": w.results,
+                    **({"rules": w.rules} if w.rules else {}),
                     "outcomes": sorted(w.cov), "paragraphs": w.paras}) + "\n")
         only, never = self.paragraph_only(), self.impossible()
         names = [p["name"] for p in self.table.paragraphs]

@@ -347,7 +347,15 @@ stop = s.supply(status="00", record="001RECORD")   # or s.cont(): let it happen
   inherits what its mark had. `"ops":"call,file"` answers file statements
   too: a result says which one it is for with `"file"`, `"stmt"` and
   `"line"`, and without one the statement works (00), but a `READ` of the next
-  record finds the end of the file (10). `"ends":["CEE3ABD"]` names programs
+  record finds the end of the file (10).
+  `"rules":[{"file":"DECK","stmt":"READ","fields":{"CARD-NAME":{"same":"WANTED-NAME"}}}]`:
+  what that statement gives has in `CARD-NAME` what `WANTED-NAME` holds
+  when it is done (`"at"`, `"len"`: those bytes of it only, the rest as the
+  result has the item in hex, or empty), unless the result says a status
+  that is no success or `"free": true`; and after the last result the
+  statement gives such a record, not the end. The statement's event says
+  what the rule gave: `"ruled":{"CARD-NAME":{"hex":"..."}}`.
+  `"ends":["CEE3ABD"]` names programs
   whose `CALL` ends the run.
 - Supplying does not make a run edited.
 - A pending stop does not end a `run_to` or `finish` that is under way.
@@ -524,7 +532,10 @@ program's function with entry -30 so that it jumps to the probe, reports
 every decision the probe makes as a decision event would (`{"id",
 "outcome", "parts"}`), and puts every data item back as it was. A trial costs
 microseconds (a thousand in 5 ms for `programs/PROBECALC.cbl`), and the copy
-goes on afterwards as if nothing had been tried. With `"bases": [...]` (the
+goes on afterwards as if nothing had been tried. A copy that a signal ends
+anywhere else says so with its last word, in place of a reply or a stop:
+`{"ok":false,"fatal":true,"error":"the copy ended on signal 11 in a probe:
+its code"}` (`Session` raises it as a `CobulError`). With `"bases": [...]` (the
 probe's `probe_saves`, below) only the storage the probe names is copied and
 put back, not all the program has: a program with large tables would
 otherwise be copied whole for every probe. A fault in a probe's code (a
@@ -564,6 +575,21 @@ is given every value when it has one or two characters, else the values the
 program compares it with: `programs/PROBETAG.cbl` (a tag turned round and
 changed letter for letter): 2 of 2, in 9,025 trials and 2 whole runs (1 of 2
 without).
+
+An item may be had from several places: a routine that looks at one date
+after another has each copied into its own items first, and a screen
+program has an item from what it was called with or from what the screen
+gave. Where the copy is stopped the item has its value, so a place that
+holds another value now is not where it has it from; those that hold the
+same come first (`same_now`), and the probe, which is told the item and not
+the place, is asked once for an item and what it finds is put in each place
+(eight at most). When no one input turns the decision, two are given values
+at once (`probed_pairs`): a month and a day that are no date together, a
+kind and a class that go together. For two items of two digits or one
+character that is every pair there is (12,000 trials at most,
+`PROBE_PAIRS`), in the time of a few whole runs; what is found is put first
+where both items are had from the same record. `programs/PROBEPAIR.cbl`.
+The log's `probe_pairs` counts the pairs that turned a decision.
 
 ## Stage 5: CICS
 
@@ -1233,6 +1259,23 @@ left open, by kind, and writes `blocked.jsonl` (`blockers`).
   (`carried` in the stats; `later_deep` is the most records put for one
   run), and while one is kept such runs may have half the time, not a
   fifth. `programs/LATERMANY.cbl` needs sixty records.
+  A program that reads until it finds the record it wants (the card of a
+  step in a deck, a row for a key in a sequential file) waits for ever
+  when the file is at its end, and a record at a time, each with the
+  right name, would take a run for every search it makes. The end of
+  such a run shows the comparison: an item of what the READ gave against
+  an item the program holds, that nothing it was given says, and they
+  differ (`rule_of`). The witness gets a rule for "answers" (below):
+  what that READ gives has, in those bytes, what the program holds then,
+  and after the witness's last record the READ gives such a record, not
+  the end. Every search finds its record in one run; what the records say
+  besides is then looked for as any other input, and a change to the
+  bytes the rule gives makes that one record `free` (given as it is: a
+  record the program does not want). The results of a witness have the
+  values its run was given (the event of a READ says them: `ruled`), so
+  its tape needs no rule. `programs/FINDCARD.cbl`: 21 of 22 (0 without;
+  the last is taken only by a run that does not end). `rules` in the
+  stats.
   A change counts as this run with an end when the run is as it was
   until it reads what the change gives, and still takes what it took up
   to the loop that no other run does. The changes tried are runs that

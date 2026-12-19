@@ -230,6 +230,46 @@ def test_a_later_end_that_takes_many_records(tmp_path_factory):
     assert "'later_deep': 6" in log, log[-2000:]
 
 
+def test_a_program_that_reads_until_it_finds_the_record_it_wants(
+        tmp_path_factory):
+    """programs/FINDCARD.cbl: for each of its steps a job reads cards
+    until one bears the name it wants, and waits for ever when the deck
+    is at its end.  A record at a time, each with the right name, would
+    take a run for every step.  The run's end shows the comparison (an
+    item of the record with an item the program holds, that nothing it
+    was given says): the witness gets a rule, every READ gives a card of
+    the name wanted then, and what the cards say besides is looked for
+    as any other input.  The tapes have the names a run was given.  (0
+    of 22 without; the one left is taken only by a run that does not
+    end.)"""
+    out, summary = search(tmp_path_factory, "findcard",
+                          own_program("FINDCARD"), seconds=60)
+    assert summary["outcomes_possible"] == 22
+    assert summary["outcomes_covered"] == 21
+    log = "".join(p.read_text() for p in (out / "logs").glob("*.log"))
+    assert "'rules': 1" in log, log[-2000:]
+    assert "differs from its copy" not in log
+    # a tape says each card's name
+    tape = (out / witnesses(out)[-1]["tape"]).read_text()
+    assert bytes(b"STEP001 ").hex() in tape
+
+
+def test_two_inputs_of_a_probe_at_once(tmp_path_factory):
+    """programs/PROBEPAIR.cbl: tests that no one input turns (a month and
+    a day that are no date together, a kind and a class that go
+    together), in a routine used for one date after another.  Two
+    inputs of a decision's probe are given values at once, and what is
+    found is put where the routine's items were copied from."""
+    out, summary = search(tmp_path_factory, "probepair",
+                          own_program("PROBEPAIR"), seconds=60)
+    assert summary["outcomes_possible"] == 12
+    assert summary["outcomes_covered"] == 12
+    log = "".join(p.read_text() for p in (out / "logs").glob("*.log"))
+    assert "'probe_pairs': " in log, log[-2000:]
+    assert any(" and " in w["origin"] and "(probe)" in w["origin"]
+               for w in witnesses(out))
+
+
 def test_a_check_digit_and_an_exact_score_found_by_probes(tmp_path_factory):
     """programs/PROBEMOD.cbl: a number whose remainder must be one value
     (a check digit), then a score worked out from another number that

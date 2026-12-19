@@ -65,6 +65,11 @@ class Session:
         if msg is None:
             self.stop = None
             self.ended = True
+        elif msg.get("fatal"):
+            # (a copy that a signal ended says so with its last word)
+            self.stop = None
+            self.ended = True
+            raise CobulError(msg.get("error", "the copy ended"))
         else:
             self.stop = msg
         return self.stop

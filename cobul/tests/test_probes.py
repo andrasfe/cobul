@@ -9,7 +9,7 @@ import subprocess
 
 import pytest
 
-from cobulctl import Controller
+from cobulctl import CobulError, Controller
 from common import FORK_COBC, compile_prog, own_program
 
 FLAGS = ["-fcobul", "-fcobul-decisions", "-fcobul-code", "-fcobul-probes"]
@@ -268,3 +268,31 @@ def test_a_runtime_error_in_a_probe_is_the_trials(tmp_path):
         s.run()
         out, _ = s.proc.communicate(timeout=30)
     assert out.decode().split() == ["ANOTHER", "SHELF"]
+
+
+def test_a_copy_that_a_signal_ends_says_so(tmp_path):
+    """A copy of a run (rerun) that a signal ends tells who asked, with
+    its last word: the signal and what it was doing.  (Before, all that
+    was seen was a closed connection.)"""
+    import os
+    import signal
+    exe = compile_prog(FORK_COBC, own_program("PROBEFAULT"), tmp_path,
+                       flags=FLAGS)
+    with Controller() as ctl:
+        s = ctl.start([exe], cwd=tmp_path, stdin=subprocess.PIPE,
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        s.proc.stdin.write(b"000000002\n")
+        s.proc.stdin.flush()
+        s.stops(events=["boundary"], paras=["LOOK-PARA"])
+        m = s.mark()
+        c = s.rerun(m, then=[{"cmd": "stops", "events": ["boundary"],
+                              "paras": ["LOOK-PARA"]},
+                             {"cmd": "continue"}])
+        stop = c.next_stop()
+        assert stop["event"]["to"]["para"] == "LOOK-PARA"
+        os.kill(c.hello["pid"], signal.SIGSEGV)
+        with pytest.raises(CobulError, match="signal 11 in the run"):
+            c.next_stop()
+        s.stops(events=[])
+        s.run()
+        s.proc.communicate(timeout=30)

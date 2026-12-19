@@ -1192,7 +1192,7 @@ cob_sig_handler (int sig)
 	if (cobsetptr && cobsetptr->cob_core_on_error == 3)  {
 		cobsetptr->cob_core_on_error = 4;
 	}
-	cobul_in_signal = 1;
+	cobul_in_signal = sig > 0 ? sig : 1;
 	switch (sig) {
 	case -1:
 #ifdef	SIGSEGV

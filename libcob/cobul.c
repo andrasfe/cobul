@@ -276,7 +276,11 @@ static struct {
 					   argument */
 	char		**ends;		/* "answers": CALLs that do not return */
 	int		nends;
-} tape = { 0, NULL, 0, 0, NULL, NULL, 0, NULL, 0, 0, 0, NULL, NULL, NULL, 0 };
+	struct jv	*rules;		/* "answers": items of what a file
+					   statement gives that hold what
+					   other items hold then */
+} tape = { 0, NULL, 0, 0, NULL, NULL, 0, NULL, 0, 0, 0, NULL, NULL, NULL, 0,
+	   NULL };
 
 /* what went wrong in the commands of "then", for the next stop */
 static struct sb	script_errors = { NULL, 0, 0 };
@@ -2306,6 +2310,10 @@ static const char	*set_field (const struct jv *, const struct jv *,
    "parts"} ("brief": true: without the parts), or the error of a SET or
    of a fault in the probe.  "bases": [n, ...]: only this storage is put
    back (what the probe names: its "probe_saves"), not all of it. */
+/* what the process is doing, for the last word of a copy that a signal
+   ends (cob_cobul_terminate) */
+static const char	*volatile doing = "in the run";
+
 /* a fault in a probe's code (a subscript that is no subscript with the
    values of a trial, a pointer that points nowhere): the trial is said
    to have failed and the copy goes on */
@@ -2376,23 +2384,33 @@ cmd_probe (const struct jv *cmd, struct sb *out)
 			keep[b] = 1;
 		}
 	}
-	save = cob_malloc (sizeof (unsigned char *) * (size_t)(p->nbases + 1));
-	for (i = 0; i < p->nbases; i++) {
-		unsigned char	*addr = keep[i] ? base_addr (p, i) : NULL;
-
-		if (addr && p->bases[i].size > 0) {
-			save[i] = cob_malloc ((size_t)p->bases[i].size);
-			memcpy (save[i], addr, (size_t)p->bases[i].size);
-		} else {
-			save[i] = NULL;
-		}
-	}
 	memset (&act, 0, sizeof (act));
 	act.sa_handler = probe_fault;
 	sigemptyset (&act.sa_mask);
 	act.sa_flags = SA_NODEFER;
 	for (i = 0; i < 5; i++) {
 		sigaction (sigs[i], &act, &old[i]);
+	}
+	doing = "in a probe: keeping what is there";
+	save = cob_malloc (sizeof (unsigned char *) * (size_t)(p->nbases + 1));
+	for (i = 0; i < p->nbases; i++) {
+		unsigned char	*volatile addr = keep[i] ? base_addr (p, i) : NULL;
+
+		save[i] = NULL;
+		if (addr && p->bases[i].size > 0) {
+			/* (storage that is not all there, a record of LINKAGE
+			   longer than what was passed: not kept, not put back) */
+			unsigned char	*volatile copy
+				= cob_malloc ((size_t)p->bases[i].size);
+
+			probe_sig = 0;
+			if (sigsetjmp (probe_jmp, 1) == 0) {
+				memcpy (copy, addr, (size_t)p->bases[i].size);
+				save[i] = copy;
+			} else {
+				cob_free (copy);
+			}
+		}
 	}
 	probe_brief = j_bool (cmd, "brief");
 	sb_put (out, ",\"results\":[");
@@ -2434,10 +2452,12 @@ cmd_probe (const struct jv *cmd, struct sb *out)
 			probe_sig = 0;
 			probing = 1;
 			p->probe = (int)atol (n->s);
+			doing = "in a probe: its code";
 			if (sigsetjmp (probe_jmp, 1) == 0) {
 				(void)p->call (-30);
 			}
 			probing = 0;
+			doing = "in a probe: putting back";
 			if (probe_sig) {
 				if (probe_sig < 0) {
 					sb_put (out, "{\"error\":\"the probe ends "
@@ -2472,6 +2492,7 @@ cmd_probe (const struct jv *cmd, struct sb *out)
 		}
 	}
 	sb_putc (out, ']');
+	doing = "in the run";
 	for (i = 0; i < 5; i++) {
 		sigaction (sigs[i], &old[i], NULL);
 	}
@@ -3172,6 +3193,21 @@ jv_copy (const struct jv *v)
                 call).  A file statement with no entry of its own works,
                 and a READ for the next record finds the end of the file
      ends       names of programs that end the run when called
+     rules      for file statements: [{"file":"DECK","stmt":"READ",
+                "fields":{"CARD-NAME":{"same":"WANTED-NAME"}}}]: what
+                the statement gives has in CARD-NAME what WANTED-NAME
+                holds when it is done (a program that reads until it
+                finds the record it wants finds it), unless the entry
+                for the statement says a status that is no success or
+                "free": true (given as it is: a record it does not
+                want); and
+                after the last entry the statement gives such a record,
+                not the end of the file.  {"same":..,"at":4,"len":8}:
+                those bytes of CARD-NAME only, the rest as the entry
+                has the item (in hex) or empty.  Other values in
+                "fields" are given when the entry says nothing of the
+                item.  The statement's event has what the rule gave:
+                "ruled":{"CARD-NAME":{"hex":"..."}}.
    {"off":true} ends it. */
 static const char *
 cmd_answers (const struct jv *cmd)
@@ -3182,10 +3218,20 @@ cmd_answers (const struct jv *cmd)
 	const char	*ops = j_str (cmd, "ops");
 	const struct jv	*ends = j_get (cmd, "ends");
 	const struct jv	*by_text = j_get (cmd, "by_text");
+	const struct jv	*rules = j_get (cmd, "rules");
 	int		i;
 
 	if (ops && !ops_of (ops)) {
 		return "ops is call, file, accept or all";
+	}
+	if (rules && rules->t != J_ARR) {
+		return "rules must be a list";
+	}
+	for (i = 0; rules && i < rules->n; i++) {
+		const struct jv	*f = j_get (rules->items[i], "fields");
+		if (!j_str (rules->items[i], "file") || !f || f->t != J_OBJ) {
+			return "each of rules needs file and fields";
+		}
 	}
 	if (!j_bool (cmd, "off") && (!res || res->t != J_ARR)) {
 		return "answers needs results: a list, or off: true";
@@ -3225,6 +3271,8 @@ cmd_answers (const struct jv *cmd)
 	tape.otherwise = NULL;
 	jv_free (tape.by_text);
 	tape.by_text = NULL;
+	jv_free (tape.rules);
+	tape.rules = NULL;
 	for (i = 0; i < tape.nends; i++) {
 		free (tape.ends[i]);
 	}
@@ -3247,6 +3295,9 @@ cmd_answers (const struct jv *cmd)
 	}
 	if (by_text) {
 		tape.by_text = jv_copy (by_text);
+	}
+	if (rules && rules->n) {
+		tape.rules = jv_copy (rules);
 	}
 	if (calls) {
 		tape_set_calls (calls);
@@ -3839,6 +3890,36 @@ cob_cobul_terminate (const int in_signal)
 		/* not safe to do more than give up */
 		g.dead = 1;
 		if (g.is_copy) {
+			/* ... and say so to who asked: the signal, and what
+			   the copy was doing (write() is all that is used) */
+			if (g.fd >= 0) {
+				char		msg[160];
+				const char	*a = "{\"ok\":false,\"fatal\":true,"
+						     "\"error\":\"the copy ended on "
+						     "signal ";
+				const char	*w = doing;
+				size_t		n = 0;
+				int		sig = in_signal, div = 100;
+
+				while (*a && n < sizeof (msg) - 1) {
+					msg[n++] = *a++;
+				}
+				for (; div; div /= 10) {
+					if (sig >= div || div == 1) {
+						msg[n++] = (char)('0' + sig / div % 10);
+					}
+				}
+				msg[n++] = ' ';
+				while (*w && n < sizeof (msg) - 5) {
+					msg[n++] = *w++;
+				}
+				msg[n++] = '"';
+				msg[n++] = '}';
+				msg[n++] = '\n';
+				if (write (g.fd, msg, n) < 0) {
+					/* (nobody to tell) */
+				}
+			}
 			_exit (1);
 		}
 		return;
@@ -4438,6 +4519,187 @@ answer_by_text (const struct act *a, const char *name)
 	return found;
 }
 
+/* the member of an object of items ({"NAME": ..., "#12": ...}) that is
+   for the item `ref` names, however each names it; NULL when none is */
+static const struct jv *
+same_item (const struct jv *obj, const char *ref)
+{
+	const struct jv	*v = j_get (obj, ref);
+	struct fref	a, b;
+	int		i;
+
+	if (v || resolve_ref (ref, NULL, &a) || a.cond >= 0) {
+		return v;
+	}
+	for (i = 0; i < obj->n; i++) {
+		if (!resolve_ref (obj->keys[i], NULL, &b) && b.cond < 0
+		 && b.p == a.p && b.idx == a.idx && b.nsubs == a.nsubs
+		 && !memcmp (b.subs, a.subs, sizeof (int) * (size_t)a.nsubs)) {
+			return obj->items[i];
+		}
+	}
+	return NULL;
+}
+
+/* what a rule gave the file statement under way, for its event:
+   ,"ruled":{...} */
+static char	*ruled_json = NULL;
+
+/* "answers" rules (see cmd_answers): the result of a file statement
+   with the items a rule names given what other items hold now.  e: the
+   entry for the statement, or NULL when there is none (it is freed when
+   another result is made).  NULL: no rule gives a result. */
+static struct jv *
+with_rules (struct jv *e, const char *name, const char *stmt)
+{
+	const struct jv	*rule = NULL, *rf, *ef;
+	const char	*st = e ? j_str (e, "status") : NULL;
+	struct sb	b = { NULL, 0, 0 };
+	struct sb	r = { NULL, 0, 0 };
+	struct jv	*out;
+	int		i, n = 0, nr = 0;
+
+	for (i = 0; tape.rules && i < tape.rules->n && !rule; i++) {
+		const struct jv	*x = tape.rules->items[i];
+		const char	*s = j_str (x, "stmt");
+
+		if (name_eq (j_str (x, "file"), name) && (!s || name_eq (s, stmt))) {
+			rule = x;
+		}
+	}
+	if (!rule || (st && st[0] != '0') || (e && j_bool (e, "free"))) {
+		/* (none; or the entry says no success, or that it is to be
+		   given as it is) */
+		return e;
+	}
+	rf = j_get (rule, "fields");
+	ef = e ? j_get (e, "fields") : NULL;
+	if (ef && ef->t != J_OBJ) {
+		ef = NULL;
+	}
+	sb_putc (&b, '{');
+	for (i = 0; e && i < e->n; i++) {
+		if (strcmp (e->keys[i], "fields")) {
+			sb_printf (&b, "%s", n++ ? "," : "");
+			sb_json_str (&b, e->keys[i]);
+			sb_putc (&b, ':');
+			sb_jv (&b, e->items[i]);
+		}
+	}
+	if (!st) {
+		sb_printf (&b, "%s\"status\":\"00\"", n++ ? "," : "");
+	}
+	sb_printf (&b, "%s\"fields\":{", n ? "," : "");
+	n = 0;
+	/* what the entry says, but the items a rule gives a value */
+	for (i = 0; ef && i < ef->n; i++) {
+		const struct jv	*v = same_item (rf, ef->keys[i]);
+
+		if (v && v->t == J_OBJ && j_str (v, "same")) {
+			continue;
+		}
+		sb_printf (&b, "%s", n++ ? "," : "");
+		sb_json_str (&b, ef->keys[i]);
+		sb_putc (&b, ':');
+		sb_jv (&b, ef->items[i]);
+	}
+	sb_putc (&r, '{');
+	for (i = 0; i < rf->n; i++) {
+		const struct jv	*v = rf->items[i];
+		const char	*same = v->t == J_OBJ ? j_str (v, "same") : NULL;
+		const struct jv	*have = ef ? same_item (ef, rf->keys[i]) : NULL;
+		const struct jv	*jat, *jlen;
+		struct fref	to, from;
+		cob_field	ft, ff;
+		unsigned char	*buf;
+		size_t		at, len, k;
+
+		if (!same) {
+			/* a value for an item the entry says nothing of */
+			if (!have) {
+				sb_printf (&b, "%s", n++ ? "," : "");
+				sb_json_str (&b, rf->keys[i]);
+				sb_putc (&b, ':');
+				sb_jv (&b, v);
+				sb_printf (&r, "%s", nr++ ? "," : "");
+				sb_json_str (&r, rf->keys[i]);
+				sb_putc (&r, ':');
+				sb_jv (&r, v);
+			}
+			continue;
+		}
+		if (resolve_ref (rf->keys[i], NULL, &to)
+		 || resolve_ref (same, NULL, &from)
+		 || to.cond >= 0 || from.cond >= 0
+		 || rt_of (to.p)->ndims[to.idx] != to.nsubs
+		 || rt_of (from.p)->ndims[from.idx] != from.nsubs) {
+			continue;	/* (no such items: nothing is given) */
+		}
+		field_cob (to.p, to.idx, field_addr (to.p, to.idx, to.subs), &ft);
+		field_cob (from.p, from.idx,
+			   field_addr (from.p, from.idx, from.subs), &ff);
+		if (!ft.data || !ff.data) {
+			continue;
+		}
+		/* the item as the entry has it (else empty), and in it, at
+		   "at" for "len" bytes, what the other item holds now
+		   (spaces after a shorter one) */
+		buf = xmalloc (ft.size + 1);
+		memset (buf, 0, ft.size);
+		if (have && have->t == J_OBJ && j_str (have, "hex")) {
+			size_t		hn = 0;
+			unsigned char	*hb = hex_bytes (j_str (have, "hex"), &hn);
+
+			if (hb) {
+				memcpy (buf, hb, hn < ft.size ? hn : ft.size);
+				free (hb);
+			}
+		}
+		jat = j_get (v, "at");
+		jlen = j_get (v, "len");
+		at = jat && jat->t == J_NUM && atol (jat->s) > 0
+		   ? (size_t)atol (jat->s) : 0;
+		if (at >= ft.size) {
+			free (buf);
+			continue;
+		}
+		len = jlen && jlen->t == J_NUM && atol (jlen->s) > 0
+		    ? (size_t)atol (jlen->s) : ft.size - at;
+		if (len > ft.size - at) {
+			len = ft.size - at;
+		}
+		for (k = 0; k < len; k++) {
+			buf[at + k] = k < ff.size ? ff.data[k] : ' ';
+		}
+		sb_printf (&b, "%s", n++ ? "," : "");
+		sb_json_str (&b, rf->keys[i]);
+		sb_put (&b, ":{\"hex\":");
+		sb_hex (&b, buf, ft.size);
+		sb_putc (&b, '}');
+		sb_printf (&r, "%s", nr++ ? "," : "");
+		sb_json_str (&r, rf->keys[i]);
+		sb_put (&r, ":{\"hex\":");
+		sb_hex (&r, buf, ft.size);
+		sb_putc (&r, '}');
+		free (buf);
+	}
+	sb_put (&b, "}}");
+	sb_putc (&r, '}');
+	out = j_parse (b.s);
+	free (b.s);
+	if (!out) {
+		free (r.s);
+		return e;
+	}
+	free (ruled_json);
+	ruled_json = nr ? r.s : NULL;
+	if (!nr) {
+		free (r.s);
+	}
+	jv_free (e);
+	return out;
+}
+
 /* The result of the external operation that b describes: the next
    entry of the tape when the tape is for it, otherwise what the
    controller supplies at a pending stop.  NULL: the operation is to
@@ -4470,12 +4732,24 @@ ext_result (struct sb *b, struct act *a, const int pend,
 				}
 			}
 		}
-		if (e && answers_this (e, a, opname, op, name, stmt)
-		 && !check_supply (e, pend)) {
-			return e;
+		if (e && answers_this (e, a, opname, op, name, stmt)) {
+			if (op == TAPE_FILE && tape.rules) {
+				/* (a rule may give it its status too) */
+				e = with_rules (e, name, stmt);
+			}
+			if (!check_supply (e, pend)) {
+				return e;
+			}
 		}
 		jv_free (e);
 		if (op == TAPE_FILE) {
+			if (tape.rules) {
+				e = with_rules (NULL, name, stmt);
+				if (e && !check_supply (e, pend)) {
+					return e;
+				}
+				jv_free (e);
+			}
 			return j_parse (next ? "{\"status\":\"10\"}"
 					: "{\"status\":\"00\"}");
 		}
@@ -4797,6 +5071,13 @@ cob_cobul_file (cob_cobul_prog *p, cob_file *f, const int kind,
 		}
 		tape_entry_end (&t, a);
 		sb_free (&t);
+	}
+	if (ruled_json) {
+		/* (what a rule of "answers" gave this statement) */
+		sb_put (&b, ",\"ruled\":");
+		sb_put (&b, ruled_json);
+		free (ruled_json);
+		ruled_json = NULL;
 	}
 	ev_supplied (&b, a);
 	ev_emit (&b, EV_EXTERNAL, K_NONE, NULL, (int)(a - acts) + 1, a->depth);
