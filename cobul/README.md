@@ -1151,6 +1151,37 @@ left open, by kind, and writes `blocked.jsonl` (`blockers`).
   (`Gen.play_partial`), the decision it repeats the same way at its end
   is the loop's test, and that is made to go the other way at the first
   turn past what the witness gives. `programs/ENDLESS.cbl`: 12 of 12 (3).
+  A change counts as this run with an end when the run is as it was
+  until it reads what the change gives, and still takes what it took up
+  to the loop that no other run does. The changes tried are runs that
+  end soon after the loop or not at all, so they get few events (twice
+  what the run made up to the loop, and some); one that is gone on from
+  is run in full first. What ended a run in a loop is tried first, and
+  alone, for the next run in that loop.
+- **One loop after another, a loop inside a loop.** A change that ends
+  the loop and leaves the run in the next one is gone on from in the
+  same way (the run is seen to leave the loop: its test comes out the
+  other way). A loop that was ended so and is gone into again is not
+  ended a second time: the decision that leads into it is made to go
+  the other way, which ends the loop around it. `programs/LOOPS.cbl`:
+  30 of 30 (3).
+- **A file is given its end later** (`later`). A program that takes its
+  orders from a file (a deck of cards, a list of answers) goes on with
+  what is usual once that file is at its end, and a loop that waits for
+  something only that file gives then never ends and asks for nothing.
+  The end of the tape is the end of the file, so every run that gets
+  that far is like that. The first read that said "at end" is given a
+  record instead (an empty one, or the one the file gave last), such
+  that the run still gets as far: it comes to the loop and takes what
+  it took before it that no other run does. A record that takes the run
+  elsewhere is changed as for any outcome a run does not come to. Then
+  the next read, until a record is read in the loop and a run ends.
+  `programs/LATEREND.cbl`: 20 of 20 (11).
+- **A loop that asks for nothing is looked at decision by decision.**
+  The run that does not end is first looked at where it asks for
+  something; when it went on for long after the last thing it asked,
+  it is run again stopping at every decision (`play_partial(fine=True)`),
+  for a few events more, and for more when those show no loop.
 - **A number worked out from inputs is moved through every time an input
   was filled**, not only the last: in a loop that adds up what it reads,
   the last turn may be the one that ended the loop and added nothing.

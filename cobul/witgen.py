@@ -174,9 +174,9 @@ def _worker_ready(_):
 
 def _worker_play(task):
     """A whole run of a witness, and what it showed."""
-    entry, results, closed = task
+    entry, results, closed, most = task
     closed = set(closed)
-    _, run = _WORKER.play(Witness(entry, results), closed=closed)
+    _, run = _WORKER.play(Witness(entry, results), closed=closed, most=most)
     return _WORKER.digest(run, closed)
 
 
@@ -308,7 +308,7 @@ class Solving:
         for proposal in found:
             wit = self.witness(*proposal)
             run, = g.plays([wit]) if g.procs is None else \
-                list(g.procs.map(_worker_play, [(wit.entry, wit.results, [])]))
+                list(g.procs.map(_worker_play, [(wit.entry, wit.results, [], None)]))
             if x in run["cov"] and run["end"]:
                 break
         worked = x in run["cov"] and run["end"]
@@ -841,11 +841,11 @@ class Gen:
                         "arg_fields": self.items_of(e), "result": result})
         return out
 
-    def play(self, wit, until=None, closed=None):
+    def play(self, wit, until=None, closed=None, most=None):
         """Run a witness in a copy.  With until=(paragraph, site) the
         copy is returned stopped at that arrival (site: see arrivals);
         otherwise it runs to the end and None is returned with what
-        happened.
+        happened.  most: the events it may make, when fewer than usual.
 
         The copy is told everything in the message that starts it: what
         to collect, the entry values, the results of the calls it will
@@ -889,7 +889,8 @@ class Gen:
                  "by_text": self.stand_ins(blank),
                  "ops": self.ops, "ends": self.ends},
                 {"cmd": "continue"}]
-        c = self.root.rerun(self.m0, max_events=self.max_events, then=then)
+        c = self.root.rerun(self.m0, max_events=min(
+            most or self.max_events, self.max_events), then=then)
         c.conn.settimeout(self.timeout)
         try:
             seen = {}
@@ -928,16 +929,19 @@ class Gen:
         self.shut(c)
         return None, run
 
-    def play_partial(self, wit, max_events=None):
+    def play_partial(self, wit, max_events=None, fine=False):
         """A run that does not end, as far as it gets: a copy that
         reaches the event limit exits without reporting what it
         collected, so this one stops at every external statement (and
         hands over what it collected so far) until the copy is gone.  The
-        run has events and externals; its end is None."""
+        run has events and externals; its end is None.  A loop that asks
+        for nothing has no external statement: `fine` stops at every
+        decision as well."""
         run = Run()
         blank = {HANDLE: "0"} if self.table.field(HANDLE) else {}
         otherwise = {"fields": blank} if blank else {}
-        then = [{"cmd": "stops", "events": ["external"], "collect": COLLECT,
+        then = [{"cmd": "stops", "events": ["external", "decision"]
+                 if fine else ["external"], "collect": COLLECT,
                  "args": ARGS, "quiet": {self.program: []}},
                 *({"cmd": "set", "name": n,
                    **(v if isinstance(v, dict) else {"value": v})}
@@ -1090,17 +1094,19 @@ class Gen:
                 return True
         return False
 
-    def plays(self, wits):
-        """Whole runs of witnesses: the digest of each, in order."""
+    def plays(self, wits, most=None):
+        """Whole runs of witnesses: the digest of each, in order.  most:
+        the events each may make, when fewer than usual (a run that is
+        expected to end soon or not at all)."""
         wits = list(wits)
         if self.procs is None or len(wits) < 2:
             closed = self.closed()
-            return [self.digest(self.play(w, closed=closed)[1], closed)
-                    for w in wits]
+            return [self.digest(self.play(w, closed=closed, most=most)[1],
+                                closed) for w in wits]
         self.stats["plays"] += len(wits)
         closed = sorted(self.closed())
         return list(self.procs.map(
-            _worker_play, [(w.entry, w.results, closed) for w in wits],
+            _worker_play, [(w.entry, w.results, closed, most) for w in wits],
             chunksize=max(len(wits) // (self.threads * 4), 1)))
 
     def values_many(self, tasks):

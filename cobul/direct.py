@@ -54,6 +54,12 @@ LADDER = 48         # records in one run, one for each WHEN of a row
 UNSTICK = 400       # runs that do not end that are given an end, at most
 UNSTICK_TRIES = 16  # changes tried for the loop of one such run
 PARTIAL = 20000     # events of such a run looked at
+PARTIAL_FINE = 6000 # ... more, when it is looked at decision by decision
+SOON = 8000         # events a change for such a run gets past the loop
+LATER_DEEP = 40     # records put in place of a file's end for one such run
+LATER_RUNS = 1000   # runs made for that, for one such run
+LATER_FEW = 150     # ... for one that takes nothing new before its loop
+LATER_ALL = 12000   # ... and for all of them
 LADDER_MIN = 4      # WHENs of a row that are open before that is done
 SCAN = 40000        # decisions of a run gone back through for what set an item
 HOT = 300           # runs whose events are held in memory
@@ -1109,6 +1115,10 @@ class Direct:
         self.unstuck = 0            # runs that did not end and were looked at
         self.stuck_seen = {}        # (witness, loop tests) -> what ended it
         self.notes = None           # diagnose(): what unstick() did
+        self.later_left = 0         # runs left for the later end of one run
+        self.soon = None            # events a change for a run that does not end gets
+        self.stuck_how = {}         # (loop tests, decision) -> the change that ended one
+        self.later_runs = 0         # runs made for later ends
         self.laddered = set()       # (run, first decision of a row): done
         self.began = {}             # outcome -> runs its pursuits began from
         self.lags = {}              # (decision, record, from, size) ->
@@ -2082,14 +2092,14 @@ class Direct:
                     return out + old[i:]
         return None
 
-    def plays(self, wits):
+    def plays(self, wits, unstick=True, most=None):
         """Whole runs of witnesses (their digests, in order).  Where a
         run's calls are not the ones its results were recorded for, the
         results are put back (realign) and the run is made again; the
         witness then has them that way."""
         g = self.g
         wits = list(wits)
-        digests = g.plays(wits)
+        digests = g.plays(wits, most)
         for _ in range(2):
             moved = []
             for i, (w, dg) in enumerate(zip(wits, digests)):
@@ -2103,19 +2113,19 @@ class Direct:
                 break
             self.stats["realigned"] += len(moved)
             self.stats["runs"] += len(moved)
-            for i, dg in zip(moved, g.plays([wits[i] for i in moved])):
+            for i, dg in zip(moved, g.plays([wits[i] for i in moved], most)):
                 digests[i] = dg
         # a run that does not end: given what ends the loop it is in
         # (the witness then has those results)
         for i, (w, dg) in enumerate(zip(wits, digests)):
-            if not dg.get("end") and self.unstuck < UNSTICK \
+            if unstick and not dg.get("end") and self.unstuck < UNSTICK \
                     and time.time() < g.deadline:
                 got = self.unstick(w, dg)
                 if got is not None:
                     w.results, digests[i] = got[0].results, got[1]
         return digests
 
-    def unstick(self, w, dg):
+    def unstick(self, w, dg, depth=0, r=None, gain=None, ended=(), floor=0):
         """A run that does not end goes round a loop that waits for an
         input to say there is no more (an end of file, a code, a status)
         while what it is given says go on: a routine called with nothing
@@ -2123,19 +2133,26 @@ class Direct:
         is used up.  The loop's test is the decision the run repeats at
         its end, always the same way.  It is made to go the other way at
         the first turn past what the witness gives (a change for that
-        decision, as for any other).  (witness, digest) of a run that
-        ends, or None."""
+        decision, as for any other).
+
+        A change that ends the loop and leaves the run in the next one
+        (one loop after another) is gone on from in the same way.  A
+        loop that was ended so and is gone into again (a loop inside a
+        loop) is not ended once more: the decision that leads into it
+        is made to go the other way, which is the end of the loop around
+        it.  Where no change ends a loop, it may wait for what a file
+        that was at its end before would have given: see later().
+        (witness, digest) of a run that ends, or None."""
         g, st = self.g, self.static
         trail = [tuple(x) for x in dg.get("trail", ())]
-        r = None
-        if len(trail) < 50:
+        if r is None and len(trail) < 50:
             # (a copy that reaches the event limit says nothing: the run
             # once more, as far as it gets)
             key0 = ("partial", w.key())
             if key0 in self.stuck_seen:
                 return None
             self.stuck_seen[key0] = None
-            r = g.play_partial(w, min(g.max_events, PARTIAL))
+            r = self.partial(w)
             trail = [(e["id"], e["outcome"]) for e in r.events
                      if e.get("ev") == "decision" and e.get("prog") == g.program]
         tail = trail[-4000:]
@@ -2155,26 +2172,83 @@ class Direct:
             for x in sorted(count, key=lambda x: -count[x])[:6]))
         if not guards:
             note("no decision there always goes one way: no loop test")
-            return None
         key = (w.key(), tuple(guards))
         if key in self.stuck_seen:
+            note(f"{'  ' * depth}(a run that was looked at before)")
             return self.stuck_seen[key]
         self.stuck_seen[key] = None
-        self.unstuck += 1
+        if not depth:
+            self.unstuck += 1
+            self.later_left = min(LATER_RUNS, LATER_ALL - self.later_runs)
         if r is None:
             r = self.play(w)
             if not r.events:
-                r = g.play_partial(w, min(g.max_events, PARTIAL))
+                r = self.partial(w)
         node = self.as_node(w, r.events, r.externals)
         given = len(w.results)
+        # The changes tried for this run are runs that end soon after
+        # the loop or not at all: they get as many events as the run
+        # made up to the loop twice over, and some.  (One that is gone
+        # on from is run in full first: see ends().)
+        # (the loop begins after the last decision that is not one of
+        # those the run repeats)
+        n, first = 0, next((i + 1 for i in range(len(trail) - 1, -1, -1)
+                            if count.get(trail[i][0], 0) < 10), 0)
+        for i, e in enumerate(r.events):
+            if e.get("ev") == "decision" and e.get("prog") == g.program:
+                if n == first:
+                    self.soon = min(g.max_events, 2 * i + SOON)
+                    break
+                n += 1
+        else:
+            self.soon = g.max_events
+        soon = self.soon
+        turns = []                  # (decision, time, it leads into a loop)
         for x in guards:
             o = next(iter(ways[x]))
             times = [i for i, y in enumerate(node.trail) if y == (x, o)]
             if not times:
                 continue
-            # the first turn past what the witness gives, else the first
-            at = next((i for i in times if node.ext[i] > given), times[0])
-            cands = [w2 for w2, _, _, _ in self.changes(node, at)][:UNSTICK_TRIES]
+            if x in ended:
+                # (ended before, and gone into again: what leads into
+                # it, the last time, the other way)
+                for a, way in st.above(x)[:2]:
+                    i = next((i for i in range(len(node.trail) - 1, -1, -1)
+                              if node.trail[i] == (a, way)), None)
+                    if i is not None:
+                        turns.append((a, i, True))
+                continue
+            if depth:
+                # (a record was put last, where the file was at its end:
+                # the turn after it too, first.  That record may say
+                # what ends the loop.)
+                i = next((i for i in times if node.ext[i] == given), None)
+                if i is not None:
+                    turns.append((x, i, False))
+            # the first turn past what the witness gives that something
+            # read can change (the test before the loop's first read
+            # has nothing behind it), else the first
+            past, seen = [], set()
+            for i in times:
+                if node.ext[i] > given and node.ext[i] not in seen:
+                    seen.add(node.ext[i])
+                    past.append(i)
+                    if len(past) == 3:
+                        break
+            turns.append((x, next((i for i in past if self.has_source(node, i)),
+                                  past[0] if past else times[0]), False))
+        # (not before the turn the run was changed at last: that would
+        # be another run, not this one with an end)
+        turns = [t for t in turns if t[1] >= floor]
+        for x, at, into in turns:
+            if time.time() >= g.deadline:
+                break
+            made = self.changes(node, at)[:UNSTICK_TRIES]
+            # (what ended a run in this loop before, first and alone)
+            was = self.stuck_how.get((tuple(guards), x))
+            made.sort(key=lambda c: c[1] != was)
+            hows = {id(w2): how for w2, how, _, _ in made}
+            cands = [w2 for w2, _, _, _ in made]
             e = node.events[at]
             srcs = []
             for part in e.get("parts", ()):
@@ -2183,32 +2257,314 @@ class Direct:
                     srcs += [f"{s.kind} k={s.k}"
                              for s in self.sources(item, node, at, some)]
             srcs = srcs[:4]
-            note(f"  loop test {x} (line {self.lines.get(x)}) at {at}, after "
-                 f"{node.ext[at]} things asked: {len(cands)} changes; it "
-                 f"tests {json.dumps(e.get('parts'))[:200]}; had from "
-                 f"{', '.join(srcs) or 'nothing known'}")
-            if not cands:
+            note(f"{'  ' * depth}  loop test {x} (line {self.lines.get(x)}) "
+                 f"at {at}, after {node.ext[at]} things asked: {len(cands)} "
+                 f"changes; it tests {json.dumps(e.get('parts'))[:200]}; had "
+                 f"from {', '.join(srcs) or 'nothing known'}")
+            if not cands or depth and self.later_left <= 0:
                 continue
             self.stats["runs"] += len(cands)
+            if depth:
+                self.later_left -= len(cands)
+                self.later_runs += len(cands)
             for w2 in cands:
                 # (no results after the last that says something: those
                 # are what nothing given gives anyway)
                 while w2.results and not any(
                         a[0] != "_" for a in w2.results[-1]):
                     w2.results.pop()
-            before = node.trail[:at]
-            for w2, dg2 in zip(cands, g.plays(cands)):
-                # (only an end that leaves the run as it was up to that
-                # turn: a change of something read earlier, that ends the
-                # loop by taking the run elsewhere before it, is no end of
-                # this run)
-                same = [tuple(x) for x in dg2.get("trail", ())[:at]] == before
-                note(f"    a change: {'ends' if dg2.get('end') else 'does not end'}"
-                     f"{'' if same else ', and the run differs before that turn'}")
-                if dg2.get("end") and same:
+            # A change is this run with an end when the run is as it
+            # was until it reads what the change gives (not before the
+            # last change made for it), and it still takes what this run
+            # took up to the loop that no other run does.  A change of
+            # something read earlier, that ends the loop by taking the
+            # run elsewhere, is another run.
+            had = node.wit.results
+            need = {y for y in node.trail[:at] if y not in g.covered}
+
+            def read_of(w2):
+                """when the run reads what a change gives first"""
+                kc = next((i for i, (p, q) in enumerate(zip(w2.results, had))
+                           if p != q), min(len(w2.results), len(had)))
+                return next((i for i, n in enumerate(node.ext) if n > kc),
+                            len(node.trail))
+
+            def ends(w2, dg2, read):
+                """is this the run with an end?"""
+                same = [tuple(y) for y in dg2.get("trail", ())[:read]] \
+                    == node.trail[:read]
+                kept = need <= {tuple(y) for y in dg2["cov"]}
+                note(f"{'  ' * depth}    a change: ends" + (
+                    "" if same else ", and the run differs before it reads "
+                    "what was changed") + (
+                    "" if kept else ", and does not take what the run took"))
+                if same and kept:
                     self.stats["unstuck"] = self.stats.get("unstuck", 0) + 1
+                    self.stuck_how[(tuple(guards), x)] = hows.get(id(w2))
                     self.stuck_seen[key] = (w2, dg2)
-                    return w2, dg2
+                return same and kept
+            on = []
+            # (what ended a run in this loop before is run alone first:
+            # the others are mostly runs that do not end, the dearest)
+            first = [c for c in cands if hows[id(c)] == was]
+            for part in (first, [c for c in cands if hows[id(c)] != was]):
+                done = None
+                for w2, dg2 in zip(part, g.plays(part, soon)):
+                    read = read_of(w2)
+                    if read < floor:
+                        note(f"{'  ' * depth}    a change: of what was read "
+                             f"before the last change")
+                    elif not dg2.get("end"):
+                        note(f"{'  ' * depth}    a change: does not end")
+                        on.append((w2, read))
+                    elif done is None and ends(w2, dg2, read):
+                        done = w2, dg2
+                if done is not None:
+                    return done
+            # a change with which the run goes on as far, leaves the
+            # loop (its test comes out the other way, or it is not gone
+            # into) and still does not end: it is in another loop now
+            went = 0
+            loops = [(y, next(iter(ways[y]))) for y in guards if y in st.loops]
+            for w2, read in on[:6]:
+                if depth >= LATER_DEEP or time.time() >= g.deadline \
+                        or self.later_left <= 0 or went >= 2:
+                    break
+                self.later_left -= 5
+                r2 = self.partial(w2)
+                t2 = [(e["id"], e["outcome"]) for e in r2.events
+                      if e.get("ev") == "decision" and e.get("prog") == g.program]
+                if t2[:read] != node.trail[:read] or not need <= set(t2):
+                    continue
+                after = set(t2[read:])
+                left = [y for y, o in loops if (y, not o) in after]
+                if into:
+                    if len(t2) <= at or t2[at] == node.trail[at]:
+                        continue
+                elif loops and not left:
+                    continue
+                elif not loops:
+                    c2 = {}
+                    for y, o in t2[-4000:]:
+                        c2.setdefault(y, set()).add(o)
+                    if all(len(c2.get(y, (0, 1))) == 1 for y in guards):
+                        continue    # (all it repeated it repeats still)
+                went += 1
+                if soon < g.max_events:
+                    # (it got few events: does it end, given all?)
+                    dg3 = g.plays([w2])[0]
+                    if dg3.get("end"):
+                        if ends(w2, dg3, read):
+                            return w2, dg3
+                        continue
+                note(f"{'  ' * depth}    with one of them the run goes on "
+                     f"and does not end elsewhere")
+                got = self.unstick(w2, {"end": False, "trail": t2}, depth + 1,
+                                   r2, None, (*ended, *left), read)
+                if got is not None:
+                    self.stuck_seen[key] = got
+                    return got
+        got = self.later(w, node, depth, gain, guards, ways)
+        if got is not None:
+            self.stats["unstuck"] = self.stats.get("unstuck", 0) + 1
+            self.stuck_seen[key] = got
+        return got
+
+    def has_source(self, node, at):
+        """Is anything a run's decision tests had from what the run was
+        given (so that a change for it can be made)?"""
+        for part in node.events[at].get("parts", ()):
+            for side in ("left", "right"):
+                name, item, some = self.operand(part, side)
+                if name and self.sources(item, node, at, some):
+                    return True
+        return False
+
+    def partial(self, w):
+        """A run that does not end, as far as it gets.  It is looked at
+        where it asks for something; when the loop it is in asks for
+        nothing, what it did there is not seen that way, and it is
+        looked at decision by decision."""
+        g = self.g
+        most = min(g.max_events, PARTIAL)
+        r = g.play_partial(w, most)
+        if r.end is None and r.error is None and len(r.events) < most // 2:
+            # (it went on for as long again without asking: some of
+            # that decision by decision; more when it shows no loop yet)
+            for more in (PARTIAL_FINE // 4, PARTIAL_FINE):
+                r2 = g.play_partial(w, min(g.max_events, len(r.events) + more),
+                                    fine=True)
+                if len(r2.events) <= len(r.events):
+                    break
+                count, ways = {}, {}
+                for e in r2.events[-more:]:
+                    if e.get("ev") == "decision" and e.get("prog") == g.program:
+                        count[e["id"]] = count.get(e["id"], 0) + 1
+                        ways.setdefault(e["id"], set()).add(e["outcome"])
+                if any(n >= 20 and len(ways[x]) == 1
+                       for x, n in count.items()):
+                    return r2
+            else:
+                return r2
+        return r
+
+    def later(self, w, node, depth, gain, guards, ways):
+        """A run that goes round a loop and is asked for nothing there:
+        a file it takes its orders from (a deck of cards, a list of
+        answers) was at its end before, the program goes on with what is
+        usual, and what the loop waits for only that file can give.  The
+        end of the tape is the end of the file, so every run that gets
+        that far has it so.
+
+        The file is given its end later: a record in place of the end,
+        such that the run still gets as far (it comes to the loop, and
+        takes what it took before it that no other run does); then the
+        next, until a record is read in the loop and a run ends.  A
+        record with which the run goes elsewhere is changed as for any
+        outcome a run does not come to (the decision that keeps it from
+        there, the other way).  (witness, digest) of a run that ends
+        having got as far, or None."""
+        g = self.g
+        note = self.notes.append if self.notes is not None else (lambda s: 0)
+        if gain is None:
+            # What tells that a run still gets as far: it comes to the
+            # loop (its test, or what it repeats), and it takes one of
+            # the last things this run took before the loop that no
+            # other run takes.  (Not all it took: what it took because
+            # the file was at its end, it takes no more.)
+            count = {}
+            for x, _ in node.trail[-4000:]:
+                count[x] = count.get(x, 0) + 1
+            start = next((i + 1 for i in range(len(node.trail) - 1, -1, -1)
+                          if count.get(node.trail[i][0], 0) < 10), 0)
+            seen = set()
+            new = [x for x in node.trail[:start] if x not in g.covered
+                   and not (x in seen or seen.add(x))][-3:]
+            loop = [(y, next(iter(ways[y]))) for y in guards
+                    if y in self.static.loops] \
+                or [(y, next(iter(ways[y]))) for y in guards[:2]]
+            gain = (loop, new)
+            if not new and not depth:
+                # (a run with an end, to go on from: worth less)
+                self.later_left = min(self.later_left, LATER_FEW)
+        if not gain[0] or depth >= LATER_DEEP or self.later_left <= 0:
+            note(f"{'  ' * depth}no later end is tried: "
+                 + ("the loop is not known" if not gain[0]
+                    else "enough was tried"))
+            return None
+        # the first time each file said it was at its end, the last first
+        ends = {}
+        for k, x in enumerate(node.externals):
+            if x.get("_op") == "file" and str((x.get("result") or {}).get(
+                    "status", ""))[:1] == "1":
+                ends.setdefault(x["_cmd"].split(" ")[0].partition(":")[2], k)
+        if not ends:
+            note(f"{'  ' * depth}no file of the run was at its end")
+        for k in sorted(ends.values(), reverse=True)[:2]:
+            x = node.externals[k]
+            # an empty record, the record the file gave last before,
+            # and records with what the program compares their items with
+            last = next((y["result"] for y in reversed(node.externals[:k])
+                         if y.get("_cmd") == x["_cmd"]
+                         and (y.get("result") or {}).get("fields")
+                         and str(y["result"].get("status", "00"))[:1] == "0"),
+                        None)
+            rs = [{"status": "00"}] + (
+                [{"status": "00", "fields": dict(last["fields"])}]
+                if last else []) + [
+                r for r in g.results_to_try(x["_cmd"], x.get("arg_fields") or [])
+                if str(r.get("status")) == "00" and r.get("fields")]
+            note(f"{'  ' * depth}no change ends it; thing asked {k} "
+                 f"({x['_cmd'].strip()}) said the file was at its end: "
+                 f"{len(rs[:UNSTICK_TRIES])} records in its place")
+            # (from the witness as its run gave it: a result for each
+            # thing asked, in order)
+            got = self.judge([self.with_result(node.wit, node, k, r)
+                              for r in rs[:UNSTICK_TRIES]], gain, depth, 2, k)
+            if got is not None:
+                return got
+        return None
+
+    def judge(self, cands, gain, depth, nest, k):
+        """later(): the runs of witnesses with a record where a file was
+        at its end.  One that ends having got as far is the answer; one
+        that gets as far and still does not end is given a later end in
+        turn; one that goes elsewhere is changed, `nest` times at
+        most."""
+        g = self.g
+        note = self.notes.append if self.notes is not None else (lambda s: 0)
+        if not cands or self.later_left <= 0 or time.time() >= g.deadline:
+            return None
+        self.later_left -= len(cands)
+        self.later_runs += len(cands)
+        self.stats["runs"] += len(cands)
+        loop, new = gain
+
+        def on(took):
+            """does a run that took these get as far?"""
+            return any(d == y for d, _ in took for y, _ in loop) and (
+                not new or any(y in took for y in new))
+        ended, stuck = [], []
+        soon = self.soon
+        for c, dg in zip(cands, self.plays(cands, unstick=False, most=soon)):
+            if dg.get("end"):
+                ended.append((on({tuple(x) for x in dg["cov"]}), c, dg))
+            else:
+                stuck.append(c)
+        note(f"{'  ' * depth}  {len(ended)} end ("
+             f"{sum(1 for n, _, _ in ended if n)} of them having got as "
+             f"far), {len(stuck)} do not end")
+        best = next((x for x in ended if x[0]), None)
+        if best is not None:
+            return best[1], best[2]
+        for c in stuck[:3]:
+            if time.time() >= g.deadline:
+                break
+            self.later_left -= 5
+            r = self.partial(c)
+            trail = [(e["id"], e["outcome"]) for e in r.events
+                     if e.get("ev") == "decision" and e.get("prog") == g.program]
+            if not on(set(trail)):
+                continue
+            if soon and soon < g.max_events:
+                # (it got few events: does it end, given all?)
+                dg = self.plays([c], unstick=False)[0]
+                if dg.get("end"):
+                    if on({tuple(x) for x in dg["cov"]}):
+                        return c, dg
+                    continue
+            got = self.unstick(c, {"end": False, "trail": trail}, depth + 1,
+                               r, gain)
+            if got is not None:
+                return got
+        if nest:
+            for _, c, dg in ended[:2]:
+                node = self.played(c)
+                if node is None:
+                    continue
+                # (towards the last new thing the run took, when this
+                # one takes none of them; else towards the loop)
+                has = set(node.trail)
+                target = new[-1] if new and not any(y in has for y in new) \
+                    else loop[0]
+                b = self.block(node.trail, target, node.last)
+                if not b:
+                    continue
+                more = []
+                for w2, _, _, _ in self.changes(node, b[1])[:UNSTICK_TRIES]:
+                    # (this run ended before it asked for all that the
+                    # witness has; what comes after the record is still
+                    # there for the run that goes on)
+                    if w2.results[:k + 1] != node.wit.results[:k + 1]:
+                        w2.results = w2.results[:k + 1] + [
+                            dict(x) for x in c.results[k + 1:]]
+                    # (and the read after the record gets no record of
+                    # its own: the file's end is there now)
+                    w2.base = None
+                    more.append(w2)
+                got = self.judge(more, gain, depth, nest - 1, k)
+                if got is not None:
+                    return got
         return None
 
     def play(self, w):
@@ -3838,8 +4194,15 @@ class Direct:
             say(f"  {how[:90]} -> {verdict}")
         if notes:
             say("runs that did not end, and what was done:")
-            for line in notes[:40]:
-                say("  " + line[:300])
+            # (the same line again and again once, with how often)
+            lines = []
+            for line in notes:
+                if lines and lines[-1][0] == line:
+                    lines[-1][1] += 1
+                else:
+                    lines.append([line, 1])
+            for line, n in lines[:70]:
+                say("  " + line[:300] + (f"  (x{n})" if n > 1 else ""))
 
     def explain(self, target, seconds=40):
         """One pursuit of an outcome once more, with what was done on

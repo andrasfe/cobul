@@ -183,6 +183,40 @@ def test_a_run_that_does_not_end_is_given_what_ends_its_loop(tmp_path_factory):
     assert summary["outcomes_covered"] == 12
 
 
+def test_one_loop_after_another_and_a_loop_inside_a_loop(tmp_path_factory):
+    """programs/LOOPS.cbl: three steps, each a loop that waits for a
+    routine of its own to say there is no more; the last has a loop
+    inside it.  The change that ends the first loop leaves the run in
+    the second: it is gone on from.  The inner loop, ended once, is gone
+    into again by the outer one: what leads into it is made to go the
+    other way, and that ends the outer loop (3 of 30 without this)."""
+    out, summary = search(tmp_path_factory, "loops", own_program("LOOPS"),
+                          seconds=60)
+    assert summary["outcomes_possible"] == 30
+    assert summary["outcomes_covered"] == 30
+
+
+def test_a_file_is_given_its_end_later(tmp_path_factory):
+    """programs/LATEREND.cbl: a job takes an order from a deck of cards
+    at each step and goes on with the usual order once the deck is at
+    its end; its last step takes cards until one says STOP.  With the
+    deck at its end before that step the run never ends and asks for
+    nothing, and the end of the tape is the end of the deck.  The deck
+    is given its end later, a card at a time, each one such that the run
+    still gets to the loop, until a card is read in the loop and says
+    STOP (11 of 20 without this)."""
+    out, summary = search(tmp_path_factory, "laterend",
+                          own_program("LATEREND"), seconds=60)
+    assert summary["outcomes_possible"] == 20
+    assert summary["outcomes_covered"] == 20
+    # the loop's own outcomes, and those behind it
+    taken = {tuple(x) for w in witnesses(out) for x in w["outcomes"]}
+    table = json.loads((out / "build" / "LATEREND.cobul.json").read_text())
+    behind = [d["id"] for d in table["decisions"] if d["line"] in (46, 68, 71)]
+    assert len(behind) == 3
+    assert all((d, o) in taken for d in behind for o in (True, False))
+
+
 def test_an_early_end_stands_in_front_of_what_comes_later(tmp_path_factory):
     """programs/EARLYEND.cbl: a first paragraph ends the program when
     what it reads is not right, itself (STOP RUN) or through a routine
