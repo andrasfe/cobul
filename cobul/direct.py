@@ -51,6 +51,9 @@ CACHED = 1500       # runs kept as nodes for the pursuits
 LISTED = 150000     # past this the list takes only what aims at something new
 ALTS = 2            # reads before the last that an item's bytes may be from
 LADDER = 48         # records in one run, one for each WHEN of a row
+UNSTICK = 400       # runs that do not end that are given an end, at most
+UNSTICK_TRIES = 16  # changes tried for the loop of one such run
+PARTIAL = 20000     # events of such a run looked at
 LADDER_MIN = 4      # WHENs of a row that are open before that is done
 SCAN = 40000        # decisions of a run gone back through for what set an item
 HOT = 300           # runs whose events are held in memory
@@ -1103,6 +1106,8 @@ class Direct:
         self.like = {}              # decision -> what it is like (blockers)
         self.items = None           # (record, from, size) -> the item there
         self.tries = {}             # outcome -> times the list tried for it
+        self.unstuck = 0            # runs that did not end and were looked at
+        self.stuck_seen = {}        # (witness, loop tests) -> what ended it
         self.laddered = set()       # (run, first decision of a row): done
         self.began = {}             # outcome -> runs its pursuits began from
         self.lags = {}              # (decision, record, from, size) ->
@@ -2099,7 +2104,85 @@ class Direct:
             self.stats["runs"] += len(moved)
             for i, dg in zip(moved, g.plays([wits[i] for i in moved])):
                 digests[i] = dg
+        # a run that does not end: given what ends the loop it is in
+        # (the witness then has those results)
+        for i, (w, dg) in enumerate(zip(wits, digests)):
+            if not dg.get("end") and self.unstuck < UNSTICK \
+                    and time.time() < g.deadline:
+                got = self.unstick(w, dg)
+                if got is not None:
+                    w.results, digests[i] = got[0].results, got[1]
         return digests
+
+    def unstick(self, w, dg):
+        """A run that does not end goes round a loop that waits for an
+        input to say there is no more (an end of file, a code, a status)
+        while what it is given says go on: a routine called with nothing
+        on the tape for it, a harness that answers "fine" once its input
+        is used up.  The loop's test is the decision the run repeats at
+        its end, always the same way.  It is made to go the other way at
+        the first turn past what the witness gives (a change for that
+        decision, as for any other).  (witness, digest) of a run that
+        ends, or None."""
+        g, st = self.g, self.static
+        trail = [tuple(x) for x in dg.get("trail", ())]
+        r = None
+        if len(trail) < 50:
+            # (a copy that reaches the event limit says nothing: the run
+            # once more, as far as it gets)
+            key0 = ("partial", w.key())
+            if key0 in self.stuck_seen:
+                return None
+            self.stuck_seen[key0] = None
+            r = g.play_partial(w, min(g.max_events, PARTIAL))
+            trail = [(e["id"], e["outcome"]) for e in r.events
+                     if e.get("ev") == "decision" and e.get("prog") == g.program]
+        tail = trail[-4000:]
+        if len(tail) < 50:
+            return None
+        count, ways = {}, {}
+        for x, o in tail:
+            count[x] = count.get(x, 0) + 1
+            ways.setdefault(x, set()).add(o)
+        guards = sorted((x for x in count if len(ways[x]) == 1
+                         and count[x] >= 10),
+                        key=lambda x: (x not in st.loops, -count[x]))[:3]
+        if not guards:
+            return None
+        key = (w.key(), tuple(guards))
+        if key in self.stuck_seen:
+            return self.stuck_seen[key]
+        self.stuck_seen[key] = None
+        self.unstuck += 1
+        if r is None:
+            r = self.play(w)
+            if not r.events:
+                r = g.play_partial(w, min(g.max_events, PARTIAL))
+        node = self.as_node(w, r.events, r.externals)
+        given = len(w.results)
+        for x in guards:
+            o = next(iter(ways[x]))
+            times = [i for i, y in enumerate(node.trail) if y == (x, o)]
+            if not times:
+                continue
+            # the first turn past what the witness gives, else the first
+            at = next((i for i in times if node.ext[i] > given), times[0])
+            cands = [w2 for w2, _, _, _ in self.changes(node, at)][:UNSTICK_TRIES]
+            if not cands:
+                continue
+            self.stats["runs"] += len(cands)
+            for w2 in cands:
+                # (no results after the last that says something: those
+                # are what nothing given gives anyway)
+                while w2.results and not any(
+                        a[0] != "_" for a in w2.results[-1]):
+                    w2.results.pop()
+            for w2, dg2 in zip(cands, g.plays(cands)):
+                if dg2.get("end"):
+                    self.stats["unstuck"] = self.stats.get("unstuck", 0) + 1
+                    self.stuck_seen[key] = (w2, dg2)
+                    return w2, dg2
+        return None
 
     def play(self, w):
         """One whole run, with all its events; results put back where

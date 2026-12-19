@@ -512,6 +512,10 @@ class Gen:
             # a copy stopped inside the program, to ask what bytes a
             # value makes in a field
             self.scratch, _ = self.play(Witness(), until=(FIRST_BOUNDARY, (0, 0)))
+        if self.scratch is None:
+            # (a program of one paragraph has no boundary to stop at: its
+            # entry will do)
+            self.scratch, _ = self.play(Witness(), until=(ENTRY, (0, 0)))
         if self.solvers:
             self.open_solver()
 
@@ -923,6 +927,50 @@ class Gen:
         run.externals = self.externals_of(wit, run.events)
         self.shut(c)
         return None, run
+
+    def play_partial(self, wit, max_events=None):
+        """A run that does not end, as far as it gets: a copy that
+        reaches the event limit exits without reporting what it
+        collected, so this one stops at every external statement (and
+        hands over what it collected so far) until the copy is gone.  The
+        run has events and externals; its end is None."""
+        run = Run()
+        blank = {HANDLE: "0"} if self.table.field(HANDLE) else {}
+        otherwise = {"fields": blank} if blank else {}
+        then = [{"cmd": "stops", "events": ["external"], "collect": COLLECT,
+                 "args": ARGS, "quiet": {self.program: []}},
+                *({"cmd": "set", "name": n,
+                   **(v if isinstance(v, dict) else {"value": v})}
+                  for n, v in wit.entry.items()),
+                {"cmd": "answers", "results": self.answers(wit),
+                 "calls": "!" + self.program, "otherwise": otherwise,
+                 "by_text": self.stand_ins(blank),
+                 "ops": self.ops, "ends": self.ends},
+                {"cmd": "continue"}]
+        c = self.root.rerun(self.m0, max_events=max_events or self.max_events,
+                            then=then)
+        c.conn.settimeout(self.timeout)
+        try:
+            stop = c.next_stop()
+            while stop is not None:
+                run.events += stop.get("collected", [])
+                e = stop["event"]
+                run.events.append(e)
+                if e["ev"] == "prog_exit" and e["prog"] == self.driver.program:
+                    run.end = e
+                    break
+                stop = c.cont()
+        except (socket.timeout, TimeoutError):
+            run.error = "timeout"
+            try:
+                os.kill(c.hello["pid"], signal.SIGKILL)
+            except OSError:
+                pass
+        except (CobulError, OSError) as exc:
+            run.error = str(exc)
+        run.externals = self.externals_of(wit, run.events)
+        self.shut(c)
+        return run
 
     def first_paragraph(self):
         return next((p["name"] for p in self.table.paragraphs

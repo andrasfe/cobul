@@ -1141,6 +1141,18 @@ left open, by kind, and writes `blocked.jsonl` (`blockers`).
   record put in that sets an item by name, to change one part of it,
   says in the other parts what the last record of the same name said
   (`programs/KEEPREST.cbl`).
+- **A run that does not end is given what ends its loop** (`unstick`).
+  A loop that waits for an input to say there is no more (an end of
+  file, a code, a status) runs forever when nothing gives that input: a
+  routine called past the end of the tape answers "nothing changes", a
+  harness answers "fine" once its records are used up. Such a run comes
+  back empty (the copy that reaches the event limit says nothing), so it
+  is run once more stopping at every external statement
+  (`Gen.play_partial`), the decision it repeats the same way at its end
+  is the loop's test, and that is made to go the other way at the first
+  turn past what the witness gives. `programs/ENDLESS.cbl`: 11 of 12 (3).
+- **A program of one paragraph** gets its scratch copy (for the bytes a
+  value makes in an item) at its entry: binary items got text before.
 - **`--explain D,T|F`** (with `--explain-from` an earlier run's
   `witnesses.jsonl`): no search; for the first witness that comes to
   decision D, where its run has what D tests from, and what each change

@@ -167,6 +167,22 @@ def test_explain_and_a_record_that_changes_one_part(tmp_path_factory):
     assert any("(a record that sets it) -> TAKES IT" in x for x in lines), lines
 
 
+def test_a_run_that_does_not_end_is_given_what_ends_its_loop(tmp_path_factory):
+    """programs/ENDLESS.cbl: past a test of what was read, a loop waits
+    for a routine to say there is no more (code 100); with nothing given
+    for the routine the loop never ends.  Such a run is not thrown away:
+    it is run once more as far as it gets, the decision it repeats is
+    the loop's test, and that is made to go the other way at the first
+    turn past what the witness gives.  The outcomes past the loop are
+    taken (3 of 12 without this).  The routine's code is binary: the
+    program has one paragraph, and values are still made into the bytes
+    such an item holds."""
+    out, summary = search(tmp_path_factory, "endless", own_program("ENDLESS"),
+                          seconds=60)
+    assert summary["outcomes_possible"] == 12
+    assert summary["outcomes_covered"] >= 11
+
+
 def test_an_early_end_stands_in_front_of_what_comes_later(tmp_path_factory):
     """programs/EARLYEND.cbl: a first paragraph ends the program when
     what it reads is not right, itself (STOP RUN) or through a routine
