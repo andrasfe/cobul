@@ -3185,7 +3185,11 @@ class Direct:
                     for o in (True, False):
                         if (d, o) not in g.covered and (
                                 d, o) not in (g.unreachable or ()):
-                            self.explain((d, o))
+                            try:
+                                self.explain((d, o))
+                            except Exception as x:
+                                g.log(f"direct: its steps are not said: "
+                                      f"{type(x).__name__}: {x}")
 
     def stopped_by(self, node, at):
         """(the kind of thing a run's decision is stopped by, details)"""
@@ -3216,7 +3220,10 @@ class Direct:
         else:
             kind = "an item of unknown origin"
         ws = st.writers(e["id"])
-        self.like[e["id"]] = self.shape(node, at)
+        try:
+            self.like[e["id"]] = self.shape(node, at)
+        except Exception as x:      # (a description: not worth a failure)
+            self.like[e["id"]] = f"not described ({type(x).__name__}: {x})"
         return kind, {"at_decision": e["id"],
                       "line": e.get("at", {}).get("line"), "items": names,
                       "writers": len(ws), "like": self.like[e["id"]]}
@@ -3423,5 +3430,6 @@ class Direct:
         g.log(f"direct: {self.stats}")
         try:
             self.blockers()
-        except (CobulError, OSError, KeyError, IndexError, ValueError) as e:
-            g.log(f"direct: what stops the rest is not said: {e}")
+        except Exception as e:      # (a summary: never in the way of the result)
+            g.log(f"direct: what stops the rest is not said: "
+                  f"{type(e).__name__}: {e}")
