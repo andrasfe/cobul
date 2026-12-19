@@ -1105,6 +1105,17 @@ left open, by kind, and writes `blocked.jsonl` (`blockers`).
   record would be as the read before left it: the same record once more).
   A witness in which a file has a record after "no more" is no file, and
   a program that remembers the end would not look at the record.
+- **Which read an item is from the runs tell** (`Src.alts`, `lags`).
+  A routine may look at the next record to see whether it belongs to
+  the one before, and hold it for whoever asks next: then what a
+  decision tests was read one record back (or two), and the last thing
+  read before it is the record held. The MOVEs say which record an item
+  is a copy of, not which time it was filled. So a value is put in the
+  last read and in the two before it; where the run stays the same up
+  to the decision and the decision's condition comes out differently,
+  that is the read, and it is tried first from then on.
+  `programs/AHEAD.cbl`: 30 of 30 in a second (12 before; the paragraph
+  method 11).
 - **A run that is gone on from has its results as the run gave them**,
   one for each thing it asked, in order (as a witness that is kept has).
 - Of the runs that come to a decision the shorter are tried first; the

@@ -9,7 +9,8 @@ in the n-th record that was read, not in anything the decision names.
 
 programs/ONEREAD.cbl takes all its input through one routine with one
 READ, as a program does whose reads and calls a test harness has put
-behind one stream of records.
+behind one stream of records.  programs/AHEAD.cbl has such a routine
+that looks one record ahead and holds it.
 
 CardDemo's CBTRN01C reads six files (one in order, five by key) and has
 one outcome that no input takes; COSGN00C is a CICS program.
@@ -103,6 +104,20 @@ def test_one_routine_that_reads_for_all(oneread):
     # the others and two that keep their places
     reached = {tuple(x) for w in witnesses(out) for x in w["outcomes"]}
     assert len(reached) == 14
+
+
+def test_a_record_looked_at_ahead_and_held(tmp_path_factory):
+    """programs/AHEAD.cbl: after each record a routine reads the next to
+    see whether it belongs to the one before, and holds it for whoever
+    asks next.  What a step tests was read one record back: the last
+    thing read before the test is the record held.  Which read it is the
+    runs tell (a value put there changes how the decision comes out),
+    and each of the three steps goes on only when its record says so."""
+    out, summary = search(tmp_path_factory, "ahead", own_program("AHEAD"))
+    assert summary["outcomes_possible"] == 30
+    assert summary["outcomes_covered"] == 30
+    made = [w for w in witnesses(out) if "read 1 before" in w["origin"]]
+    assert made, [w["origin"] for w in witnesses(out)]
 
 
 def test_an_early_end_stands_in_front_of_what_comes_later(tmp_path_factory):

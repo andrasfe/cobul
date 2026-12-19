@@ -48,6 +48,7 @@ KEYS = 8000         # keys of one table that are tried
 VARIED = 2          # runs in which each call is given each other result
 CACHED = 1500       # runs kept as nodes for the pursuits
 LISTED = 150000     # past this the list takes only what aims at something new
+ALTS = 2            # reads before the last that an item's bytes may be from
 SCAN = 40000        # decisions of a run gone back through for what set an item
 HOT = 300           # runs whose events are held in memory
 WRITERS = 6         # decisions that could set an item, tried for one decision
@@ -1010,13 +1011,17 @@ class Src:
     the item).  status: the status of the k-th, a file statement.
     n: how many bytes; f: the item a value is made into bytes for."""
     __slots__ = ("kind", "n", "f", "item", "size", "off", "k", "pieces",
-                 "node", "fixed", "tag")
+                 "node", "fixed", "tag", "alts", "lag", "place")
 
     def __init__(self, kind, n, f, item=None, size=0, off=0, k=None,
-                 pieces=(), node=None, fixed=(), tag=None):
+                 pieces=(), node=None, fixed=(), tag=None, alts=()):
         self.kind, self.n, self.f = kind, n, f
         self.item, self.size, self.off = item, size, off
         self.k, self.pieces, self.node = k, tuple(pieces), node
+        # res: the times the same bytes were filled before the k-th
+        # thing asked ((k, pieces) ...), see Direct.outside(); lag: which
+        # of those this one is (0: the last), place: what it is one for
+        self.alts, self.lag, self.place = tuple(alts), None, None
         # byname: a record put in front of the k-th thing asked, that
         # says what `fixed` has ((pieces, bytes) ...) and has the value
         # at `pieces`
@@ -1071,6 +1076,8 @@ class Direct:
         self.hot = collections.OrderedDict()    # runs whose events are held
         self._bring = {}
         self.like = {}              # decision -> what it is like (blockers)
+        self.lags = {}              # (decision, record, from, size) ->
+        #                             {which read before it: times shown}
         self.trace = None           # explain(): the steps of a pursuit
         self.aim = None             # the outcome a pursuit is for
         self.effort = 0             # goals a pursuit may still look at
@@ -1202,6 +1209,24 @@ class Direct:
         if node is not None and node.externals:
             for src in self.by_name(root["id"], off, n, f, node, at):
                 add(src)
+        if at is not None and any(s.alts for s in out):
+            # the reads before the one taken, each a place of its own;
+            # first the one that runs have shown to be where this
+            # decision has the item from
+            place = (node.trail[at][0], root["id"], off, n)
+            seen, all_ = self.lags.get(place, {}), []
+            for src in out:
+                group = [src]
+                if src.kind == "res" and src.alts:
+                    src.lag, src.place = 0, (*place, len(all_))
+                    for i, (k, got) in enumerate(src.alts):
+                        s2 = Src("res", src.n, src.f, k=k, pieces=got,
+                                 node=node)
+                        s2.lag, s2.place = i + 1, src.place
+                        group.append(s2)
+                    group.sort(key=lambda s: -seen.get(s.lag, 0))
+                all_ += [s for s in group if s not in all_]
+            out = all_
         return out
 
     def pieces_at(self, node, k, r, lo, n):
@@ -1348,26 +1373,46 @@ class Direct:
                 if seen:
                     return None
             return None
+        def before(j):
+            """The times the bytes were filled before the j-th row"""
+            out = []
+            for i in range(j - 1, max(j - 400, -1), -1):
+                got = pieces(rows[i])
+                if got:
+                    out.append((rows[i][0], got))
+                    if len(out) >= ALTS:
+                        break
+            return out
         if since is not None and feed is not None:
             # the first time at `feed` from the since-th thing asked on
-            for row in rows[bisect.bisect_left(ks, since):hi]:
+            j0 = bisect.bisect_left(ks, since)
+            for j, row in enumerate(rows[j0:hi], j0):
                 got = pieces(row)
                 if got and there(row[0]):
-                    return Src("res", n, enc, k=row[0], pieces=got, node=node)
-        # the last time: at `feed` if there was one, else the last at all
-        last = None
+                    return Src("res", n, enc, k=row[0], pieces=got, node=node,
+                               alts=before(j))
+        # the last time: at `feed` if there was one, else the last at all.
+        # And the times before that one (alts): what is read may wait
+        # in another record until it is used while more is read ahead
+        # (a routine that looks at the next record to see whether it
+        # belongs to this one, and keeps it for whoever asks next), so
+        # that the last thing read is not what the item was copied from.
+        # Which it is the runs tell: Direct.lags.
+        times = []
         for j in range(hi - 1, max(hi - 4000, -1), -1):
-            row = rows[j]
-            got = pieces(row)
-            if not got:
-                continue
-            if feed is None or there(row[0]):
-                return Src("res", n, enc, k=row[0], pieces=got, node=node)
-            if last is None:
-                last = (row[0], got)
-        if last is not None:
-            return Src("res", n, enc, k=last[0], pieces=last[1], node=node)
-        return None
+            got = pieces(rows[j])
+            if got:
+                times.append((rows[j][0], got))
+                if len(times) > ALTS and (feed is None or any(
+                        there(k) for k, _ in times)):
+                    break
+        if not times:
+            return None
+        first = next((i for i, (k, _) in enumerate(times) if there(k)), 0) \
+            if feed is not None else 0
+        return Src("res", n, enc, k=times[first][0], pieces=times[first][1],
+                   node=node, alts=(times[first + 1:first + 1 + ALTS]
+                                    + times[:first][-1:]))
 
     def filled(self, node):
         """What each thing a run asked of the outside can fill, by
@@ -1705,7 +1750,12 @@ class Direct:
                 if not name or name in pinned:
                     continue
                 if name not in per:
-                    srcs = self.sources(item, node, at, some)[:2]
+                    srcs, groups = [], set()
+                    for s in self.sources(item, node, at, some):
+                        groups.add(s.place or len(srcs))
+                        if len(groups) > 2:
+                            break
+                        srcs.append(s)
                     if not srcs:
                         self.stats["no_source"] += 1
                     for src in srcs:
@@ -1751,19 +1801,33 @@ class Direct:
             for kind, v in self.fills(f):
                 if not any(x[1:] == (kind, v) for x in vals):
                     vals.append((2, kind, v))
+            first = {}
+            for src in srcs:
+                first.setdefault(src.place, src)
             for rank, kind, v in vals:
                 for i, src in enumerate(srcs):
+                    other = src.place is not None \
+                        and first[src.place] is not src
+                    if other and rank > 1:
+                        continue    # (the fills only where it is likeliest)
                     if kind == "raw":
                         data = v
                     else:
                         data = self.encode(src.f, v)
                         if data is None:
                             data = v.encode("latin-1", "replace")
-                    out.append((self.with_bytes(w, src, data),
+                    w2 = self.with_bytes(w, src, data)
+                    if src.place is not None:
+                        # (which read it is from the run will show)
+                        w2.made = (src.place[:4], src.lag, at, e["id"],
+                                   e["outcome"], parts_sig(e), node)
+                    out.append((w2,
                                 f"{name} {'=' if kind == 'value' else 'bytes'} "
                                 f"{v!r}" + (
                                     " (a record that sets it)"
                                     if src.kind == "byname" else
+                                    f" (in what was read {src.lag} before)"
+                                    if src.lag else
                                     " (where it is copied from)" if i else ""),
                                 name, rank + i))
         return out
@@ -2123,10 +2187,23 @@ class Direct:
         return bool(self.pending) or bool(self.heap) and self.heap[0][0] == 0
 
     def remember(self, w, dg):
-        self.shown[w.key()] = (
+        self.shown[w.key()] = got = (
             frozenset(tuple(x) for x in dg["cov"]) if dg["end"] else None,
             tuple(tuple(x) for x in dg.get("trail", ())),
             tuple(dg.get("sigs", ())))
+        made = getattr(w, "made", None)
+        if made is not None:
+            # a value put where an item may be from: when the run is the
+            # same up to the decision and the decision's condition comes
+            # out differently, that is where it is from
+            w.made = None
+            place, lag, at, d, o, sig, node = made
+            _, trail, sigs = got
+            if len(trail) > at and trail[at][0] == d and (
+                    trail[at][1] != o or at < len(sigs) and sigs[at] != sig) \
+                    and trail[:at] == tuple(node.trail[:at]):
+                seen = self.lags.setdefault(place, {})
+                seen[lag] = seen.get(lag, 0) + 1
 
     def in_parts(self, trail, sigs):
         """The ways the parts of each decision's condition came out in
