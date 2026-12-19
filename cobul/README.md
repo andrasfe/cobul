@@ -1124,6 +1124,14 @@ left open, by kind, and writes `blocked.jsonl` (`blockers`).
   every place the run copied the item from; where none sets all of it,
   one change puts in a record for each item inside it.
   `programs/COPYSET.cbl`: 30 of 30 in a second.
+- **Part by part, through a second description** (`sources_of`, `rec`).
+  An item that nothing has whole may be filled with one MOVE a part,
+  from the parts of a second description (REDEFINES) of a work area
+  that was filled by one group MOVE from a record whose parts records
+  set by name. A record that redefines another is the same bytes: what
+  is moved into the one is in the other. And an item with no place of
+  its own gets one made of the places of its parts.
+  `programs/VIEWPART.cbl`: 23 of 24 (21).
 - **The outcome the list tried least comes first** (`tries`): one that
   a hundred runs come near and none takes is not tried from each of
   them before the next is tried once. A program under a harness with

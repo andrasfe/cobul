@@ -130,8 +130,24 @@ def test_a_copy_of_items_that_records_set(tmp_path_factory):
     assert summary["outcomes_possible"] == 30
     assert summary["outcomes_covered"] == 30
     how = [w["origin"] for w in witnesses(out)]
-    assert any("a record that sets it" in x or "records that set its parts"
+    assert any("a record that sets it" in x or "part by part"
                in x for x in how if "RUN-DATE" in x), how
+
+
+def test_a_date_put_together_part_by_part(tmp_path_factory):
+    """programs/VIEWPART.cbl: the month, the day and the year of a card
+    date are each set by a record of their own; the card date is moved
+    as one group into a work area; a second description of that area
+    (REDEFINES) names its parts, and the run date is filled from those
+    with one MOVE a part.  What the run date holds is followed part by
+    part, through the second description, back to the three records.
+    (One outcome is left: no value moved into the numeric parts makes
+    the date not numeric.)"""
+    out, summary = search(tmp_path_factory, "viewpart", own_program("VIEWPART"))
+    assert summary["outcomes_possible"] == 24
+    assert summary["outcomes_covered"] >= 23
+    how = [w["origin"] for w in witnesses(out)]
+    assert any("a record that sets it" in x for x in how if "RUN-" in x), how
 
 
 def test_an_early_end_stands_in_front_of_what_comes_later(tmp_path_factory):

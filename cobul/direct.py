@@ -88,6 +88,7 @@ class Static:
 
     def __init__(self, code, table, files=(), ends=()):
         self.t = table
+        self._same = None       # see rec()
         self.enders = {str(x).upper() for x in ends}    # calls that end the run
         self.performs = []      # (label it is in, place, outermost arm, range)
         self.exits = {}         # label -> arms under which the program ends
@@ -248,8 +249,25 @@ class Static:
                 else (size - at + 1 if at else None)
             if at is None or n is None or at < 1 or at - 1 + n > size:
                 return None
-            return chain[-1]["id"], off + at - 1, off + at - 1 + n, None
-        return chain[-1]["id"], off, off + size, f
+            return self.rec(chain[-1]["id"]), off + at - 1, off + at - 1 + n, \
+                None
+        return self.rec(chain[-1]["id"]), off, off + size, f
+
+    def rec(self, r):
+        """The record some bytes are in: for a record that is another
+        description of one (01 ... REDEFINES ...), the one described.
+        What is moved into the one is in the other."""
+        if self._same is None:
+            self._same = {}
+            for f in self.t.fields:
+                to = f.get("redefines")
+                if isinstance(to, int) and 0 <= to < len(self.t.fields) \
+                        and to != f["id"] and f.get("parent") is None:
+                    self._same[f["id"]] = to
+        seen = 0
+        while r in self._same and seen < 20:
+            r, seen = self._same[r], seen + 1
+        return r
 
     def ends(self, items):
         """Where statements always jump to at their end: a place inside
@@ -300,7 +318,7 @@ class Static:
                 k += 1
         if free is None:
             return None
-        return chain[-1]["id"], off, f["size"], free[0], free[1], f
+        return self.rec(chain[-1]["id"]), off, f["size"], free[0], free[1], f
 
     def statement(self, x, stack, label, search):
         """A statement and what hangs on it: the status and the record
@@ -1158,6 +1176,31 @@ class Direct:
         if root["id"] in self.params:
             item, size = self.params[root["id"]]
             return [Src("entry", n, f, item=item, size=size, off=off)]
+        out = self.sources_of(f, root, off, n, node, at)
+        if not out and part is None and f.get("type") == "group" \
+                and node is not None and node.externals:
+            # nothing has the item whole.  Its parts may each be had
+            # (a date that is filled with three MOVEs, from three
+            # places): one Src that gives each part its bytes
+            parts = []
+            for x in self.t.elementary(f["id"]):
+                if self.t.dims(x) or x.get("name") in (None, "FILLER"):
+                    continue
+                got = self.sources_of(x, root, off + x["offset"] - f["offset"],
+                                      x["size"], node, at)
+                if got:
+                    parts.append((x["offset"] - f["offset"], x["size"], x,
+                                  got[0]))
+            if parts:
+                out = [Src("parts", n, f, node=node, parts=parts,
+                           k=min((x[3].k for x in parts
+                                  if x[3].k is not None), default=None),
+                           tag=tuple(x[3].key() for x in parts))]
+        return out
+
+    def sources_of(self, f, root, off, n, node, at):
+        """sources() of some bytes of a record, f: the item a value is
+        made into bytes for"""
         out = []
 
         def add(src):
@@ -1204,7 +1247,7 @@ class Direct:
 
         taken = set(node.trail[:at]) if node is not None and at is not None \
             else None
-        here = (root["id"], off, n)
+        here = (self.static.rec(root["id"]), off, n)
         origins = self.static.origins(*here, taken)
         for r, lo, k, fid, sure, nth, feed, under in origins:
             if sure:
@@ -1218,7 +1261,7 @@ class Direct:
             # from (IF ... MOVE one thing ELSE MOVE another, and what
             # was moved is set by name); or, when no record sets all of
             # it, the records that set the items inside it
-            places = [(root["id"], off, n, f)] + [
+            places = [(here[0], off, n, f)] + [
                 (r, lo, k, self.t.fields[fid] if fid is not None else f)
                 for r, lo, k, fid, sure, nth, feed, under in origins
                 if nth is None and (fid is not None or k == n)]
@@ -1348,7 +1391,8 @@ class Direct:
                 root = x
                 while root["parent"] is not None:
                     root = self.t.fields[root["parent"]]
-                self.items.setdefault((root["id"], x["offset"], x["size"]), x)
+                self.items.setdefault((self.static.rec(root["id"]), x["offset"],
+                                       x["size"]), x)
         return self.items.get((r, lo, n))
 
     def held_at(self, r, lo, k):
@@ -1663,15 +1707,20 @@ class Direct:
             return self.with_result(w, node, k,
                                     {"status": data.decode("latin-1")})
         if src.kind == "parts":
-            # a record for each part, the last place first so that the
-            # places of the others stay where they are
+            # each part where it is had from.  First what is there
+            # already, then the records that are put in, the last place
+            # first: so the places of the others stay where they are
             w2 = w
-            for o, m, item, sub in sorted(src.parts, key=lambda x: -x[3].k):
+            for o, m, item, sub in sorted(src.parts, key=lambda x: (
+                    x[3].kind in ("byname", "parts"), -(x[3].k or 0))):
                 some = data[o:o + m]
-                if item is not None:
-                    # the record gives a value that a MOVE converts
+                if item is not None and sub.f is not item \
+                        and sub.f.get("id") is not None and not (
+                            sub.f["type"] != "numeric" and sub.n == m):
+                    # it is had from an item that a MOVE converts: that
+                    # one gets the value these bytes read as
                     text = some.decode("latin-1")
-                    if item["type"] == "numeric":
+                    if item["type"] == "numeric" or sub.f["type"] == "numeric":
                         if not text.isdigit():
                             continue    # (no number says that)
                         text = str(int(text))
@@ -1907,7 +1956,7 @@ class Direct:
                                 f"{v!r}" + (
                                     " (a record that sets it)"
                                     if src.kind == "byname" else
-                                    " (records that set its parts)"
+                                    " (part by part)"
                                     if src.kind == "parts" else
                                     f" (in what was read {src.lag} before)"
                                     if src.lag else
@@ -3006,6 +3055,14 @@ class Direct:
                     if k is not None:
                         yield from itertools.islice(self.achieve(
                             n2, goal, pinned, depth - 1, why, at=k,
+                            keep=kept(n2, other)), 2)
+                    elif n2.before(other, None) is not None:
+                        # the other thing is moved now, and with what
+                        # it holds the run no longer comes here (the
+                        # date that is given is not a date yet): back
+                        # to this decision first, with that kept
+                        yield from itertools.islice(self.achieve(
+                            n2, goal, pinned, depth - 1, why,
                             keep=kept(n2, other)), 2)
             near = self.culprits(node.trail, at, node.events[at])
             if self.verbose:
