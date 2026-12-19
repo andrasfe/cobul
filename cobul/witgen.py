@@ -2793,9 +2793,9 @@ def main(argv=None) -> int:
                     "beside the search (solve.py; needs the Python module "
                     "z3-solver); 0: none (default: half of --threads, "
                     "and no more than one for every 6 GB of memory)")
-    ap.add_argument("--max-events", type=int, default=50000, metavar="N",
+    ap.add_argument("--max-events", type=int, default=200000, metavar="N",
                     help="a run that reports more events than this is given "
-                    "up (default 50000); a program that goes through long "
+                    "up (default 200000); a program that goes through long "
                     "chains of tests for every record may need more")
     ap.add_argument("--run-seconds", type=float, default=5.0, metavar="S",
                     help="a run that takes longer than this is given up "

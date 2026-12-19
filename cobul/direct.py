@@ -46,6 +46,7 @@ KNOWN = 12          # values of one item that are remembered
 KEYS = 8000         # keys of one table that are tried
 VARIED = 2          # runs in which each call is given each other result
 CACHED = 1500       # runs kept as nodes for the pursuits
+SCAN = 40000        # decisions of a run gone back through for what set an item
 HOT = 300           # runs whose events are held in memory
 WRITERS = 6         # decisions that could set an item, tried for one decision
 DIGITS = 800        # values one digit from a known one, for one item
@@ -121,6 +122,8 @@ class Static:
         self.leaves = {}        # label -> [(place, arm with a GO TO or an end)]
         self._n = 0
         self._writers, self._by_root, self._copied = {}, None, None
+        self._touch = {}
+        self._under, self._weight, self._rweight = None, {}, {}
         self._copy_at = None
         self._feed = None       # line of the last statement that reads,
                                 # calls or performs, in the paragraph so far
@@ -562,6 +565,15 @@ class Static:
         """Is one of the ranges written under an arm?  own: by a
         statement right under it, or performed from right under it, not
         under a decision inside it."""
+        key = (arm, own, tuple(ranges))
+        got = self._touch.get(key)
+        if got is None:
+            if len(self._touch) > 400000:
+                self._touch.clear()
+            got = self._touch[key] = self.touches_(arm, ranges, own)
+        return got
+
+    def touches_(self, arm, ranges, own):
         if own:
             got = set(self.own_w.get(arm, ()))
             for r in self.own_p.get(arm, ()):
@@ -610,8 +622,9 @@ class Static:
     def origins(self, root, lo, n, taken=None, depth=3):
         """What some bytes may be a copy of, by the MOVEs and READ ...
         INTOs of the program, nearest first: [(record, from, size, item,
-        sure, nth, feed, under)].  under: the decision and outcome the
-        copy is made under, or None.  feed: the line of the statement that read,
+        sure, nth, feed, under)].  under: ((decision, outcome) the copy
+        is made under, (record, from, to) it is made into), or None.
+        feed: the line of the statement that read,
         called or performed just before the copy was made (None: none in
         its paragraph).  item: the one the whole of it is, when the MOVE
         converts; else None, and the bytes are the same.  taken: the
@@ -659,7 +672,7 @@ class Static:
                     # (the decision the copy is made under tells when
                     # it was made: of several on the way, the one that
                     # takes from the record)
-                    deep = arm if arm is not None else under
+                    deep = (arm, (r, a, a + k)) if arm is not None else under
                     if (*new, which, feed) not in seen:
                         seen.add((*new, which, feed))
                         nxt.append((*new, now, which, deep))
@@ -668,6 +681,51 @@ class Static:
             if not layer:
                 break
         return out
+
+    def weight(self, arm):
+        """How many decisions an arm opens: those under it, and those
+        of the paragraphs performed under it, and of those they perform.
+        A WHEN that moves one value opens none; an IF that performs the
+        next part of the program opens all of that."""
+        if self._under is None:
+            self._under = {}
+            for d in self.parent:
+                a = self.parent.get(d)
+                n = 0
+                while a is not None and n < 4000:
+                    self._under[a] = self._under.get(a, 0) + 1
+                    a = self.parent.get(a[0])
+                    n += 1
+            self._in_label = {}
+            for d, lab in self.label_of.items():
+                self._in_label[lab] = self._in_label.get(lab, 0) + 1
+            self._at = {lab: i for i, lab in enumerate(self.order)}
+        got = self._weight.get(arm)
+        if got is None:
+            got = self._under.get(arm, 0)
+            for rng in self.arm_p.get(arm, ()):
+                got += self.range_weight(rng, ())
+            got = self._weight[arm] = min(got, 99999)
+        return got
+
+    def range_weight(self, rng, busy):
+        """The decisions of a performed range, and of what it performs"""
+        if rng in self._rweight:
+            return self._rweight[rng]
+        if rng in busy or len(busy) > 40:
+            return 0
+        i, j = self._at.get(rng[0]), self._at.get(rng[1])
+        labs = [] if i is None else self.order[i:j + 1] \
+            if j is not None and j >= i else [rng[0]]
+        n = 0
+        for lab in labs:
+            n += self._in_label.get(lab, 0)
+            for r in self.label_p.get(lab, ()):
+                n += self.range_weight(r, (*busy, rng))
+        n = min(n, 99999)
+        if not busy:
+            self._rweight[rng] = n
+        return n
 
     def writers(self, d):
         """The arms right under which something a decision tests is
@@ -692,6 +750,22 @@ class Static:
                          else then).append(arm)
             got = self._writers[d] = first + then
         return got
+
+    def within(self, d, arm):
+        """Is a decision somewhere under an arm (in its paragraph)?"""
+        a, n = self.parent.get(d), 0
+        while a is not None and n < 4000:
+            if a == arm:
+                return True
+            a = self.parent.get(a[0])
+            n += 1
+        return False
+
+    def brings(self, arm):
+        """Is something given a copy of something right under an arm?"""
+        if self._copy_at is None:
+            self.copied_under(arm, ())
+        return arm in self._copy_at
 
     def copied_under(self, arm, ranges):
         """Is one of the ranges given a copy of something right under
@@ -892,6 +966,7 @@ class Direct:
         self.pending = collections.deque()  # changes made, not yet run
         self.cache = collections.OrderedDict()  # inputs (key) -> node
         self.hot = collections.OrderedDict()    # runs whose events are held
+        self._bring = {}
         self.aim = None             # the outcome a pursuit is for
         self.effort = 0             # goals a pursuit may still look at
         self.visiting = set()
@@ -979,9 +1054,19 @@ class Direct:
             # ... PERFORM the-routine-that-reads, MOVE what it read).
             when, since = at, None
             if under is not None and node is not None:
-                j = node.before(under, at)
+                arm, into = under
+                j = node.before(arm, at)
                 if j is not None:
-                    line = self.lines.get(under[0])
+                    # ... and it is where the bytes come from only as
+                    # long as nothing else has written there since (a
+                    # literal moved in when there was no more to read)
+                    st, end = self.static, len(node.trail) if at is None \
+                        else at
+                    for i in range(j + 1, min(end, j + 1 + SCAN)):
+                        x = node.trail[i]
+                        if x != arm and st.touches(x, (into,), own=True):
+                            return None
+                    line = self.lines.get(arm[0])
                     if feed is not None and line is not None and feed > line:
                         since = node.ext[j]
                     else:
@@ -1648,9 +1733,12 @@ class Direct:
                 continue
             target = (e["id"], not e["outcome"])
             self.count += 1
+            # (first what opens most of the program: a WHEN that sets
+            # one item waits for an IF that performs the next part)
             heapq.heappush(self.heap, (
                 0 if target not in g.covered else 1,
-                -wid, self.count, target, (node, i), why))
+                -self.static.weight(target), -wid, self.count, target,
+                (node, i), why))
 
     def vary(self, node):
         """Each thing a witness asked of the outside with each other
@@ -1683,7 +1771,8 @@ class Direct:
             self.tried.add(key)
             self.count += 1
             self.stats["candidates"] += 1
-            heapq.heappush(self.heap, (0, -w.id, self.count, None, w2, why))
+            heapq.heappush(self.heap,
+                           (0, -1, -w.id, self.count, None, w2, why))
 
     def absorb(self):
         g = self.g
@@ -1696,14 +1785,18 @@ class Direct:
             self.vary(node)
             self.expanded += 1
 
-    def sweep(self, only_new=False):
+    def sweep(self, only_new=False, seconds=None):
         """Run what is on the list; with only_new, only the changes
-        that aim at an outcome nobody has taken."""
+        that aim at an outcome nobody has taken; with seconds, for that
+        long at most.  True when something on the list aims at an
+        outcome nobody has taken still."""
         g = self.g
-        while time.time() < g.deadline:
+        until = g.deadline if seconds is None \
+            else min(g.deadline, time.time() + seconds)
+        while time.time() < until:
             self.absorb()
             if not self.open_targets():
-                return              # every outcome is taken or out of reach
+                return False        # every outcome is taken or out of reach
             batch = []
             while len(batch) < BATCH:
                 if self.pending:
@@ -1711,16 +1804,16 @@ class Direct:
                     continue
                 if not self.heap:
                     break
-                prio, _, _, target, what, why = heapq.heappop(self.heap)
+                prio, wt, _, _, target, what, why = heapq.heappop(self.heap)
                 if prio == 0 and target is not None and target in g.covered:
                     self.count += 1
-                    heapq.heappush(self.heap,
-                                   (1, 0, self.count, target, what, why))
+                    heapq.heappush(self.heap, (1, wt, 0, self.count, target,
+                                               what, why))
                     continue
                 if prio == 1 and (only_new or batch and batch[0][0] == 0):
                     self.count += 1
-                    heapq.heappush(self.heap,
-                                   (prio, 0, self.count, target, what, why))
+                    heapq.heappush(self.heap, (prio, wt, 0, self.count,
+                                               target, what, why))
                     break
                 if not isinstance(what, tuple):
                     batch.append((prio, target, what, why))
@@ -1738,7 +1831,7 @@ class Direct:
                         prio, target, w2, f"{why} with {how}, for decision "
                         f"{e['id']} at line {e['at']['line']}"))
             if not batch:
-                return
+                return False
             self.stats["runs"] += len(batch)
             digests = self.plays([w2 for _, _, w2, _ in batch])
             for (_, _, w2, why), dg in zip(batch, digests):
@@ -1747,6 +1840,7 @@ class Direct:
                     if g.consider(w2, dg, why, how="direct") is not None:
                         self.stats["kept"] += 1
                 self.step_stone(w2, dg)
+        return bool(self.pending) or bool(self.heap) and self.heap[0][0] == 0
 
     def remember(self, w, dg):
         self.shown[w.key()] = (
@@ -1851,6 +1945,18 @@ class Direct:
                 return level, got[:most]
         return None, []
 
+    def undoes(self, trail, j, keep):
+        """Would turning the decision a run took at `j` undo something
+        that is kept: a later time of a decision that is under the way
+        it went?"""
+        arm, count, st = trail[j], {}, self.static
+        for i, (x, _) in enumerate(trail):
+            n = count.get(x, 0)
+            count[x] = n + 1
+            if i > j and (x, n) in keep and st.within(x, arm):
+                return True
+        return False
+
     def block(self, trail, target, last=None, keep=()):
         """What keeps a run from a target: (level, place in the run of
         the decision to change).  Level 0: the target's own decision,
@@ -1861,7 +1967,11 @@ class Direct:
             for i, (x, o) in enumerate(trail):
                 last[x] = i
         if d in last:
-            return 0, last[d]
+            # (not when turning it there would undo what is kept: the
+            # WHEN of this item in the record that sets another one.
+            # Then the decision has to be come to once more.)
+            if not keep or not self.undoes(trail, last[d], keep):
+                return 0, last[d]
         for level, (a, o) in enumerate(self.static.above(d), 1):
             if a in last and trail[last[a]][1] != o:
                 # (keep: times of decisions that a pursuit made go the
@@ -1896,24 +2006,52 @@ class Direct:
             return []
         took, other, far, seen = [], [], [], {}
         around = {a for a, _ in st.above(d)}
-        for j in range(at - 1, -1, -1):
+        # (on a long run this is gone through for many decisions: what
+        # an arm writes is asked once for each arm, and the run is not
+        # gone through again for each of its decisions)
+        key = tuple(ranges)
+        kind = {}                   # (decision, outcome) -> what it is here
+
+        def what(x, o):
+            got = kind.get((x, o))
+            if got is None:
+                if st.touches((x, o), key):
+                    got = "copy" if st.copied_under((x, o), key) else \
+                        "took" if st.touches((x, o), key, own=True) else "far"
+                elif st.touches((x, not o), key):
+                    got = "other" if st.touches((x, not o), key, own=True) \
+                        else "far"
+                else:
+                    got = "no"
+                kind[(x, o)] = got
+            return got
+        later = {}                  # decision -> its next time after j
+        brought = []                # times a value came in, latest first
+        for j in range(at - 1, max(at - SCAN, -1), -1):
             x, o = trail[j]
+            nxt = later.get(x)      # None: this is its last time before `at`
+            later[x] = j
+            if st.brings((x, o)):
+                brought.append(j)
             if x == d or seen.get(x, 0) >= 3:
                 continue
-            if x in around and not any(y[0] == x for y in trail[j + 1:at]):
+            if nxt is None and x in around:
                 continue        # the decision is under this arm right now
             # (in a loop the same decision sets the item round after
             # round: the last three times are looked at)
-            if st.touches((x, o), ranges):
-                if st.copied_under((x, o), ranges):
-                    continue        # its value comes in there
-                seen[x] = seen.get(x, 0) + 1
-                (took if st.touches((x, o), ranges, own=True)
-                 else far).append(j)
-            elif st.touches((x, not o), ranges):
-                seen[x] = seen.get(x, 0) + 1
-                (other if st.touches((x, not o), ranges, own=True)
-                 else far).append(j)
+            got = what(x, o)
+            if got in ("no", "copy"):
+                continue        # (copy: its value comes in there)
+            # turning it must not undo where another value comes in: a
+            # WHEN before the WHEN of the record that sets another item
+            # (the record would be made into one for this item)
+            end = at if nxt is None else nxt
+            if any(j < k < end and st.within(trail[k][0], (x, o))
+                   for k in brought[-40:]):
+                continue
+            seen[x] = seen.get(x, 0) + 1
+            (took if got == "took" else other if got == "other"
+             else far).append(j)
             if len(took) >= 4 and len(other) >= 6:
                 break
         # the decisions the writing statement is right under; with
@@ -2183,6 +2321,24 @@ class Direct:
 
     # ........................................ towards one outcome
 
+    def bringers(self, node, at):
+        """The times before `at` at which a run took a decision under
+        which something is given a copy of something (a WHEN of a
+        routine that sets items by name): {(decision, which time)}"""
+        key = (id(node), at)
+        got = self._bring.get(key)
+        if got is None:
+            st, count, got = self.static, {}, set()
+            for x, o in node.trail[:at]:
+                n = count.get(x, 0)
+                count[x] = n + 1
+                if st.brings((x, o)):
+                    got.add((x, n))
+            if len(self._bring) > 2000:
+                self._bring.clear()
+            got = self._bring[key] = frozenset(got)
+        return got
+
     def bound(self, node, before):
         """The place in a run that `before` names: (decision, how many
         times it was taken before the time that is meant); the end of
@@ -2302,15 +2458,6 @@ class Direct:
                 self.stats["steps"] += 1
                 yield from itertools.islice(self.achieve(
                     n2, goal, {*pinned, item}, depth - 1, why, at=k), 2)
-            for _, _, _, w2, item in sorted(moved, key=lambda x: x[:3])[:5]:
-                n2 = self.played(w2)
-                if n2 is None:
-                    continue
-                self.stats["steps"] += 1
-                k = place(n2.trail)
-                for r in itertools.islice(self.achieve(
-                        n2, goal, {*pinned, item}, depth - 1, why, at=k), 2):
-                    yield r
             n2 = self.numeric(node, at, why)
             if n2 is not None and took(n2.trail):
                 yield n2
@@ -2336,6 +2483,15 @@ class Direct:
                 if (self.aim, goal, name) not in self.swept:
                     self.swept.add((self.aim, goal, name))
                     yield from all_of(cands)
+            for _, _, _, w2, item in sorted(moved, key=lambda x: x[:3])[:5]:
+                n2 = self.played(w2)
+                if n2 is None:
+                    continue
+                self.stats["steps"] += 1
+                k = place(n2.trail)
+                for r in itertools.islice(self.achieve(
+                        n2, goal, {*pinned, item}, depth - 1, why, at=k), 2):
+                    yield r
             def kept(n2, arm):
                 """keep, and the time in a run at which an arm was made
                 to be taken before this decision"""
@@ -2372,6 +2528,9 @@ class Direct:
                 yield from by(itertools.islice(self.achieve(
                     node, (x, not o), pinned, depth - 1, why, at=j,
                     keep=keep), 4), (x, not o))
+            # from here on what brings a value in is left as it is: the
+            # records that set items are not made into others
+            keep = keep | self.bringers(node, at)
             # what would set what it tests is under a decision the run
             # did not come to before this one: there first, then here
             mine, asked = (d, nth), 0
@@ -2489,7 +2648,7 @@ class Direct:
         # tests, or of what the decisions that set it test, is an input:
         # the same paragraph is come to with a screen read and without
         best = {}
-        for level, _, node in near[:400]:
+        for level, _, node in near[:40]:
             b = self.block(node.trail, target, node.last)
             n = self.handles(node, b[1])
             key = (node.trail[b[1]], n)
@@ -2577,7 +2736,8 @@ class Direct:
         of thing the nearest run is stopped by.  Counted in the log and
         written to blocked.jsonl, for whoever improves the search."""
         g, st = self.g, self.static
-        kinds, rows = {}, []
+        kinds, rows, at_one, seen = {}, [], {}, {}
+        until = time.time() + 60        # (it is a summary: not for long)
         for target in self.open_targets():
             best = None
             level, some = self.near(target, 1)
@@ -2588,32 +2748,16 @@ class Direct:
                 kind, row = "no run comes to a decision around it", {}
             else:
                 level, at, node = best
-                e = node.events[at]
-                names, inputs, tables = [], 0, 0
-                for part in e.get("parts", []):
-                    for side in ("left", "right"):
-                        name, item, some = self.operand(part, side)
-                        if name and name not in names:
-                            names.append(name)
-                            inputs += bool(self.sources(item, node, at, some))
-                            tables += "(" in name and ":" not in name
-                fids = set(st.fields_of.get(e["id"], ()))
-                if not e.get("parts"):
-                    kind = "the condition of a statement (AT END, INVALID " \
-                           "KEY ...) or one with nothing to compare"
-                elif inputs:
-                    kind = "an input: no value tried was the one"
-                elif tables:
-                    kind = "an element of a table that is not traced to an input"
-                elif any(self.source(self.t.fields[f]["name"], node, at)
-                         for _, f in st.feeders(fids)):
-                    kind = "a value worked out from inputs"
-                elif self.culprits(node.trail, at):
-                    kind = "an item that other decisions set (a switch, a code)"
-                else:
-                    kind = "an item of unknown origin"
-                row = {"level": level, "at_decision": e["id"],
-                       "line": e.get("at", {}).get("line"), "items": names}
+                # (thousands of them may wait at the same decision of
+                # the same run: looked at once)
+                got = seen.get((id(node), at))
+                if got is None and time.time() < until:
+                    got = seen[(id(node), at)] = self.stopped_by(node, at)
+                kind, row = got or ("not looked at", {})
+                row = {"level": level, **row}
+                if "at_decision" in row:
+                    k2 = (row["at_decision"], row.get("line"))
+                    at_one[k2] = at_one.get(k2, 0) + 1
             kinds[kind] = kinds.get(kind, 0) + 1
             rows.append({"decision": target[0], "outcome": target[1],
                          "blocked_by": kind, **row})
@@ -2625,6 +2769,69 @@ class Direct:
                   f"nearest run (details in blocked.jsonl):")
             for kind, n in sorted(kinds.items(), key=lambda x: -x[1]):
                 g.log(f"direct:   {n:5d}  {kind}")
+            for (d, line), n in sorted(at_one.items(), key=lambda x: -x[1])[:5]:
+                if n >= 10:
+                    g.log(f"direct:   {n:5d}  of them wait for decision {d} "
+                          f"(line {line}) to go the other way")
+
+    def stopped_by(self, node, at):
+        """(the kind of thing a run's decision is stopped by, details)"""
+        st = self.static
+        e = node.events[at]
+        names, inputs, tables = [], 0, 0
+        for part in e.get("parts", []):
+            for side in ("left", "right"):
+                name, item, some = self.operand(part, side)
+                if name and name not in names:
+                    names.append(name)
+                    inputs += bool(self.sources(item, node, at, some))
+                    tables += "(" in name and ":" not in name
+        fids = set(st.fields_of.get(e["id"], ()))
+        if not e.get("parts"):
+            kind = "the condition of a statement (AT END, INVALID " \
+                   "KEY ...) or one with nothing to compare"
+        elif inputs:
+            kind = "an input: no value tried was the one"
+        elif tables:
+            kind = "an element of a table that is not traced to an input"
+        elif self.culprits(node.trail, at, e) or st.writers(e["id"]):
+            kind = "an item that other decisions set (a switch, a code, " \
+                   "an item set by name)"
+        elif any(self.source(self.t.fields[f]["name"], node, at)
+                 for _, f in st.feeders(fids)):
+            kind = "a value worked out from inputs"
+        else:
+            kind = "an item of unknown origin"
+        return kind, {"at_decision": e["id"],
+                      "line": e.get("at", {}).get("line"), "items": names,
+                      "writers": len(st.writers(e["id"]))}
+
+    def pursuits(self, failed, seconds):
+        """Pursuits for a while: the outcomes nearest to a known run
+        first, of those the ones that open most, those that failed
+        before last.  True when one was taken."""
+        g = self.g
+        until = min(g.deadline, time.time() + seconds)
+        ranked = []
+        for t in self.open_targets():
+            lv = self.near(t, 1)[0]
+            if lv is not None:
+                # (what opens nothing more is left to the list, which
+                # turns such decisions one by one anyway)
+                wt = self.static.weight(t)
+                ranked.append((failed.get(t, 0), 0 if wt else 1, lv, -wt, t))
+        ranked.sort()
+        got = False
+        for fails, _, _, _, t in ranked:
+            if time.time() >= until:
+                break
+            if t in g.covered:
+                continue
+            if self.pursue(t, PER_TARGET):
+                got = True
+            else:
+                failed[t] = fails + 1
+        return got
 
     def open_targets(self):
         g = self.g
@@ -2652,28 +2859,30 @@ class Direct:
             g.log(f"direct: the run with nothing set does not end "
                   f"({r.error or 'too many events'}), and no other is known")
             return
-        self.sweep()
+        # In turns: the list for a while (first what opens most), then
+        # pursuits for a while (the nearest, and of those what opens
+        # most).  A program may have thousands of decisions that are
+        # each turned by one value (a routine that sets items by name:
+        # a WHEN for each) and get on only by pursuits: neither waits
+        # for the other to be done.
         failed = {}
-        while time.time() < g.deadline:
-            # the targets nearest to a known run first
-            ranked = []
-            for t in self.open_targets():
-                lv = self.near(t, 1)[0]
-                if lv is not None:
-                    ranked.append((failed.get(t, 0), lv, t))
-            if not ranked:
-                break
-            ranked.sort()
+        turn = max(10.0, min(120.0, seconds / 25))
+        idle = 0
+        while time.time() < g.deadline and self.open_targets():
             before = len(g.covered)
-            for fails, _, t in ranked:
-                if t in g.covered or time.time() >= g.deadline:
-                    continue
-                if not self.pursue(t, PER_TARGET):
-                    failed[t] = fails + 1
-                self.sweep(only_new=True)
-            if len(g.covered) == before:
+            more = self.sweep(only_new=True, seconds=turn)
+            took = self.pursuits(failed, turn)
+            if len(g.covered) > before:
+                idle = 0
+                continue
+            if more:
+                continue            # the list is not done with
+            # neither got anything: what is left on the list (changes
+            # for outcomes that are taken already may show others)
+            self.sweep(seconds=turn)
+            idle = idle + 1 if len(g.covered) == before else 0
+            if idle >= 2 or not self.heap and not self.pending and not took:
                 break
-        self.sweep()
         wrong = sorted(set(g.unreachable or ()) & g.covered)
         if wrong:
             g.log(f"unreachable: WRONG, so nothing of it is believed: taken "

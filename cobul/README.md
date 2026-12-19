@@ -1078,6 +1078,20 @@ left open, by kind, and writes `blocked.jsonl` (`blockers`).
   what sets `A` counts then.
 - **Only the events of the runs last worked on are held** (`hot`): a long
   run has tens of thousands; the others are read from their traces again.
+- **In turns, and first what opens most** (`weight`, `pursuits`). A
+  program may have thousands of decisions that one value turns (a WHEN
+  for each name) and get on only by pursuits. Each decision on the list
+  is weighed by how many decisions its other side opens (those under it
+  and in what is performed under it); the list is worked on for a while,
+  then pursuits for a while, the outcomes that open most first. On a
+  generated program of this kind (600 items set by name, 30 paragraphs
+  that each go on to the next on a test of such items): 29 of 35
+  paragraphs and 2,586 of 2,706 outcomes in 300 seconds; before, 7
+  paragraphs and no pursuit begun in 240.
+- **A copy is where an item's value comes from only while nothing has
+  written the item since** (a literal moved in when there was no more to
+  read); and a record that brings one value in is not made into the
+  record for another (`bringers`, `undoes`).
 
 `--method both` gives this search four fifths of the time (it ends before
 that when a round of its pursuits takes nothing), then the first search.
