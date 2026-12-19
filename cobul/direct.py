@@ -3023,7 +3023,12 @@ class Direct:
                     keep=keep), 4), (x, not o))
             # from here on what brings a value in is left as it is: the
             # records that set items are not made into others
-            keep = keep | self.bringers(node, at)
+            # (but a decision that gave this very item its copy may go
+            # the other way: IF ... MOVE one thing ELSE MOVE another, and
+            # only the other thing can be had)
+            own = {a[0] for a in self.static.writers(d)}
+            keep = keep | {b for b in self.bringers(node, at)
+                           if b[0] not in own}
             # what would set what it tests is under a decision the run
             # did not come to before this one: there first, then here
             mine, asked = (d, nth), 0
