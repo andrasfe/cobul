@@ -3047,6 +3047,15 @@ class Direct:
             def by(found, other):
                 """Go on from the runs in which an earlier decision was
                 turned for this one"""
+                # (a decision turned so that the item is a copy of
+                # something else: what the item was left as before says
+                # nothing of what it is now, it may be given a value again)
+                free = pinned
+                if self.static.brings(other):
+                    free = frozenset(pinned) - {
+                        self.operand(part, side)[0]
+                        for part in node.events[at].get("parts", ())
+                        for side in ("left", "right")}
                 for n2 in found:
                     if n2 is node:
                         continue
@@ -3060,7 +3069,7 @@ class Direct:
                     k = place(n2.trail)
                     if k is not None:
                         yield from itertools.islice(self.achieve(
-                            n2, goal, pinned, depth - 1, why, at=k,
+                            n2, goal, free, depth - 1, why, at=k,
                             keep=kept(n2, other)), 2)
                     elif n2.before(other, None) is not None:
                         # the other thing is moved now, and with what
@@ -3068,7 +3077,7 @@ class Direct:
                         # date that is given is not a date yet): back
                         # to this decision first, with that kept
                         yield from itertools.islice(self.achieve(
-                            n2, goal, pinned, depth - 1, why,
+                            n2, goal, free, depth - 1, why,
                             keep=kept(n2, other)), 2)
             near = self.culprits(node.trail, at, node.events[at])
             if self.verbose:
@@ -3079,11 +3088,14 @@ class Direct:
                     f"decision {node.trail[j][0]} (line "
                     f"{self.lines.get(node.trail[j][0])}) at {j}"
                     for j in near[:8]) or "nothing known"))
+            room = self.left
+            half = self.left = max(room // 2, 1)
             for j in near:
                 x, o = node.trail[j]
                 yield from by(itertools.islice(self.achieve(
                     node, (x, not o), pinned, depth - 1, why, at=j,
                     keep=keep), 4), (x, not o))
+            self.left = room - (half - max(self.left, 0))
             # from here on what brings a value in is left as it is: the
             # records that set items are not made into others
             # (but a decision that gave this very item its copy may go
