@@ -1228,7 +1228,11 @@ left open, by kind, and writes `blocked.jsonl` (`blockers`).
   probe begins, with how often. A record put in place of a file's end is
   looked at once, as far as its run gets (that says whether it ends, and
   where it is when it does not), instead of run whole, looked at and run
-  whole again.
+  whole again. A later end the time was up for is kept: the next run
+  that does not end in the same loop goes on with it where it was
+  (`carried` in the stats; `later_deep` is the most records put for one
+  run), and while one is kept such runs may have half the time, not a
+  fifth. `programs/LATERMANY.cbl` needs sixty records.
   A change counts as this run with an end when the run is as it was
   until it reads what the change gives, and still takes what it took up
   to the loop that no other run does. The changes tried are runs that

@@ -217,6 +217,19 @@ def test_a_file_is_given_its_end_later(tmp_path_factory):
     assert all((d, o) in taken for d in behind for o in (True, False))
 
 
+def test_a_later_end_that_takes_many_records(tmp_path_factory):
+    """programs/LATERMANY.cbl: LATEREND with sixty steps, so the deck
+    needs sixty cards before one is read in the loop.  A later end the
+    time was up for is gone on with by the next run that does not end
+    in the same loop, not begun again."""
+    out, summary = search(tmp_path_factory, "latermany",
+                          own_program("LATERMANY"), seconds=60)
+    assert summary["outcomes_possible"] == 20
+    assert summary["outcomes_covered"] == 20
+    log = "".join(p.read_text() for p in (out / "logs").glob("*.log"))
+    assert "'later_deep': 6" in log, log[-2000:]
+
+
 def test_a_check_digit_and_an_exact_score_found_by_probes(tmp_path_factory):
     """programs/PROBEMOD.cbl: a number whose remainder must be one value
     (a check digit), then a score worked out from another number that

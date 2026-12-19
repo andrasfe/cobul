@@ -61,6 +61,8 @@ PROBE_ALL = 20000   # an item with no more values than this: all are probed
 STUCK_SHARE = 0.2   # of the time, for runs that do not end, at most ...
 STUCK_ONE = 0.01    # ... and for one of them
 STUCK_NEW = 0.04    # ... for one that took something no other run takes
+CARRY_SHARE = 0.5   # ... at most, while a later end is being gone on with
+CARRY_STRIKES = 2   # times it may be gone on with and get no further
 LATER_DEEP = 150    # records put in place of a file's end for one such run
 LATER_TRIES = 16    # records tried in one place, changes tried for one of them
 LATER_RUNS = 1000   # runs made for that, for one such run
@@ -1126,6 +1128,9 @@ class Direct:
                          if x.get("probe") is not None}
         self.probed_seen = set()
         self.stuck_secs = 0.0       # time given to runs that do not end
+        self.carry = {}             # loop -> a later end to go on with
+        self.carry_dead = {}        # loop -> times it got no further
+        self.root_sig = None        # the loop of the run looked at now
         self.stuck_most = 0.0       # until when one that took something new may go on
         self.probe_secs = 0.0       # time given to probes
         self.seconds = 1.0          # the time of the search (run())
@@ -2135,14 +2140,17 @@ class Direct:
         # a run that does not end: given what ends the loop it is in
         # (the witness then has those results)
         for i, (w, dg) in enumerate(zip(wits, digests)):
+            # (while a later end is being gone on with, more of the
+            # time: that is one piece of work, done in parts)
+            share = (CARRY_SHARE if self.carry else STUCK_SHARE) * self.seconds
             if unstick and not dg.get("end") and self.unstuck < UNSTICK \
                     and time.time() < g.deadline \
-                    and self.stuck_secs < STUCK_SHARE * self.seconds:
+                    and self.stuck_secs < share:
                 # (runs that do not end get a share of the time, and each
                 # of them a little of it: in a large program what is done
                 # for them would take all of it)
                 t0 = time.time()
-                left = t0 + STUCK_SHARE * self.seconds - self.stuck_secs
+                left = t0 + share - self.stuck_secs
                 # (one that took something new before its loop may have
                 # more: see later())
                 self.stuck_most = min(
@@ -2159,7 +2167,7 @@ class Direct:
         return digests
 
     def unstick(self, w, dg, depth=0, r=None, gain=None, ended=(), floor=0,
-                put=False):
+                put=False, again=False):
         """A run that does not end goes round a loop that waits for an
         input to say there is no more (an end of file, a code, a status)
         while what it is given says go on: a routine called with nothing
@@ -2207,13 +2215,20 @@ class Direct:
         if not guards:
             note("no decision there always goes one way: no loop test")
         key = (w.key(), tuple(guards))
-        if key in self.stuck_seen:
+        if key in self.stuck_seen and not again:
             note(f"{'  ' * depth}(a run that was looked at before)")
             return self.stuck_seen[key]
         self.stuck_seen[key] = None
+        self.stats["later_deep"] = max(self.stats.get("later_deep", 0), depth)
         if not depth:
             self.unstuck += 1
             self.later_left = min(LATER_RUNS, LATER_ALL - self.later_runs)
+            self.root_sig = tuple(guards)
+            got = self.carried()
+            if got is not None:
+                self.stats["unstuck"] = self.stats.get("unstuck", 0) + 1
+                self.stuck_seen[key] = got
+                return got
         if r is None:
             r = self.play(w)
             if not r.events:
@@ -2420,6 +2435,42 @@ class Direct:
             self.stuck_seen[key] = got
         return got
 
+    def carried(self):
+        """A later end that the time was up for, for a run in this loop
+        (see judge()): it is gone on with where it was, before anything
+        is done for the run at hand.  A file may need a hundred records
+        before a run ends, and no one run that does not end has the time
+        for that; each gives its time to the same piece of work.  The run
+        that ends is then another run than the one at hand, that gets
+        through the same loop: what is past the loop is as near for the
+        one as for the other."""
+        g = self.g
+        sig = self.root_sig
+        had = self.carry.get(sig)
+        if had is None:
+            return None
+        note = self.notes.append if self.notes is not None else (lambda s: 0)
+        c, trail, gain, depth = had
+        if self.stuck_most > g.deadline:
+            g.deadline = self.stuck_most        # (plays() puts it back)
+        self.stats["carried"] = self.stats.get("carried", 0) + 1
+        note(f"a later end is gone on with: {depth} records were put before")
+        t0 = time.time()
+        got = self.unstick(c, {"end": False, "trail": trail}, depth, None,
+                           gain, put=True, again=True)
+        now = self.carry.get(sig)
+        note(f"that took {time.time() - t0:.0f}s: " + (
+            "a run ends" if got is not None else "no more to try"
+            if now is None else f"{now[3]} records are put now"))
+        if got is not None:
+            self.carry.pop(sig, None)
+        elif now is not None and now[3] <= depth:
+            # (no further than before: not for ever)
+            n = self.carry_dead[sig] = self.carry_dead.get(sig, 0) + 1
+            if n >= CARRY_STRIKES:
+                self.carry.pop(sig, None)
+        return got
+
     def has_source(self, node, at):
         """Is anything a run's decision tests had from what the run was
         given (so that a change for it can be made)?"""
@@ -2576,8 +2627,20 @@ class Direct:
             """a run that gets as far and does not end: the next later end
             (the first such is gone on from, and no other: they are
             alike, and each would be gone on from in turn)"""
-            return self.unstick(c, {"end": False, "trail": trail}, depth + 1,
-                                r, gain, put=True)
+            sig = self.root_sig
+            keep = self.carry_dead.get(sig, 0) < CARRY_STRIKES
+            if keep:
+                self.carry[sig] = (c, trail, gain, depth + 1)
+            got = self.unstick(c, {"end": False, "trail": trail}, depth + 1,
+                               r, gain, put=True)
+            if keep and (got is not None or (
+                    time.time() < g.deadline and self.later_left > 0
+                    and depth + 1 < LATER_DEEP
+                    and (self.carry.get(sig) or (None,))[0] is c)):
+                # (a run ends; or nothing more is to be tried from here,
+                # and not for want of time: nothing to go on with)
+                self.carry.pop(sig, None)
+            return got
         if len(cands) <= 2:
             # A record or two in place of an end: each is looked at once,
             # as far as it gets (that says whether it ends, and where it
