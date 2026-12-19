@@ -2319,6 +2319,19 @@ probe_fault (int sig)
 	siglongjmp (probe_jmp, 1);
 }
 
+/* the runtime is about to end the process (a runtime error, a stop):
+   in a probe that is the trial's failure, as a fault is, and the process
+   stays.  Called by cob_stop_run and cob_hard_failure before anything
+   is taken down. */
+void
+cob_cobul_probe_fail (const int code)
+{
+	if (probing) {
+		probe_sig = code ? code : -1;
+		siglongjmp (probe_jmp, 1);
+	}
+}
+
 static const char *
 cmd_probe (const struct jv *cmd, struct sb *out)
 {
@@ -2426,9 +2439,15 @@ cmd_probe (const struct jv *cmd, struct sb *out)
 			}
 			probing = 0;
 			if (probe_sig) {
-				sb_printf (out, "{\"error\":\"signal %d in the "
-					   "probe\",\"signal\":%d}",
-					   (int)probe_sig, (int)probe_sig);
+				if (probe_sig < 0) {
+					sb_put (out, "{\"error\":\"the probe ends "
+						"the run (a runtime error)\","
+						"\"signal\":0}");
+				} else {
+					sb_printf (out, "{\"error\":\"signal %d in "
+						   "the probe\",\"signal\":%d}",
+						   (int)probe_sig, (int)probe_sig);
+				}
 				dec_parts.n = 0;
 				dec_nparts = 0;
 			} else {

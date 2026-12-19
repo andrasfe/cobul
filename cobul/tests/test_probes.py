@@ -239,3 +239,32 @@ def test_a_fault_in_a_probe_is_the_trials(tmp_path):
         s.run()
         out, _ = s.proc.communicate(timeout=30)
     assert out.decode().split() == ["ANOTHER", "SHELF"]
+
+
+def test_a_runtime_error_in_a_probe_is_the_trials(tmp_path):
+    """programs/PROBEFAULT.cbl with the runtime's own checks (-debug):
+    the subscript of a trial is refused by the runtime, which would end
+    the process.  In a probe it ends the trial: the copy goes on."""
+    exe = compile_prog(FORK_COBC, own_program("PROBEFAULT"), tmp_path,
+                       flags=FLAGS + ["-debug"])
+    table = json.loads((tmp_path / "PROBEFAULT.cobul.json").read_text())
+    dec = next(x for x in table["decisions"] if x["stmt"] == "IF")
+    with Controller() as ctl:
+        s = ctl.start([exe], cwd=tmp_path, stdin=subprocess.PIPE,
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        s.proc.stdin.write(b"000000002\n")
+        s.proc.stdin.flush()
+        s.stops(events=["boundary"], paras=["LOOK-PARA"])
+        st = s.cont()
+        assert st["event"]["to"]["para"] == "LOOK-PARA"
+        got = s.probe(dec["probe"], [
+            [{"name": "IN-SHELF", "value": "900000000"}],
+            [{"name": "IN-SHELF", "value": "3"}],
+            []], bases=dec["probe_saves"])
+        assert "error" in got[0], got[0]
+        assert last(got[1])["outcome"] is True
+        assert last(got[2])["outcome"] is False
+        s.stops(events=[])
+        s.run()
+        out, _ = s.proc.communicate(timeout=30)
+    assert out.decode().split() == ["ANOTHER", "SHELF"]

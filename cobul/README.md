@@ -530,7 +530,10 @@ put back, not all the program has: a program with large tables would
 otherwise be copied whole for every probe. A fault in a probe's code (a
 subscript that reaches outside its table with a trial's value) is that
 trial's: the reply has `{"error": "signal 11 in the probe", "signal": 11}`
-for it and the copy goes on (`programs/PROBEFAULT.cbl`). A trial in which a test on
+for it and the copy goes on (`programs/PROBEFAULT.cbl`). So is a runtime
+error that would end the process (a subscript the runtime's own checks
+refuse, with `-debug`): `{"error": "the probe ends the run (a runtime
+error)", "signal": 0}`. A trial in which a test on
 the way goes another way says that with those values the run would not come
 to the decision.
 

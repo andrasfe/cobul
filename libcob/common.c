@@ -3028,6 +3028,7 @@ call_exit_handlers_and_terminate (void)
 void
 cob_stop_run (const int status)
 {
+	cob_cobul_probe_fail (-1);	/* (in a probe: does not return) */
 	if (!cob_initialized) {
 		cob_hard_failure ();
 	}
@@ -3078,7 +3079,10 @@ handle_core_on_error ()
 void
 cob_hard_failure ()
 {
-	unsigned int core_on_error = handle_core_on_error ();
+	unsigned int core_on_error;
+
+	cob_cobul_probe_fail (-1);	/* (in a probe: does not return) */
+	core_on_error = handle_core_on_error ();
 	if (core_on_error != 4) {
 		if (core_on_error == 2 && cob_initialized) {
 			/* prevent unloading modules */
