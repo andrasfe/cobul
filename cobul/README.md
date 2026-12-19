@@ -499,6 +499,58 @@ to reason about it (`solve.py`, below). The compiled program is the same.
 - `attrs` has each field's type, digits, scale, flags and picture as the
   runtime has them in a `cob_field_attr`.
 
+### Probes: the code that leads to a decision (`-fcobul-probes`)
+
+With `-fcobul-decisions -fcobul-probes` the compiler also compiles, for each
+`IF` and `WHEN`, the code that leads to it once more, after the program's own
+code: its *probe*. A probe begins at the last place on the way where a copy of
+the program can be stopped: the start of the decision's paragraph, or the end
+of the last statement before it that does more than change data items (a
+`PERFORM`, a `READ`, a `CALL`, an `EVALUATE`; after a `GO TO` there is none).
+That end is an *anchor*: the program's code calls `cob_cobul_anchor` there,
+which does nothing unless the controller asked to stop at it. The probe has:
+
+- the statements on the way that change nothing but data items: `MOVE`, the
+  arithmetic statements, `INITIALIZE`, `STRING`, `UNSTRING`, `INSPECT`, `SET`,
+  and `IF`s made of them (a `DISPLAY` is left out);
+- the conditions of the `IF`s and `WHEN`s the decision is inside of, as tests
+  (and for a `WHEN`, the `WHEN`s before it, as tests that are false);
+- the decision.
+
+The runtime runs a probe in a copy stopped at its anchor (or where its
+paragraph begins): `{"cmd": "probe", "n": 3, "trials": [[{"name": "IN-QTY",
+"value": "46"}], ...]}`. For each trial it sets the items, calls the
+program's function with entry -30 so that it jumps to the probe, reports
+every decision the probe makes as a decision event would (`{"id",
+"outcome", "parts"}`), and puts every data item back as it was. A trial costs
+microseconds (a thousand in 5 ms for `programs/PROBECALC.cbl`), and the copy
+goes on afterwards as if nothing had been tried. A trial in which a test on
+the way goes another way says that with those values the run would not come
+to the decision.
+
+`PROG.cobul.json` gives each decision with a probe its number, its anchor
+(`-1`: the start of its paragraph) and the lines on the way
+(`"probe": 3, "anchor": 0, "probe_lines": [28, 29, 32]`), and lists the
+anchors (`"anchors": [{"n": 0, "line": 43, "para": 1}]`). `stops` takes
+`"anchors": [n, ...]` with the event type `"anchor"`.
+
+`witgen.py` compiles with probes. `direct.py` uses them where a decision
+compares a number worked out from inputs (`probed`): a copy of the run is
+stopped where the decision's probe begins, the time before the decision's
+evaluation it is after (the nth stop from which the probe, run as it is,
+comes to the decision), and each input that goes into the number is given
+many values there: every value, when the item has no more than 20,000; else
+steps and round numbers of every size either way, and between the nearest
+that takes the decision and the nearest that does not, values halving the
+gap. Those with which the decision goes the other way, and every test on
+the way goes as it went, are run whole. `programs/PROBEMOD.cbl` (a check
+digit worked out with a remainder, then an exact score): 4 of 4 outcomes, in
+11,000 trials and 3 whole runs (1 of 4 without probes). An item of text
+is given every value when it has one or two characters, else the values the
+program compares it with: `programs/PROBETAG.cbl` (a tag turned round and
+changed letter for letter): 2 of 2, in 9,025 trials and 2 whole runs (1 of 2
+without).
+
 ## Stage 5: CICS
 
 ```
@@ -1605,8 +1657,8 @@ Read against the compiler source, as M0 asks:
 
 ## How it is built
 
-- **`cobc/flag.def`**: the flags `-fcobul`, `-fcobul-decisions` and
-  `-fcobul-code`.
+- **`cobc/flag.def`**: the flags `-fcobul`, `-fcobul-decisions`,
+  `-fcobul-code` and `-fcobul-probes`.
 - **`cobc/typeck.c`**, **`cobc/tree.h`**: a tree that does a `MOVE` or an
   arithmetic statement keeps what the source said (`struct cobul_note`), for
   `-fcobul-code`.
@@ -1618,6 +1670,10 @@ Read against the compiler source, as M0 asks:
   calls. Each statement stores its line in `cobul_p.stmt`. Every call is
   guarded by `if (cobul_p.on)`, which the runtime leaves at 0 unless a
   `COBUL_` variable is set.
+  With `-fcobul-probes`, each decision's probe (`output_cobul_probes`,
+  planned by `cobul_probe_plan` before the program's code is generated so
+  that the anchors can be put in) and a function `PROG_cobul_probe` that
+  calls the program's function with entry -30.
 - **`libcob/cobul.c`**: the runtime: events, trace file, controller, values.
 - **`libcob/common.h`**: the structures and prototypes shared by the two.
 - **`libcob/common.c`**: one call, so that programs still running when the

@@ -75,6 +75,7 @@
 #define EV_EXTERNAL		0x08
 #define EV_PENDING		0x10	/* before an external operation */
 #define EV_DECISION		0x20
+#define EV_ANCHOR		0x40	/* a probe's anchor (-fcobul-probes) */
 
 /* what kind of external operation a pending stop is about */
 #define PEND_NONE		0
@@ -247,6 +248,11 @@ static struct {
 	NULL, 0, 0, 0, NULL, 0, -1, 0, 0, 0, 0,
 	EV_PROG_ENTER | EV_BOUNDARY | EV_PROG_EXIT, NULL, 0, 0, NULL,
 	NULL, 0, 0 };
+
+/* "stops" anchors: the anchors that are stops (none: all, when
+   "anchor" is one of the events) */
+static int		*stop_anchors = NULL;
+static int		nstop_anchors = 0;
 
 /* The tape: the results of external operations, one a line, taken in
    order (COBUL_TAPE) and written as they happen (COBUL_TAPE_OUT). */
@@ -1851,6 +1857,8 @@ event_mask (const struct jv *ev)
 			mask |= EV_PENDING;
 		} else if (!strcmp (s, "decision")) {
 			mask |= EV_DECISION;
+		} else if (!strcmp (s, "anchor")) {
+			mask |= EV_ANCHOR;
 		} else {
 			return -1;
 		}
@@ -1905,6 +1913,25 @@ cmd_stops (const struct jv *cmd)
 	}
 	if (op) {
 		g.open_performs = op->t == J_BOOL && op->b;
+	}
+	if (j_get (cmd, "anchors")) {
+		const struct jv	*an = j_get (cmd, "anchors");
+
+		if (an->t != J_ARR && an->t != J_NULL) {
+			return "anchors must be a list of anchor numbers";
+		}
+		free (stop_anchors);
+		stop_anchors = NULL;
+		nstop_anchors = 0;
+		if (an->t == J_ARR && an->n) {
+			stop_anchors = xmalloc (sizeof (int) * (size_t)an->n);
+			for (i = 0; i < an->n; i++) {
+				if (an->items[i]->t == J_NUM) {
+					stop_anchors[nstop_anchors++] =
+						(int)atol (an->items[i]->s);
+				}
+			}
+		}
 	}
 	if (j_get (cmd, "args")) {
 		/* argument values longer than this many bytes are left out
@@ -2252,6 +2279,131 @@ set_field (const struct jv *name, const struct jv *value, const char *hex,
 		return set_by_value (&f, value->s, value->len);
 	}
 	return "set needs a value (a string) or hex";
+}
+
+
+/* the parts of the condition being evaluated (cob_cobul_part) */
+static struct sb	dec_parts = { NULL, 0, 0 };
+static int		dec_nparts = 0;
+/* a probe is running (cmd_probe): its decisions go here, not out */
+static int		probing = 0;
+static int		probe_brief = 0;	/* outcomes only, no parts */
+static struct sb	probe_out = { NULL, 0, 0 };
+static int		probe_nout = 0;
+
+static const char	*set_field (const struct jv *, const struct jv *,
+				    const char *, const struct jv *,
+				    const char *, const int);
+
+/* {"cmd":"probe","n":K,"trials":[[SET, ...], ...]}: probe K of the
+   program the copy is stopped in (-fcobul-probes), once for each trial:
+   the data items are given the trial's values (SET as for "set": name
+   or id, value or hex, subs), the probe runs (the statements of a
+   paragraph that lead to a decision, and the decision), and the items
+   are put back as they were.  The reply has, for each trial, the
+   decisions the probe made, as in a decision event: {"id","outcome",
+   "parts"} ("brief": true: without the parts), or the error of a SET. */
+static const char *
+cmd_probe (const struct jv *cmd, struct sb *out)
+{
+	const struct act	*a = top_act ();
+	const struct jv		*n = j_get (cmd, "n");
+	const struct jv		*trials = j_get (cmd, "trials");
+	cob_cobul_prog		*p;
+	unsigned char		**save;
+	cob_global		*glob = cob_get_global_ptr ();
+	int			i, t;
+
+	if (!a) {
+		return "no program is running";
+	}
+	p = a->p;
+	if (!p->call) {
+		return "the program was not compiled with -fcobul-probes";
+	}
+	if (!n || n->t != J_NUM || atol (n->s) < 0) {
+		return "n must be the number of a probe";
+	}
+	if (!trials || trials->t != J_ARR) {
+		return "trials must be a list of lists of values";
+	}
+	save = cob_malloc (sizeof (unsigned char *) * (size_t)(p->nbases + 1));
+	for (i = 0; i < p->nbases; i++) {
+		unsigned char	*addr = base_addr (p, i);
+
+		if (addr && p->bases[i].size > 0) {
+			save[i] = cob_malloc ((size_t)p->bases[i].size);
+			memcpy (save[i], addr, (size_t)p->bases[i].size);
+		} else {
+			save[i] = NULL;
+		}
+	}
+	probe_brief = j_bool (cmd, "brief");
+	sb_put (out, ",\"results\":[");
+	for (t = 0; t < trials->n; t++) {
+		const struct jv		*sets = trials->items[t];
+		const char		*err = NULL;
+		const unsigned int	stmt = p->stmt;
+		const int		ec = glob ? glob->cob_exception_code : 0;
+
+		if (t) {
+			sb_putc (out, ',');
+		}
+		if (!sets || sets->t != J_ARR) {
+			err = "a trial must be a list of values";
+		}
+		for (i = 0; !err && i < sets->n; i++) {
+			const struct jv	*x = sets->items[i];
+			const struct jv	*name = j_get (x, "name");
+
+			if (!name) {
+				name = j_get (x, "id");
+			}
+			err = set_field (name, j_get (x, "value"),
+					 j_str (x, "hex"), j_get (x, "subs"),
+					 j_str (x, "prog"), 0);
+		}
+		if (err) {
+			sb_put (out, "{\"error\":");
+			sb_json_str (out, err);
+			sb_putc (out, '}');
+		} else {
+			probe_out.n = 0;
+			if (probe_out.s) {
+				probe_out.s[0] = 0;
+			}
+			probe_nout = 0;
+			dec_parts.n = 0;
+			dec_nparts = 0;
+			probing = 1;
+			p->probe = (int)atol (n->s);
+			(void)p->call (-30);
+			probing = 0;
+			sb_put (out, "{\"decisions\":[");
+			if (probe_nout) {
+				sb_put (out, probe_out.s);
+			}
+			sb_put (out, "]}");
+		}
+		/* everything as it was */
+		for (i = 0; i < p->nbases; i++) {
+			unsigned char	*addr = base_addr (p, i);
+
+			if (addr && save[i]) {
+				memcpy (addr, save[i], (size_t)p->bases[i].size);
+			}
+		}
+		p->stmt = stmt;
+		if (glob) {
+			glob->cob_exception_code = ec;
+		}
+	}
+	sb_putc (out, ']');
+	for (i = 0; i < p->nbases; i++) {
+		cob_free (save[i]);
+	}
+	cob_free (save);
+	return NULL;
 }
 
 static const char *
@@ -3184,6 +3336,8 @@ commands:
 			err = cmd_get (cmd, &b);
 		} else if (!strcmp (name, "set")) {
 			err = cmd_set (cmd);
+		} else if (!strcmp (name, "probe")) {
+			err = cmd_probe (cmd, &b);
 		} else if (!strcmp (name, "changes")) {
 			int count = 0;
 			sb_put (&b, ",\"fields\":[");
@@ -4899,8 +5053,7 @@ cob_cobul_call_post (cob_cobul_prog *p, const int failed)
 /* ---------------------------------------------------------------- */
 
 /* the parts of the condition being evaluated, as JSON */
-static struct sb	dec_parts = { NULL, 0, 0 };
-static int		dec_nparts = 0;
+/* (dec_parts, dec_nparts: see cmd_probe) */
 
 static const char *
 part_op_name (const char *op)
@@ -5039,6 +5192,26 @@ cob_cobul_decision (cob_cobul_prog *p, const int id, const unsigned int stmt,
 	if (!p->on || g.dead) {
 		return outcome;
 	}
+	if (probing) {
+		/* (no event: the probe's reply has it) */
+		if (probe_nout++) {
+			sb_putc (&probe_out, ',');
+		}
+		sb_printf (&probe_out, "{\"id\":%d,\"outcome\":%s", id,
+			   outcome ? "true" : "false");
+		if (dec_nparts && !probe_brief) {
+			sb_put (&probe_out, ",\"parts\":[");
+			sb_put (&probe_out, dec_parts.s);
+			sb_putc (&probe_out, ']');
+		}
+		sb_putc (&probe_out, '}');
+		dec_parts.n = 0;
+		if (dec_parts.s) {
+			dec_parts.s[0] = 0;
+		}
+		dec_nparts = 0;
+		return outcome;
+	}
 	a = find_act (p);
 	if (!a) {
 		dec_parts.n = 0;
@@ -5081,6 +5254,39 @@ cob_cobul_decision (cob_cobul_prog *p, const int id, const unsigned int stmt,
 	ev_emit (&b, EV_DECISION, K_NONE, NULL, (int)(a - acts) + 1, a->depth);
 	sb_free (&b);
 	return outcome;
+}
+
+/* The end of a statement after which a probe begins (-fcobul-probes).
+   An event, and so a stop, only when the controller asked for anchors
+   (stops: events "anchor", anchors [n, ...]): otherwise nothing. */
+void
+cob_cobul_anchor (cob_cobul_prog *p, const int n)
+{
+	struct act	*a;
+	struct sb	b = { NULL, 0, 0 };
+	int		i;
+
+	if (!p->on || g.dead || probing || g.fd < 0
+	 || !(g.stop_mask & EV_ANCHOR)) {
+		return;
+	}
+	if (nstop_anchors) {
+		for (i = 0; i < nstop_anchors && stop_anchors[i] != n; i++) {
+			;
+		}
+		if (i == nstop_anchors) {
+			return;
+		}
+	}
+	a = find_act (p);
+	if (!a) {
+		return;
+	}
+	ev_begin (&b, "anchor", p);
+	sb_printf (&b, ",\"anchor\":%d", n);
+	ev_loc (&b, "at", p, a->cur_para, p->stmt);
+	ev_emit (&b, EV_ANCHOR, K_NONE, NULL, (int)(a - acts) + 1, a->depth);
+	sb_free (&b);
 }
 
 /* Makes the functions of the runtime (cob_move, cob_cmp, the intrinsic

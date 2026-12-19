@@ -128,20 +128,36 @@ class Session:
         or - for an 88-level name - value=True."""
         self.cmd("set", name=field, value=value, hex=hex, prog=prog)
 
+    def probe(self, n: int, trials: list[list[dict]],
+              brief: bool = False) -> list[dict]:
+        """Probe n of the program the copy is stopped in (compiled with
+        -fcobul-probes): the statements of a paragraph that lead to a
+        decision, and the decision, run once for each trial with the
+        trial's values set first (each as for set(): {"name": ..,
+        "value": ..} or {"name": .., "hex": ..}); the data items are put
+        back after each.  Returns, for each trial, {"decisions": [{"id",
+        "outcome", "parts"}, ...]} or {"error": ...}; brief: without the
+        parts."""
+        return self.cmd("probe", n=n, trials=trials,
+                        brief=True if brief else None)["results"]
+
     # ---- running
 
     def stops(self, events: list[str] | None = None,
               paras: list[str] | None = None,
               open_performs: bool | None = None,
               collect: list[str] | None = None,
-              quiet: dict | None = None, args: int | None = None) -> None:
+              quiet: dict | None = None, args: int | None = None,
+              anchors: list[int] | None = None) -> None:
         """Choose where to stop: event types and paragraph patterns.
         collect: event types kept and delivered with the next stop.
         quiet: {program: [decision ids]} reported without their parts.
-        args: argument values longer than this are left out of events."""
+        args: argument values longer than this are left out of events.
+        anchors: with the event type "anchor", the anchors that are
+        stops (-fcobul-probes; [] or None: all)."""
         self.cmd("stops", events=events, paras=paras,
                  open_performs=open_performs, collect=collect, quiet=quiet,
-                 args=args)
+                 args=args, anchors=anchors)
 
     def answers(self, results: list[dict] | None = None, *,
                 calls: str | None = None, otherwise: dict | None = None,

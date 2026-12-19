@@ -163,6 +163,11 @@ CB_FLAG (cb_flag_cobul_code, 1, "cobul-code",
 	_("  -fcobul-code          with -fcobul-decisions: also write what each\n"
 	  "                        statement does to <program>.cobul.code.json"))
 
+CB_FLAG (cb_flag_cobul_probes, 1, "cobul-probes",
+	_("  -fcobul-probes        with -fcobul-decisions: also compile, for each\n"
+	  "                        decision, the statements of its paragraph that\n"
+	  "                        lead to it, for the runtime to try values on"))
+
 CB_FLAG (cb_flag_source_location, 1, "source-location",
 	_("  -fsource-location     generate source location code\n"
 	  "                        * turned on by --debug/-ftraceall/-fec/-fdump"))

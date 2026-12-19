@@ -33,6 +33,7 @@ import itertools
 import math
 import json
 import os
+import socket
 import time
 from pathlib import Path
 
@@ -56,6 +57,7 @@ UNSTICK_TRIES = 16  # changes tried for the loop of one such run
 PARTIAL = 20000     # events of such a run looked at
 PARTIAL_FINE = 6000 # ... more, when it is looked at decision by decision
 SOON = 8000         # events a change for such a run gets past the loop
+PROBE_ALL = 20000   # an item with no more values than this: all are probed
 LATER_DEEP = 40     # records put in place of a file's end for one such run
 LATER_TRIES = 16    # records tried in one place, changes tried for one of them
 LATER_RUNS = 1000   # runs made for that, for one such run
@@ -1116,6 +1118,12 @@ class Direct:
         self.unstuck = 0            # runs that did not end and were looked at
         self.stuck_seen = {}        # (witness, loop tests) -> what ended it
         self.notes = None           # diagnose(): what unstick() did
+        # decision -> its probe (-fcobul-probes), as the table has it
+        self.probe_of = {x["id"]: x for x in self.t.decisions
+                         if x.get("probe") is not None}
+        self.probed_seen = set()
+        self.probe_misses = {}      # (decision, input) -> probes with no hit
+        self.probed_all = set()     # (decision, input) given every value
         self.later_left = 0         # runs left for the later end of one run
         self.soon = None            # events a change for a run that does not end gets
         self.stuck_how = {}         # (loop tests, decision) -> the change that ended one
@@ -3223,6 +3231,219 @@ class Direct:
             return None
         return None
 
+    def number_inputs(self, node, at, part):
+        """The inputs that go into what a part of a decision compares,
+        as the code says (the items that feed it, and where the run had
+        those from)"""
+        st = self.static
+        names = [part.get("left_field"), part.get("right_field")]
+        fids = [loc[0]["id"] for loc in (self.locate(x) for x in names if x)
+                if loc]
+        inputs = []
+        for _, fid in st.feeders(fids):
+            f = self.t.fields[fid]
+            if self.t.dims(f):
+                continue
+            parts = self.t.elementary(fid) if f["type"] == "group" else [f]
+            for x in parts:
+                if self.t.dims(x):
+                    continue
+                # (and the times before the last it was filled: in a
+                # loop that adds up what it reads, the last turn may be
+                # the one that ended it and added nothing)
+                for src in self.sources(x["name"], node, at)[:3]:
+                    if src not in inputs:
+                        inputs.append(src)
+        return inputs
+
+    @staticmethod
+    def numbers_to_probe(v, f):
+        """Numbers to try for an item that holds v: steps of every size
+        either way, round numbers of every size, the ends"""
+        scale = max(int(f.get("scale") or 0), 0)
+        unit = 10.0 ** -scale
+        whole = max(int(f.get("digits") or f["size"]) - scale, 1)
+        top = 10 ** whole - unit
+        out = {0.0, top, v}
+        for k in range(-scale, whole):
+            for m in (1, 2, 3, 5, 7, 9):
+                x = m * 10.0 ** k
+                out |= {x, v + x, v - x}
+        out = {round(x, scale) for x in out
+               if (x >= 0 or f.get("signed")) and abs(x) <= top}
+        return sorted(out, key=lambda x: (abs(x - v), x))
+
+    @staticmethod
+    def all_numbers(v, f):
+        """Every value an item can have, when there are few enough to try
+        them all (a check digit is no slope); else none"""
+        scale = max(int(f.get("scale") or 0), 0)
+        whole = max(int(f.get("digits") or f["size"]) - scale, 1)
+        n = 10 ** (whole + scale)
+        if n > PROBE_ALL:
+            return []
+        unit = 10.0 ** -scale
+        out = [round(i * unit, scale) for i in range(n)]
+        if f.get("signed"):
+            out += [-x for x in out if x]
+        return sorted(out, key=lambda x: (abs(x - v), x))
+
+    def probed(self, node, at, why):
+        """The decision's probe (-fcobul-probes): the code that leads to
+        it from where a copy of the run can be stopped, compiled again,
+        that the runtime runs with values of its own in such a copy and
+        then puts everything back.  Each input that goes into what the
+        decision compares is given many values there (a ladder of steps
+        and round numbers, and between the two nearest that differ, the
+        values in between, halving), all without running the program;
+        those with which the decision goes the other way, and every test
+        on the way to it goes as it went, are then run whole."""
+        g = self.g
+        d, o = node.trail[at]
+        want = (d, not o)
+        info = self.probe_of.get(d)
+        if info is None or (node.wit.key(), at) in self.probed_seen \
+                or self.left <= 0 or time.time() >= g.deadline:
+            return None
+        self.probed_seen.add((node.wit.key(), at))
+        inputs, compared = [], set()
+        for part in node.events[at].get("parts", []):
+            for side in ("left", "right"):
+                if isinstance(part.get(side), str):
+                    compared.add(part[side])
+            for src in self.number_inputs(node, at, part):
+                # (an input that was tried for this decision twice to no
+                # avail is not tried again)
+                if src not in inputs and self.probe_misses.get(
+                        (d, src.f["name"]), 0) < 2:
+                    inputs.append(src)
+        if not inputs:
+            return None
+        nth = sum(1 for x, _ in node.trail[:at + 1] if x == d)
+        c = g.probe_copy(node.wit, d, nth)
+        self.stats["probe_copies"] = self.stats.get("probe_copies", 0) + 1
+        if c is None:
+            return None
+        cands = []
+        try:
+            n = info["probe"]
+            base = c.probe(n, [[]], brief=True)[0].get("decisions", [])
+            way = [(x["id"], x["outcome"]) for x in base if x["id"] != d]
+
+            def judge(rs):
+                """for each trial: True (it goes the other way and the
+                way is the same), False, or None (the way is not)"""
+                out = []
+                for r in rs:
+                    ds = r.get("decisions") or []
+                    if [(x["id"], x["outcome"]) for x in ds
+                            if x["id"] != d] != way:
+                        out.append(None)
+                        continue
+                    got = next((x["outcome"] for x in ds if x["id"] == d),
+                               None)
+                    out.append(None if got is None else got != o)
+                return out
+            for src in inputs[:16]:
+                f = src.f
+                if f.get("type") != "numeric":
+                    cands += self.probed_text(c, n, judge, node, src, compared, d)
+                    continue
+                v = self.number_in(node.wit, src)
+                if v is None:
+                    continue
+                scale = max(int(f.get("scale") or 0), 0)
+                unit = 10.0 ** -scale
+
+                def trial(x):
+                    return [{"name": f["name"], "value": f"{x:.{scale}f}"}]
+                xs = self.numbers_to_probe(v, f)
+                rs = judge(c.probe(n, [trial(x) for x in xs], brief=True))
+                hits = [x for x, r in zip(xs, rs) if r]
+                if not hits and (d, f["name"]) not in self.probed_all:
+                    # (then every value, once for a decision and input)
+                    self.probed_all.add((d, f["name"]))
+                    more = [x for x in self.all_numbers(v, f)
+                            if x not in set(xs)]
+                    if more:
+                        rs2 = judge(c.probe(n, [trial(x) for x in more],
+                                            brief=True))
+                        xs, rs = xs + more, rs + rs2
+                        hits = [x for x, r in zip(xs, rs) if r]
+                self.stats["probe_trials"] = \
+                    self.stats.get("probe_trials", 0) + len(xs)
+                if not hits:
+                    key = (d, f["name"])
+                    self.probe_misses[key] = self.probe_misses.get(key, 0) + 1
+                    continue
+                # the nearest: between the nearest hit and the nearest
+                # value that is no hit on the same side, halving
+                best = hits[0]
+                side = [x for x, r in zip(xs, rs) if r is False
+                        and (x - v) * (best - v) >= 0
+                        and abs(x - v) < abs(best - v)]
+                lo = max(side, key=lambda x: abs(x - v)) if side else v
+                hi = best
+                for _ in range(40):
+                    if abs(hi - lo) <= unit:
+                        break
+                    mid = round((lo + hi) / 2, scale)
+                    if mid in (lo, hi):
+                        break
+                    r = judge(c.probe(n, [trial(mid)], brief=True))[0]
+                    if r:
+                        hi = mid
+                    else:
+                        lo = mid
+                for x in dict.fromkeys([hi, best, *hits[:2]]):
+                    w2 = self.with_number(node.wit, src, x)
+                    if w2 is not None:
+                        cands.append((w2, f"{f['name']} = {x:g} (probe)"))
+        except (CobulError, OSError, socket.timeout):
+            pass
+        finally:
+            g.shut(c)
+        if not cands:
+            return None
+        self.stats["probe_cands"] = self.stats.get("probe_cands", 0) + len(cands)
+        hit = self.many(cands, want, why)
+        if hit is not None:
+            self.stats["probe_hits"] = self.stats.get("probe_hits", 0) + 1
+        return hit
+
+    def probed_text(self, c, n, judge, node, src, compared, d):
+        """probed() for an item of text: every value of a code of one or
+        two characters, else the values the program compares it with
+        anywhere and those the decision compares"""
+        f = src.f
+        size = f["size"]
+        if size <= 2:
+            chars = [chr(x) for x in range(32, 127)]
+            xs = chars if size == 1 else [a + b for a in chars for b in chars]
+        else:
+            base = f["name"].partition("(")[0]
+            xs = list(dict.fromkeys(
+                [*self.known.get(base, ()), *sorted(compared),
+                 *self.shaped.get(size, ())]))
+            xs = [x for x in xs if isinstance(x, str) and len(x) <= size]
+        if not xs:
+            return []
+        if size <= 2 and (d, f["name"]) in self.probed_all:
+            return []
+        if size <= 2:
+            self.probed_all.add((d, f["name"]))
+        rs = judge(c.probe(n, [[{"name": f["name"], "value": x}] for x in xs],
+                           brief=True))
+        self.stats["probe_trials"] = self.stats.get("probe_trials", 0) + len(xs)
+        out = []
+        for x in [x for x, r in zip(xs, rs) if r][:3]:
+            data = self.encode(f, x)
+            if data is None:
+                data = x.encode("latin-1", "replace").ljust(size)
+            out.append((self.with_bytes(node.wit, src, data),
+                        f"{f['name']} = {x!r} (probe)"))
+        return out
+
     def numeric(self, node, at, why):
         """The decision compares a number that is worked out.  The code
         says which inputs go into it: each is moved, a step at first and
@@ -3588,7 +3809,7 @@ class Direct:
                 self.stats["steps"] += 1
                 yield from itertools.islice(self.achieve(
                     n2, goal, {*pinned, item}, depth - 1, why, at=k), 2)
-            n2 = self.numeric(node, at, why)
+            n2 = self.probed(node, at, why) or self.numeric(node, at, why)
             if n2 is not None and took(n2.trail):
                 yield n2
 

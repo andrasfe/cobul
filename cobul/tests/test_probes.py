@@ -1,0 +1,178 @@
+"""Probes (-fcobul-probes): for each decision, the statements of its
+paragraph that lead to it are compiled again, after the program's own
+code, and the runtime runs them with values of its own in a copy that
+stopped where the paragraph begins (the "probe" command), then puts the
+data items back.  programs/PROBECALC.cbl works a price out from what
+was read, in steps, and tests it."""
+import json
+import subprocess
+
+import pytest
+
+from cobulctl import Controller
+from common import FORK_COBC, compile_prog, own_program
+
+FLAGS = ["-fcobul", "-fcobul-decisions", "-fcobul-probes"]
+
+
+@pytest.fixture(scope="module")
+def calc(tmp_path_factory):
+    d = tmp_path_factory.mktemp("probecalc")
+    exe = compile_prog(FORK_COBC, own_program("PROBECALC"), d, flags=FLAGS)
+    table = json.loads((d / "PROBECALC.cobul.json").read_text())
+    return exe, d, table
+
+
+def stopped_in_work_para(ctl, exe, d, record=b"00100000050100XXAB\n"):
+    s = ctl.start([exe], cwd=d, stdin=subprocess.PIPE,
+                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    s.proc.stdin.write(record)
+    s.proc.stdin.flush()
+    s.stops(events=["boundary"], paras=["WORK-PARA"])
+    st = s.cont()
+    assert st["event"]["to"]["para"] == "WORK-PARA"
+    return s
+
+
+def last(result):
+    return result["decisions"][-1]
+
+
+def test_the_decisions_of_a_paragraph_get_probes(calc):
+    _, _, table = calc
+    by_line = {d["line"]: d for d in table["decisions"]}
+    # the IF after the steps, the IF in its ELSE, the WHEN of the EVALUATE
+    for line in (36, 39, 44):
+        assert "probe" in by_line[line], by_line[line]
+        assert by_line[line]["anchor"] == -1    # from the paragraph's start
+    # what leads to the first IF, in order (the DISPLAY is left out of
+    # the code, not of the list)
+    assert by_line[36]["probe_lines"] == [28, 29, 32, 33, 34, 35]
+    # the IF in the ELSE: the IF around it is a test on the way
+    assert by_line[39]["probe_lines"] == [28, 29, 32, 33, 34, 35, 36]
+    # after the EVALUATE (it does more than change items) the way begins
+    # again: at the anchor after it
+    anchor = by_line[49]["anchor"]
+    assert anchor >= 0 and by_line[49]["probe_lines"] == []
+    assert table["anchors"][anchor]["line"] == 43
+
+
+def test_a_probe_works_the_value_out_as_the_program_does(calc):
+    exe, d, table = calc
+    probe = next(x["probe"] for x in table["decisions"] if x["line"] == 36)
+    with Controller() as ctl:
+        s = stopped_in_work_para(ctl, exe, d)
+        got = s.probe(probe, [
+            [],
+            [{"name": "IN-PRICE", "value": "5000.00"},
+             {"name": "IN-QTY", "value": "50"},
+             {"name": "IN-CODE", "value": "XXZZ"}],
+            [{"name": "IN-PRICE", "value": "5000.00"},
+             {"name": "IN-QTY", "value": "50"},
+             {"name": "IN-CODE", "value": "XXZY"}]])
+        # 100.00 x 5 less a tenth: 450.00
+        assert last(got[0])["outcome"] is False
+        assert last(got[0])["parts"][0]["left"] == "450.00"
+        assert last(got[1])["outcome"] is True
+        assert last(got[1])["parts"][0]["left"] == "225000.00"
+        assert last(got[2])["outcome"] is False
+        assert last(got[2])["parts"][1]["left"] == "ZY"
+        # the smallest quantity that takes it, out of a thousand tries
+        tries = s.probe(probe, [[{"name": "IN-QTY", "value": str(q)},
+                                 {"name": "IN-PRICE", "value": "3000.00"},
+                                 {"name": "IN-CODE", "value": "AAZZ"}]
+                                for q in range(1000)])
+        assert next(q for q, r in enumerate(tries) if last(r)["outcome"]) == 46
+        s.stops(events=[])
+        s.run()
+        out, _ = s.proc.communicate(timeout=30)
+    # the program goes on as if nothing had been tried
+    assert out.decode().split() == ["NET", "00000045000+", "SMALL"]
+
+
+def test_a_probe_puts_everything_back(calc):
+    exe, d, table = calc
+    probe = next(x["probe"] for x in table["decisions"] if x["line"] == 39)
+    with Controller() as ctl:
+        s = stopped_in_work_para(ctl, exe, d)
+        before = s.get("WS-COUNT", "WS-GROSS", "IN-QTY", raw=True)
+        got = s.probe(probe, [[{"name": "WS-COUNT", "value": "5"}], []])
+        # ADD 1 TO WS-COUNT is on the way: 6, then 1
+        assert last(got[0])["parts"][0]["left"] == "6"
+        assert last(got[1])["parts"][0]["left"] == "1"
+        assert s.get("WS-COUNT", "WS-GROSS", "IN-QTY", raw=True) == before
+        s.stops(events=[])
+        s.run()
+        s.proc.communicate(timeout=30)
+
+
+def test_a_bad_value_is_said_for_its_trial(calc):
+    exe, d, table = calc
+    with Controller() as ctl:
+        s = stopped_in_work_para(ctl, exe, d)
+        got = s.probe(0, [[{"name": "NO-SUCH-ITEM", "value": "1"}], []])
+        assert "error" in got[0]
+        assert got[1]["decisions"]
+        s.stops(events=[])
+        s.run()
+        s.proc.communicate(timeout=30)
+
+
+def test_a_probe_tells_whether_the_run_still_comes_to_the_decision(calc):
+    """The IF in the ELSE: its probe has the IF around it as a test, so a
+    trial says whether the run would still come to it."""
+    exe, d, table = calc
+    probe = next(x["probe"] for x in table["decisions"] if x["line"] == 39)
+    outer = next(x["id"] for x in table["decisions"] if x["line"] == 36)
+    inner = next(x["id"] for x in table["decisions"] if x["line"] == 39)
+    with Controller() as ctl:
+        s = stopped_in_work_para(ctl, exe, d)
+        got = s.probe(probe, [
+            [],
+            [{"name": "IN-PRICE", "value": "5000.00"},
+             {"name": "IN-QTY", "value": "50"},
+             {"name": "IN-CODE", "value": "XXZZ"}]])
+        ids = [[x["id"] for x in r["decisions"]] for r in got]
+        assert outer in ids[0] and inner in ids[0]
+        # the outer IF goes the other way: the inner one is not come to
+        assert outer in ids[1] and inner not in ids[1]
+        s.stops(events=[])
+        s.run()
+        s.proc.communicate(timeout=30)
+
+
+def test_a_probe_from_an_anchor(calc):
+    """After the EVALUATE the way begins again: a copy is stopped at the
+    anchor after it (a stop only when asked for), and the probe of the
+    last IF runs from there."""
+    exe, d, table = calc
+    dec = next(x for x in table["decisions"] if x["line"] == 49)
+    with Controller() as ctl:
+        s = ctl.start([exe], cwd=d, stdin=subprocess.PIPE,
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        s.proc.stdin.write(b"00100000050100XXAB\n")
+        s.proc.stdin.flush()
+        s.stops(events=["anchor"], anchors=[dec["anchor"]])
+        st = s.cont()
+        assert st["event"]["ev"] == "anchor"
+        assert st["event"]["anchor"] == dec["anchor"]
+        got = s.probe(dec["probe"], [[], [{"name": "IN-QTY", "value": "7"}]])
+        assert [last(r)["outcome"] for r in got] == [False, True]
+        s.stops(events=[])
+        s.run()
+        out, _ = s.proc.communicate(timeout=30)
+    assert out.decode().split() == ["NET", "00000045000+", "SMALL"]
+
+
+def test_no_anchor_is_a_stop_unless_asked(calc, tmp_path):
+    """A run that asks for no anchors has the same events as before."""
+    exe, d, _ = calc
+    with Controller() as ctl:
+        s = ctl.start([exe], cwd=d, stdin=subprocess.PIPE,
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        s.proc.stdin.write(b"00100000050100XXAB\n")
+        s.proc.stdin.flush()
+        s.stops(events=["boundary", "decision"])
+        events = s.run()
+        s.proc.communicate(timeout=30)
+    assert not [e for e in events if e["ev"] == "anchor"]

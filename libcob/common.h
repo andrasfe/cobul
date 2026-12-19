@@ -1881,6 +1881,10 @@ typedef struct __cob_cobul_prog {
 	int			nusing;
 	int			return_code;	/* field index of RETURN-CODE, -1 */
 	void			*rt;		/* runtime private */
+	/* -fcobul-probes: the program's function, called with entry -30
+	   to run probe number `probe` (set by the runtime) */
+	int			(*call) (const int);
+	int			probe;
 } cob_cobul_prog;
 
 /* How a program ends */
@@ -1901,6 +1905,7 @@ typedef struct __cob_cobul_prog {
 #define COB_COBUL_OP_READ_NEXT	7	/* a READ for the next record */
 
 COB_EXPIMP void	cob_cobul_register	(cob_cobul_prog *);
+COB_EXPIMP void	cob_cobul_anchor	(cob_cobul_prog *, const int);
 COB_EXPIMP void	cob_cobul_enter		(cob_cobul_prog *, const int);
 COB_EXPIMP void	cob_cobul_exit		(cob_cobul_prog *, const int);
 COB_EXPIMP void	cob_cobul_how		(cob_cobul_prog *, const int);

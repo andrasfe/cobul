@@ -845,12 +845,20 @@ struct cobul_dec {
 	unsigned int	ref;
 	const char	*kind;
 	int		para;	/* the paragraph it is generated in, -1: none */
+	int		probe;	/* its probe (-fcobul-probes), -1: none */
+	int		spec;	/* the plan of its probe (cobul_pspecs) */
 };
 static struct cobul_dec		*cobul_decs = NULL;
 static int			cobul_ndecs = 0;
 static int			cobul_decs_alloc = 0;
 /* the paragraph whose code is being generated */
 static int			cobul_cur_para = -1;
+/* the code of a probe is being generated: decisions keep their numbers */
+static int			cobul_probing = 0;
+static int			cobul_nprobes = 0;
+static int			cobul_nanchors;
+/* the name of the function of the program being generated */
+static char			cobul_func[COB_MINI_BUFF];
 
 static int
 cobul_add_decision (const unsigned int ref, const char *kind)
@@ -863,6 +871,8 @@ cobul_add_decision (const unsigned int ref, const char *kind)
 	cobul_decs[cobul_ndecs].ref = ref;
 	cobul_decs[cobul_ndecs].kind = kind;
 	cobul_decs[cobul_ndecs].para = cobul_cur_para;
+	cobul_decs[cobul_ndecs].probe = -1;
+	cobul_decs[cobul_ndecs].spec = -1;
 	return cobul_ndecs++;
 }
 
@@ -874,7 +884,7 @@ static void	output_cobul_before_funcall (const struct cb_funcall *);
 static void
 cobul_number (cb_tree x, const cb_tree cond)
 {
-	if (cb_flag_cobul && cb_flag_cobul_decisions
+	if (cb_flag_cobul && cb_flag_cobul_decisions && !cobul_probing
 	 && CB_TREE_TAG (cond) != CB_TAG_CONST) {
 		x->cobul_id = cobul_ndecs;
 	}
@@ -9231,8 +9241,28 @@ output_assign (const struct cb_assign *ap)
 #endif	/* Nonaligned */
 }
 
+static void	output_stmt_ (cb_tree);
+static int	cobul_anchor_of (cb_tree);
+
+/* a statement; with -fcobul-probes, and an anchor after it, the call
+   that lets the runtime stop a copy there */
 static void
 output_stmt (cb_tree x)
+{
+	output_stmt_ (x);
+	if (cobul_nanchors && !cobul_probing && x
+	 && CB_TREE_TAG (x) == CB_TAG_STATEMENT) {
+		const int a = cobul_anchor_of (x);
+
+		if (a >= 0) {
+			output_line ("if (cobul_p.on) cob_cobul_anchor (&cobul_p, %d);",
+				     a);
+		}
+	}
+}
+
+static void
+output_stmt_ (cb_tree x)
 {
 	stack_id = 0;
 
@@ -9260,6 +9290,13 @@ output_stmt (cb_tree x)
 		cb_source_file = x->source_file;
 		cb_source_line = -x->source_line;
 		/* cb_source_column = x->source_column; */
+	}
+
+	/* a probe shows nothing (see output_cobul_probes) */
+	if (cobul_probing && CB_TREE_TAG (x) == CB_TAG_STATEMENT
+	 && (CB_STATEMENT (x)->statement == STMT_DISPLAY
+	  || CB_STATEMENT (x)->statement == STMT_EXHIBIT)) {
+		return;
 	}
 
 	switch (CB_TREE_TAG (x)) {
@@ -11852,6 +11889,7 @@ output_decision_cond (cb_tree cond, const int save_flag, cb_tree where,
 		      const char *kind)
 {
 	unsigned int	ref;
+	int		id;
 
 	if (!cb_flag_cobul || !cb_flag_cobul_decisions
 	 || CB_TREE_TAG (cond) == CB_TAG_CONST) {
@@ -11859,8 +11897,23 @@ output_decision_cond (cb_tree cond, const int save_flag, cb_tree where,
 		return;
 	}
 	ref = where && where->source_line ? cobul_ref (where) : cobul_stmt_ref ();
+	if (cobul_probing) {
+		/* the code of a probe: the decision as numbered before */
+		if (!where || !where->cobul_id) {
+			output_cond (cond, save_flag);
+			return;
+		}
+		id = where->cobul_id - 1;
+		ref = cobul_decs[id].ref;
+	} else {
+		id = cobul_add_decision (ref, kind);
+		/* (the condition knows its number: a probe has it again) */
+		if (where && !where->cobul_id) {
+			where->cobul_id = id + 1;
+		}
+	}
 	output ("cob_cobul_decision (&cobul_p, %d, 0x%08X, \"%s\", ",
-		cobul_add_decision (ref, kind), ref, kind);
+		id, ref, kind);
 	cobul_part_no = 0;
 	output_cond_cobul (cond, save_flag);
 	output (")");
@@ -11902,8 +11955,15 @@ output_cobul_handler_decision (const struct cb_statement *stmt)
 		break;
 	}
 	ref = cobul_ref (CB_TREE (stmt));
-	id = cobul_add_decision (ref, kind);
-	CB_TREE (stmt)->cobul_id = id + 1;
+	if (cobul_probing) {
+		if (!CB_TREE (stmt)->cobul_id) {
+			return;
+		}
+		id = CB_TREE (stmt)->cobul_id - 1;
+	} else {
+		id = cobul_add_decision (ref, kind);
+		CB_TREE (stmt)->cobul_id = id + 1;
+	}
 	output_prefix ();
 	output ("if (cob_cobul_decision (&cobul_p, %d, 0x%08X, \"%s\", ",
 		id, ref, kind);
@@ -11928,6 +11988,457 @@ output_cobul_handler_decision (const struct cb_statement *stmt)
 	}
 	output (")) {;}");
 	output_newline ();
+}
+
+/* Probes (-fcobul-probes).  A decision's probe is the code that leads
+   to it from the last place a copy of the program can be stopped at on
+   the way (the start of its paragraph, or the end of the last statement
+   before it that does more than change data items: an anchor), compiled
+   again after the program's own code.  The probe has the statements on
+   the way that change data items (moves, arithmetic, INITIALIZE, STRING,
+   UNSTRING, INSPECT, SET, and IFs made of them; a DISPLAY is left out),
+   the conditions of the IFs and WHENs the decision is inside of, as
+   tests, and the decision.  The runtime runs it when the program's
+   function is called with entry -30 and cobul_p.probe set, in a copy
+   stopped at the anchor, after it put values into the data items; it
+   puts the items back afterwards.  The probe reports its decisions as
+   the program does, so values that make the decision go either way,
+   and that keep the run on its way to it, can be tried without running
+   the program.  An anchor is a statement that is followed in the
+   program's code by a call of cob_cobul_anchor: the runtime stops a
+   copy there when asked to. */
+
+/* one step on the way to a decision, the last first: a statement (side
+   0), or going into the first (1) or the second (2) arm of an IF */
+struct cobul_pstep {
+	cb_tree			x;
+	int			side;
+	struct cobul_pstep	*prev;
+};
+
+/* a decision's probe, while the program's code is generated */
+struct cobul_pspec {
+	cb_tree			cond;
+	struct cobul_pstep	*steps;
+	int			anchor;		/* -1: the paragraph's start */
+	int			para;
+};
+
+static struct cobul_pspec	*cobul_pspecs = NULL;
+static int			cobul_npspecs = 0;
+static int			cobul_pspecs_alloc = 0;
+static cb_tree			*cobul_anchors = NULL;
+static int			*cobul_anchor_para = NULL;
+static int			cobul_anchors_alloc = 0;
+static int			cobul_plan_para = -1;
+
+static struct cobul_pstep *
+cobul_step (struct cobul_pstep *prev, cb_tree x, const int side)
+{
+	struct cobul_pstep	*s = cobc_parse_malloc (sizeof (struct cobul_pstep));
+
+	s->x = x;
+	s->side = side;
+	s->prev = prev;
+	return s;
+}
+
+static int	cobul_pure (cb_tree);
+
+static int
+cobul_pure_list (cb_tree l)
+{
+	for (; l; l = CB_CHAIN (l)) {
+		if (!CB_LIST_P (l)) {
+			return cobul_pure (l);
+		}
+		if (!cobul_pure (CB_VALUE (l))) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+/* does the code of x change nothing but data items? */
+static int
+cobul_pure (cb_tree x)
+{
+	if (!x) {
+		return 1;
+	}
+	switch (CB_TREE_TAG (x)) {
+	case CB_TAG_LIST:
+		return cobul_pure_list (x);
+	case CB_TAG_CONTINUE:
+	case CB_TAG_FUNCALL:
+	case CB_TAG_ASSIGN:
+	case CB_TAG_INITIALIZE:
+		return 1;
+	case CB_TAG_IF:
+		return cobul_pure (CB_IF (x)->stmt1) && cobul_pure (CB_IF (x)->stmt2);
+	case CB_TAG_STATEMENT: {
+		const struct cb_statement *p = CB_STATEMENT (x);
+
+		switch (p->statement) {
+		case STMT_MOVE:
+		case STMT_COMPUTE:
+		case STMT_ADD:
+		case STMT_SUBTRACT:
+		case STMT_MULTIPLY:
+		case STMT_DIVIDE:
+		case STMT_INITIALIZE:
+		case STMT_STRING:
+		case STMT_UNSTRING:
+		case STMT_INSPECT:
+		case STMT_CONTINUE:
+		case STMT_SET:
+		case STMT_IF:
+			break;
+		case STMT_DISPLAY:
+		case STMT_EXHIBIT:
+			return 1;	/* left out of the probe */
+		default:
+			return 0;
+		}
+		if (p->file || p->handler3 || p->null_check
+		 || (current_prog->flag_gen_debug && p->debug_check)) {
+			return 0;
+		}
+		return cobul_pure (p->body) && cobul_pure (p->ex_handler)
+		    && cobul_pure (p->not_ex_handler);
+	}
+	default:
+		return 0;
+	}
+}
+
+/* after a statement that is not pure, does control go on to the next
+   one (so that the place after it can be an anchor)? */
+static int
+cobul_goes_on (cb_tree x)
+{
+	if (!x || CB_TREE_TAG (x) != CB_TAG_STATEMENT) {
+		return 0;
+	}
+	switch (CB_STATEMENT (x)->statement) {
+	case STMT_GO_TO:
+	case STMT_GOBACK:
+	case STMT_EXIT_PROGRAM:
+	case STMT_EXIT_FUNCTION:
+	case STMT_EXIT:
+	case STMT_EXIT_SECTION:
+	case STMT_EXIT_PARAGRAPH:
+	case STMT_EXIT_PERFORM:
+	case STMT_EXIT_PERFORM_CYCLE:
+	case STMT_NEXT_SENTENCE:
+	case STMT_STOP:
+	case STMT_STOP_RUN:
+	case STMT_STOP_ERROR:
+	case STMT_CHAIN:
+	case STMT_ALTER:
+	case STMT_ENTRY:
+		return 0;
+	default:
+		return 1;
+	}
+}
+
+static int
+cobul_anchor_no (cb_tree x)
+{
+	int	i;
+
+	for (i = cobul_nanchors - 1; i >= 0; i--) {
+		if (cobul_anchors[i] == x) {
+			return i;
+		}
+	}
+	if (cobul_nanchors == cobul_anchors_alloc) {
+		cobul_anchors_alloc = cobul_anchors_alloc * 2 + 32;
+		cobul_anchors = cobc_realloc (cobul_anchors,
+			sizeof (cb_tree) * (size_t)cobul_anchors_alloc);
+		cobul_anchor_para = cobc_realloc (cobul_anchor_para,
+			sizeof (int) * (size_t)cobul_anchors_alloc);
+	}
+	cobul_anchors[cobul_nanchors] = x;
+	cobul_anchor_para[cobul_nanchors] = cobul_plan_para;
+	return cobul_nanchors++;
+}
+
+/* the anchor that follows statement x in the program's code (-1: none) */
+static int
+cobul_anchor_of (cb_tree x)
+{
+	int	i;
+
+	for (i = cobul_nanchors - 1; i >= 0; i--) {
+		if (cobul_anchors[i] == x) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+/* where the way to a decision begins: the start of the paragraph (-1),
+   or after statement `after` */
+struct cobul_from {
+	cb_tree		after;
+	int		ok;
+};
+
+static void
+cobul_probe_for (cb_tree cond, struct cobul_pstep *steps,
+		 const struct cobul_from *from)
+{
+	if (!from->ok || !cond || CB_TREE_TAG (cond) == CB_TAG_CONST) {
+		return;
+	}
+	if (cobul_npspecs == cobul_pspecs_alloc) {
+		cobul_pspecs_alloc = cobul_pspecs_alloc * 2 + 64;
+		cobul_pspecs = cobc_realloc (cobul_pspecs,
+			sizeof (struct cobul_pspec) * (size_t)cobul_pspecs_alloc);
+	}
+	cobul_pspecs[cobul_npspecs].cond = cond;
+	cobul_pspecs[cobul_npspecs].steps = steps;
+	cobul_pspecs[cobul_npspecs].anchor =
+		from->after ? cobul_anchor_no (from->after) : -1;
+	cobul_pspecs[cobul_npspecs].para = cobul_plan_para;
+	cobul_npspecs++;
+}
+
+static void	cobul_probe_walk (cb_tree, struct cobul_pstep **,
+				  struct cobul_from *, const int);
+
+/* the decisions a statement makes as it begins (an IF, the WHENs of an
+   EVALUATE, one after the other), and those in its arms */
+static void
+cobul_probe_body (cb_tree b, struct cobul_pstep *steps,
+		  const struct cobul_from *from)
+{
+	for (; b; b = CB_LIST_P (b) ? CB_CHAIN (b) : NULL) {
+		const cb_tree	x = CB_LIST_P (b) ? CB_VALUE (b) : b;
+
+		if (x && CB_TREE_TAG (x) == CB_TAG_IF) {
+			const struct cb_if	*ip = CB_IF (x);
+			struct cobul_pstep	*s1, *s2;
+			struct cobul_from	f1 = *from, f2 = *from;
+
+			cobul_probe_for (ip->test, steps, from);
+			s1 = cobul_step (steps, x, 1);
+			s2 = cobul_step (steps, x, 2);
+			cobul_probe_walk (ip->stmt1, &s1, &f1, 0);
+			if (ip->stmt2 && CB_TREE_TAG (ip->stmt2) == CB_TAG_IF) {
+				cobul_probe_body (ip->stmt2, s2, from);
+			} else {
+				cobul_probe_walk (ip->stmt2, &s2, &f2, 0);
+			}
+			/* (the next WHEN of an EVALUATE: this one was false) */
+			if (ip->statement == STMT_WHEN) {
+				steps = s2;
+			}
+		} else if (x && CB_TREE_TAG (x) == CB_TAG_LIST) {
+			cobul_probe_body (x, steps, from);
+		}
+		if (!CB_LIST_P (b)) {
+			break;
+		}
+	}
+}
+
+/* a list of statements; *steps and *from as they are after it */
+static void
+cobul_probe_walk (cb_tree l, struct cobul_pstep **steps,
+		  struct cobul_from *from, const int top)
+{
+	for (; l; l = CB_LIST_P (l) ? CB_CHAIN (l) : NULL) {
+		const cb_tree	x = CB_LIST_P (l) ? CB_VALUE (l) : l;
+
+		if (x && CB_TREE_TAG (x) == CB_TAG_LABEL) {
+			const struct cb_label	*lp = CB_LABEL (x);
+
+			/* a paragraph begins: what came before is not on the
+			   way (its start is where a copy is stopped) */
+			*steps = NULL;
+			from->after = NULL;
+			from->ok = top && !lp->flag_entry && !lp->flag_dummy_exit
+				&& !lp->flag_next_sentence
+				&& !lp->flag_default_handler
+				&& !lp->flag_declaratives;
+			if (!lp->flag_section && !lp->flag_dummy_exit
+			 && !lp->flag_next_sentence && !lp->flag_default_handler
+			 && !lp->flag_skip_label && !lp->flag_entry) {
+				cobul_plan_para++;
+			}
+		} else if (x && CB_TREE_TAG (x) == CB_TAG_STATEMENT) {
+			cobul_probe_body (CB_STATEMENT (x)->body, *steps, from);
+			if (cobul_pure (x)) {
+				*steps = cobul_step (*steps, x, 0);
+			} else if (cobul_goes_on (x)) {
+				/* the way begins again after it */
+				*steps = NULL;
+				from->after = x;
+			} else {
+				from->ok = 0;
+			}
+		} else if (x && !cobul_pure (x)) {
+			from->ok = 0;
+		}
+		if (!CB_LIST_P (l)) {
+			break;
+		}
+	}
+}
+
+/* The probes of a program are planned before its code is generated, so
+   that the anchors can be put in */
+static void
+cobul_probe_plan (struct cb_program *prog)
+{
+	struct cobul_pstep	*steps = NULL;
+	struct cobul_from	from = { NULL, 0 };
+
+	cobul_npspecs = 0;
+	cobul_nanchors = 0;
+	cobul_plan_para = -1;
+	cobul_probe_walk (prog->exec_list, &steps, &from, 1);
+}
+
+/* the code of the way, from its beginning; returns how many blocks were
+   opened */
+static int
+cobul_probe_steps (const struct cobul_pstep *s)
+{
+	int	open;
+
+	if (!s) {
+		return 0;
+	}
+	open = cobul_probe_steps (s->prev);
+	if (s->side == 0) {
+		output_stmt (s->x);
+		return open;
+	}
+	/* into an arm of an IF: its condition, reported as the program
+	   reports it, as a test */
+	output_prefix ();
+	output ("if (%s(", s->side == 2 ? "!" : "");
+	output_decision_cond (CB_IF (s->x)->test, 0, CB_IF (s->x)->test,
+			      CB_IF (s->x)->statement == STMT_IF ? "IF" : "WHEN");
+	output ("))");
+	output_newline ();
+	output_block_open ();
+	return open + 1;
+}
+
+/* The probes of a program, after its code; see above */
+static void
+output_cobul_probes (struct cb_program *prog)
+{
+	int		i, k, open;
+	unsigned int	inc;
+
+	cobul_nprobes = 0;
+	for (k = 0; k < cobul_npspecs; k++) {
+		const cb_tree	cond = cobul_pspecs[k].cond;
+		int		id;
+
+		if (!cond->cobul_id) {
+			continue;
+		}
+		id = cond->cobul_id - 1;
+		if (id < 0 || id >= cobul_ndecs || cobul_decs[id].probe >= 0) {
+			continue;
+		}
+		cobul_decs[id].probe = cobul_nprobes++;
+		cobul_decs[id].spec = k;
+	}
+
+	output_newline ();
+	output_line ("/* cobul: probes */");
+	output_line ("goto P_cobul_probe_skip;");
+	output_line ("P_cobul_probe:");
+	output_line ("cob_glob_ptr = cob_get_global_ptr ();");
+	/* (items whose storage the running program was given: as it has
+	   them, through the places output_cobul_bases noted) */
+	for (i = 0; i < cobul_nbases; i++) {
+		const struct cb_field *f = cobul_bases[i].f;
+
+		if (f->index_type == CB_NORMAL_INDEX && !f->flag_local_storage
+		 && (f->storage == CB_STORAGE_LINKAGE || f->flag_item_based
+		  || f->flag_external)) {
+			output_line ("if (cobul_bases[%d].ptr) %s%d = (cob_u8_t *)*cobul_bases[%d].ptr;",
+				     i, CB_PREFIX_BASE, f->id, i);
+		}
+	}
+	if (prog->decimal_index_max) {
+		output_prefix ();
+		output ("cob_decimal_push (%u", prog->decimal_index_max);
+		for (inc = 0; inc < prog->decimal_index_max; inc++) {
+			output (", &%s%u", CB_PREFIX_DECIMAL, inc);
+		}
+		output (");");
+		output_newline ();
+	}
+	output_line ("switch (cobul_p.probe) {");
+	for (i = 0; i < cobul_ndecs; i++) {
+		if (cobul_decs[i].probe >= 0) {
+			output_line ("case %d: goto P_cobul_probe_%d;",
+				     cobul_decs[i].probe, cobul_decs[i].probe);
+		}
+	}
+	output_line ("default: goto P_cobul_probe_done;");
+	output_line ("}");
+	cobul_probing = 1;
+	for (k = 0; k < cobul_ndecs; k++) {
+		const struct cobul_pspec	*sp;
+
+		if (cobul_decs[k].probe < 0) {
+			continue;
+		}
+		sp = &cobul_pspecs[cobul_decs[k].spec];
+		output_line ("P_cobul_probe_%d:", cobul_decs[k].probe);
+		output_block_open ();
+		open = cobul_probe_steps (sp->steps);
+		/* the decision, numbered as it is in the program */
+		output_prefix ();
+		output ("(void)(");
+		output_decision_cond (sp->cond, 0, sp->cond, cobul_decs[k].kind);
+		output (");");
+		output_newline ();
+		for (; open > 0; open--) {
+			output_block_close ();
+		}
+		output_block_close ();
+		output_line ("goto P_cobul_probe_done;");
+	}
+	cobul_probing = 0;
+	output_line ("P_cobul_probe_done:");
+	if (prog->decimal_index_max) {
+		output_prefix ();
+		output ("cob_decimal_pop (%u", prog->decimal_index_max);
+		for (inc = 0; inc < prog->decimal_index_max; inc++) {
+			output (", %s%u", CB_PREFIX_DECIMAL, inc);
+		}
+		output (");");
+		output_newline ();
+	}
+	output_line ("return 0;");
+	output_line ("P_cobul_probe_skip:;");
+	output_newline ();
+}
+
+/* the lines of a probe's way, from its beginning (an IF it goes into
+   by its condition's line) */
+static int
+cobul_json_steps (FILE *fp, const struct cobul_pstep *s, int n)
+{
+	if (!s) {
+		return n;
+	}
+	n = cobul_json_steps (fp, s->prev, n);
+	fprintf (fp, "%s%d", n ? "," : "",
+		 s->side ? CB_IF (s->x)->test->source_line : s->x->source_line);
+	return n + 1;
 }
 
 /* Lists the paragraphs of the program in source order.  Every statement
@@ -12118,6 +12629,7 @@ cobul_collect (struct cb_program *prog)
 	cobul_nbases = 0;
 	cobul_nsources = 0;
 	cobul_ndecs = 0;
+	cobul_nprobes = 0;
 	cobul_cur_para = -1;
 	(void)cobul_source (prog->common.source_file);
 
@@ -12146,6 +12658,11 @@ output_cobul_bases (void)
 	output_line ("/* cobul: where the data items are */");
 	output_line ("if (cobul_p.on)");
 	output_block_open ();
+	if (cb_flag_cobul_decisions && cb_flag_cobul_probes && cobul_func[0]
+	 && current_prog->prog_type == COB_MODULE_TYPE_PROGRAM) {
+		/* the probes are reached through the program's function */
+		output_line ("cobul_p.call = %scobul_probe;", cobul_func);
+	}
 	for (i = 0; i < cobul_nbases; i++) {
 		const struct cb_field *f = cobul_bases[i].f;
 
@@ -13267,7 +13784,28 @@ cobul_write_json (struct cb_program *prog, const char *path)
 				fprintf (fp, ",\"para\":%d", cobul_para_of_line (
 					 NULL, (int)COB_GET_LINE_NUM (cobul_decs[i].ref)));
 			}
+			if (cobul_decs[i].probe >= 0) {
+				/* its probe: where it begins (an anchor, or
+				   -1: the paragraph's start) and the lines on
+				   the way */
+				const struct cobul_pspec *sp =
+					&cobul_pspecs[cobul_decs[i].spec];
+
+				fprintf (fp, ",\"probe\":%d,\"anchor\":%d,\"probe_lines\":[",
+					 cobul_decs[i].probe, sp->anchor);
+				(void)cobul_json_steps (fp, sp->steps, 0);
+				fputc (']', fp);
+			}
 			fputc ('}', fp);
+		}
+	}
+	if (cobul_nanchors) {
+		/* where a copy can be stopped for a probe: after a statement */
+		fputs ("\n],\n\"anchors\":[", fp);
+		for (i = 0; i < cobul_nanchors; i++) {
+			fprintf (fp, "%s\n {\"n\":%d,\"line\":%d,\"para\":%d}",
+				 i ? "," : "", i, cobul_anchors[i]->source_line,
+				 cobul_anchor_para[i]);
 		}
 	}
 	fputs ("\n],\n\"fields\":[", fp);
@@ -13895,10 +14433,14 @@ output_internal_function (struct cb_program *prog, cb_tree parameter_list)
 	} else if (!prog->nested_level) {
 		output_line ("static int");
 		output ("%s_ (const int entry", prog->program_id);
+		snprintf (cobul_func, sizeof (cobul_func), "%s_",
+			  prog->program_id);
 	} else {
 		output_line ("static int");
 		output ("%s_%d_ (const int entry",
 			prog->program_id, prog->toplev_count);
+		snprintf (cobul_func, sizeof (cobul_func), "%s_%d_",
+			  prog->program_id, prog->toplev_count);
 	}
 	parmnum = 0;
 #if	0	/* RXWRXW USERFUNC */
@@ -14179,6 +14721,10 @@ output_internal_function (struct cb_program *prog, cb_tree parameter_list)
 		output_line ("\t\tgoto P_dump;");
 		output_line ("\tif (entry == -20)");
 		output_line ("\t\tgoto P_clear_decimal;");
+		if (cb_flag_cobul && cb_flag_cobul_decisions && cb_flag_cobul_probes) {
+			output_line ("\tif (entry == -30)");
+			output_line ("\t\tgoto P_cobul_probe;");
+		}
 		output_line ("\tgoto P_cancel;");
 		output_line ("}");
 		output_newline ();
@@ -14612,8 +15158,18 @@ output_internal_function (struct cb_program *prog, cb_tree parameter_list)
 
 	/* PROCEDURE DIVISION */
 	output_line ("/* PROCEDURE DIVISION */");
+	cobul_npspecs = 0;
+	cobul_nanchors = 0;
+	if (cb_flag_cobul && cb_flag_cobul_decisions && cb_flag_cobul_probes
+	 && prog->prog_type == COB_MODULE_TYPE_PROGRAM) {
+		cobul_probe_plan (prog);
+	}
 	for (l = prog->exec_list; l; l = CB_CHAIN (l)) {
 		output_stmt (CB_VALUE (l));
+	}
+	if (cb_flag_cobul && cb_flag_cobul_decisions && cb_flag_cobul_probes
+	 && prog->prog_type == COB_MODULE_TYPE_PROGRAM) {
+		output_cobul_probes (prog);
 	}
 
 	/* End of program / function */
@@ -15929,6 +16485,17 @@ output_function_prototypes (struct cb_program *prog)
 
 		output (");");
 		output_newline ();
+		if (cb_flag_cobul && cb_flag_cobul_decisions && cb_flag_cobul_probes
+		 && cp->prog_type == COB_MODULE_TYPE_PROGRAM) {
+			/* (the runtime reaches the probes through this) */
+			if (!cp->nested_level) {
+				output_line ("static int\t\t%s_cobul_probe (const int);",
+					     cp->program_id);
+			} else {
+				output_line ("static int\t\t%s_%d_cobul_probe (const int);",
+					     cp->program_id, cp->toplev_count);
+			}
+		}
 
 		/* prototype for file specific EXTFH function */
 		for (l = prog->file_list; l; l = CB_CHAIN (l)) {
@@ -16243,6 +16810,27 @@ codegen_internal (struct cb_program *prog, const int subsequent_call)
 	}
 
 	output_internal_function (prog, prog->parameter_list);
+
+	if (cb_flag_cobul && cb_flag_cobul_decisions && cb_flag_cobul_probes
+	 && prog->prog_type == COB_MODULE_TYPE_PROGRAM) {
+		/* the program's function, for the runtime to run a probe
+		   with (its parameters are taken where the running program
+		   has them: see output_cobul_probes) */
+		output_line ("static int");
+		output_line ("%scobul_probe (const int entry)", cobul_func);
+		output_line ("{");
+		output_prefix ();
+		output ("\treturn %s (entry", cobul_func);
+		if (!prog->flag_chained) {
+			for (l = prog->parameter_list; l; l = CB_CHAIN (l)) {
+				output (", NULL");
+			}
+		}
+		output (");");
+		output_newline ();
+		output_line ("}");
+		output_newline ();
+	}
 
 	if (!prog->next_program) {
 		output_line ("/* End functions */");

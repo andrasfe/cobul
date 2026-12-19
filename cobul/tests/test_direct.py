@@ -217,6 +217,34 @@ def test_a_file_is_given_its_end_later(tmp_path_factory):
     assert all((d, o) in taken for d in behind for o in (True, False))
 
 
+def test_a_check_digit_and_an_exact_score_found_by_probes(tmp_path_factory):
+    """programs/PROBEMOD.cbl: a number whose remainder must be one value
+    (a check digit), then a score worked out from another number that
+    must be exact.  Moving a number a step at a time moves a remainder in
+    jumps; the decision's probe (-fcobul-probes) tries every value a
+    small number can have in a copy stopped where the paragraph begins,
+    without running the program, and the right one is run whole (1 of 4
+    without the probes)."""
+    out, summary = search(tmp_path_factory, "probemod", own_program("PROBEMOD"),
+                          seconds=60)
+    assert summary["outcomes_possible"] == 4
+    assert summary["outcomes_covered"] == 4
+    # (the search's own counts are in its log)
+    log = "".join(p.read_text() for p in (out / "logs").glob("*.log"))
+    assert "'probe_hits': 2" in log or "'probe_hits': 3" in log, log[-2000:]
+
+
+def test_a_tag_turned_round_found_by_probes(tmp_path_factory):
+    """programs/PROBETAG.cbl: a tag of two characters is turned round and
+    changed letter for letter, then tested for one value.  What is tested
+    is no copy of what was read; the probe tries every value the tag can
+    have (1 of 2 without the probes)."""
+    out, summary = search(tmp_path_factory, "probetag", own_program("PROBETAG"),
+                          seconds=60)
+    assert summary["outcomes_possible"] == 2
+    assert summary["outcomes_covered"] == 2
+
+
 def test_an_early_end_stands_in_front_of_what_comes_later(tmp_path_factory):
     """programs/EARLYEND.cbl: a first paragraph ends the program when
     what it reads is not right, itself (STOP RUN) or through a routine

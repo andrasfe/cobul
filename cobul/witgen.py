@@ -976,6 +976,60 @@ class Gen:
         self.shut(c)
         return run
 
+    def probe_copy(self, wit, dec, nth, most=600):
+        """A copy of the witness's run stopped where the probe of
+        decision `dec` begins (-fcobul-probes: an anchor, or the start of
+        the decision's paragraph), the time before the decision's nth
+        evaluation: the nth stop there from which the probe, run as it
+        is, comes to the decision (from there to it the program changes
+        nothing but data items, so the run does the same).  The copy is
+        the caller's to shut; None when there is no such stop."""
+        d = next((x for x in self.table.decisions if x["id"] == dec), None)
+        if d is None or d.get("probe") is None:
+            return None
+        anchor = d.get("anchor", -1)
+        if anchor >= 0:
+            stops = {"cmd": "stops", "events": ["anchor"],
+                     "anchors": [anchor]}
+        else:
+            para = self.table.paragraphs[d["para"]]["name"]
+            stops = {"cmd": "stops", "events": ["boundary"], "paras": [para]}
+        blank = {HANDLE: "0"} if self.table.field(HANDLE) else {}
+        otherwise = {"fields": blank} if blank else {}
+        then = [stops,
+                *({"cmd": "set", "name": n,
+                   **(v if isinstance(v, dict) else {"value": v})}
+                  for n, v in wit.entry.items()),
+                {"cmd": "answers", "results": self.answers(wit),
+                 "calls": "!" + self.program, "otherwise": otherwise,
+                 "by_text": self.stand_ins(blank),
+                 "ops": self.ops, "ends": self.ends},
+                {"cmd": "continue"}]
+        c = self.root.rerun(self.m0, max_events=self.max_events, then=then)
+        c.conn.settimeout(self.timeout)
+        seen = n = 0
+        try:
+            stop = c.next_stop()
+            while stop is not None and n < most:
+                n += 1
+                e = stop["event"]
+                if e["ev"] == "prog_exit" and e["prog"] == self.driver.program:
+                    break
+                if e.get("prog") == self.program and (
+                        e["ev"] == "anchor" or e["ev"] == "boundary"
+                        and e.get("kind") != "return"):
+                    r = c.probe(d["probe"], [[]], brief=True)
+                    if any(x["id"] == dec
+                           for x in r[0].get("decisions", ())):
+                        seen += 1
+                        if seen == nth:
+                            return c
+                stop = c.cont()
+        except (CobulError, OSError, socket.timeout):
+            pass
+        self.shut(c)
+        return None
+
     def first_paragraph(self):
         return next((p["name"] for p in self.table.paragraphs
                      if not p.get("declarative")), None)
@@ -2760,7 +2814,7 @@ def build(source, includes, where, *, cobc=None, flags=(), program=None):
     src.write_text(text, encoding="latin-1")
     # (-o without the directory: cobc leaves the suffix of a module away
     # when there is a dot anywhere in the path it is given)
-    traced = ["-fcobul", "-fcobul-decisions", "-fcobul-code"]
+    traced = ["-fcobul", "-fcobul-decisions", "-fcobul-code", "-fcobul-probes"]
     if cics:
         compile_(["-m", *traced, "-o", program, str(src)], program)
         compile_(["-x", "-fcobul", "-o", "CICSRUN",
