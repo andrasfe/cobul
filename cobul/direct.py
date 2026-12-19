@@ -1193,8 +1193,14 @@ class Direct:
                 got = self.sources_of(x, root, off + x["offset"] - f["offset"],
                                       x["size"], node, at)
                 if got:
+                    # a record that sets the part by name first: what the
+                    # last read gave is where the part is only when the
+                    # run copied it from there, and a part set by name
+                    # was not (a harness that reads every input through
+                    # one record, and hands each item its value by name)
+                    best = next((s for s in got if s.kind == "byname"), got[0])
                     parts.append((x["offset"] - f["offset"], x["size"], x,
-                                  got[0]))
+                                  best))
             if parts:
                 out = [Src("parts", n, f, node=node, parts=parts,
                            k=min((x[3].k for x in parts
@@ -3497,6 +3503,23 @@ class Direct:
                               f"{'true' if o else 'false'} ({k} runs)"
                               for (x, o), k in sorted(
                                   ends.items(), key=lambda v: -v[1])[:6]))
+                    # ... and what the decisions are like at which the
+                    # runs that got past it end (the next ones to turn)
+                    shown = 0
+                    for (x, o), k in sorted(ends.items(), key=lambda v: -v[1]):
+                        if x == d or (x, not o) in g.covered or shown >= 3:
+                            continue
+                        node = next(n for n in past if n.trail
+                                    and n.trail[-1] == (x, o))
+                        shown += 1
+                        try:
+                            g.log(f"direct:          decision {x} (line "
+                                  f"{self.lines.get(x)}): "
+                                  + self.shape(node, len(node.trail) - 1))
+                            self.explain((x, not o), 25)
+                        except Exception as err:
+                            g.log(f"direct: its steps are not said: "
+                                  f"{type(err).__name__}: {err}")
             # the one most of them wait for, once more, with its steps
             # (COBUL_DIRECT_LOG: the three most waited for, however few)
             every = bool(os.environ.get("COBUL_DIRECT_LOG"))
