@@ -180,7 +180,7 @@ def test_a_run_that_does_not_end_is_given_what_ends_its_loop(tmp_path_factory):
     out, summary = search(tmp_path_factory, "endless", own_program("ENDLESS"),
                           seconds=60)
     assert summary["outcomes_possible"] == 12
-    assert summary["outcomes_covered"] >= 11
+    assert summary["outcomes_covered"] == 12
 
 
 def test_an_early_end_stands_in_front_of_what_comes_later(tmp_path_factory):

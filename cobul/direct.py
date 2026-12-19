@@ -2858,9 +2858,12 @@ class Direct:
                 for x in parts:
                     if self.t.dims(x):
                         continue
-                    src = self.source(x["name"], node, at)
-                    if src is not None and src not in inputs:
-                        inputs.append(src)
+                    # (and the times before the last it was filled: in a
+                    # loop that adds up what it reads, the last turn may
+                    # be the one that ended it and added nothing)
+                    for src in self.sources(x["name"], node, at)[:3]:
+                        if src not in inputs:
+                            inputs.append(src)
             cur, gap = node, g0
             for src in inputs[:16]:
                 v = self.number_in(cur.wit, src)

@@ -1150,7 +1150,10 @@ left open, by kind, and writes `blocked.jsonl` (`blockers`).
   is run once more stopping at every external statement
   (`Gen.play_partial`), the decision it repeats the same way at its end
   is the loop's test, and that is made to go the other way at the first
-  turn past what the witness gives. `programs/ENDLESS.cbl`: 11 of 12 (3).
+  turn past what the witness gives. `programs/ENDLESS.cbl`: 12 of 12 (3).
+- **A number worked out from inputs is moved through every time an input
+  was filled**, not only the last: in a loop that adds up what it reads,
+  the last turn may be the one that ended the loop and added nothing.
 - **A program of one paragraph** gets its scratch copy (for the bytes a
   value makes in an item) at its entry: binary items got text before.
 - **`--explain D,T|F`** (with `--explain-from` an earlier run's
