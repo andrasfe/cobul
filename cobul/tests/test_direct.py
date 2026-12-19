@@ -265,9 +265,30 @@ def test_two_inputs_of_a_probe_at_once(tmp_path_factory):
     assert summary["outcomes_possible"] == 12
     assert summary["outcomes_covered"] == 12
     log = "".join(p.read_text() for p in (out / "logs").glob("*.log"))
-    assert "'probe_pairs': " in log, log[-2000:]
-    assert any(" and " in w["origin"] and "(probe)" in w["origin"]
+    assert "'range_hits': " in log, log[-2000:]
+    assert any(" and " in w["origin"] and "(ranges)" in w["origin"]
                for w in witnesses(out))
+    # the ranges of the inputs for which the kind and the class go
+    # together, as worked out: one kind, one class
+    rows = [json.loads(x) for x in
+            (out / "ranges.jsonl").read_text().splitlines()]
+    assert {"IN-KIND": {"values": ["Q"]}, "IN-CLASS": {"values": ["7"]}} \
+        in [b for r in rows if r["line"] == 67 for b in r["boxes"]]
+
+
+def test_the_ranges_of_a_check_digit(tmp_path_factory):
+    """programs/PROBEMOD.cbl: the account numbers whose check digit is
+    right are not one range but one number in every 97: each is a class
+    of its own, found by trying every value the item can have in the
+    decision's probe.  ranges.jsonl says them."""
+    out, summary = search(tmp_path_factory, "probemodr",
+                          own_program("PROBEMOD"), seconds=60)
+    assert summary["outcomes_covered"] == 4
+    rows = [json.loads(x) for x in
+            (out / "ranges.jsonl").read_text().splitlines()]
+    boxes = [b for r in rows if r["line"] == 23 and r["outcome"]
+             for b in r["boxes"]]
+    assert {"IN-ACCOUNT": {"from": 47.0, "to": 47.0, "all": True}} in boxes
 
 
 def test_a_check_digit_and_an_exact_score_found_by_probes(tmp_path_factory):

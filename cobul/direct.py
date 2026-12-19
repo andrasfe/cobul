@@ -62,6 +62,9 @@ PROBE_PAIRS = 12000 # trials for two inputs of a probe at once
 PROBE_SECS = 2.0    # seconds of trials for one input of a probe, or two
 PROBE_CHUNK = 500   # trials asked for at a time
 PAIR_SHARE = 0.1    # of the time, for two inputs at once, at most
+RANGE_INPUTS = 6    # inputs of a decision whose ranges are worked out
+RANGE_CLASSES = 12  # classes of one input that are combined
+RANGE_COMBOS = 20000    # combinations of classes tried for one decision
 STUCK_SHARE = 0.2   # of the time, for runs that do not end, at most ...
 STUCK_ONE = 0.01    # ... and for one of them
 STUCK_NEW = 0.04    # ... for one that took something no other run takes
@@ -1053,7 +1056,8 @@ class Src:
     the item).  status: the status of the k-th, a file statement.
     n: how many bytes; f: the item a value is made into bytes for."""
     __slots__ = ("kind", "n", "f", "item", "size", "off", "k", "pieces",
-                 "node", "fixed", "tag", "alts", "lag", "place", "parts")
+                 "node", "fixed", "tag", "alts", "lag", "place", "parts",
+                 "weak")
 
     def __init__(self, kind, n, f, item=None, size=0, off=0, k=None,
                  pieces=(), node=None, fixed=(), tag=None, alts=(),
@@ -1061,6 +1065,7 @@ class Src:
         # parts: no record sets the item, but records set items inside
         # it: ((offset, length, the item there or None, a byname Src) ...)
         self.parts = tuple(parts)
+        self.weak = False           # see Direct.sources_of
         self.kind, self.n, self.f = kind, n, f
         self.item, self.size, self.off = item, size, off
         self.k, self.pieces, self.node = k, tuple(pieces), node
@@ -1133,6 +1138,9 @@ class Direct:
         self.probed_seen = set()
         self.stuck_secs = 0.0       # time given to runs that do not end
         self.pair_secs = 0.0        # time given to two inputs at once
+        self.range_secs = 0.0       # time given to ranges (ranged)
+        self.range_seen = {}        # (decision, way) -> times worked out
+        self.ranges = {}            # (decision, way) -> boxes of inputs
         self.carry = {}             # loop -> a later end to go on with
         self.carry_dead = {}        # loop -> times it got no further
         self.root_sig = None        # the loop of the run looked at now
@@ -1254,13 +1262,31 @@ class Direct:
     def sources_of(self, f, root, off, n, node, at):
         """sources() of some bytes of a record, f: the item a value is
         made into bytes for"""
-        out = []
+        out, weak = [], []
 
         def add(src):
-            if src is not None and src not in out:
+            if src is None:
+                return
+            if src.weak:
+                if src not in weak:
+                    weak.append(src)
+            elif src not in out:
                 out.append(src)
 
         def of(r, lo, k, fid, nth=None, feed=None, under=None):
+            got = of_(r, lo, k, fid, nth, feed, under)
+            if got is None and under is not None:
+                # The copy was made, and an arm the run took since is
+                # one under which the item is written.  Whether it was
+                # written before this decision the code does not say (a
+                # loop that looks at what it read last and reads the
+                # next at its end): a place to try after the others.
+                got = of_(r, lo, k, fid, nth, feed, under, True)
+                if got is not None:
+                    got.weak = True
+            return got
+
+        def of_(r, lo, k, fid, nth=None, feed=None, under=None, anyway=False):
             enc = self.t.fields[fid] if fid is not None else f
             # a copy made under a decision was made when the decision
             # last went that way.  What it took was read before then
@@ -1279,7 +1305,8 @@ class Direct:
                         else at
                     for i in range(j + 1, min(end, j + 1 + SCAN)):
                         x = node.trail[i]
-                        if x != arm and st.touches(x, (into,), own=True):
+                        if x != arm and not anyway \
+                                and st.touches(x, (into,), own=True):
                             return None
                     line = self.lines.get(arm[0])
                     if feed is not None and line is not None and feed > line:
@@ -1345,7 +1372,7 @@ class Direct:
                     group.sort(key=lambda s: -seen.get(s.lag, 0))
                 all_ += [s for s in group if s not in all_]
             out = all_
-        return out
+        return out + [s for s in weak if s not in out]
 
     def pieces_at(self, node, k, r, lo, n):
         """The bytes (record, from, size), or what they are a copy of,
@@ -3745,6 +3772,43 @@ class Direct:
                         if w2 is not None:
                             cands.append((w2, f"{f['name']} = {x:g} (probe)"))
             cands = [(w2, how) for w2, how, *_ in cands if w2 is not None]
+            if cands:
+                # (what one input alone turns is run whole at once)
+                self.stats["probe_cands"] = \
+                    self.stats.get("probe_cands", 0) + len(cands)
+                hit = self.many(cands, want, why)
+                if hit is not None:
+                    self.stats["probe_hits"] = \
+                        self.stats.get("probe_hits", 0) + 1
+                    if (d, not o) not in self.ranges \
+                            and self.range_secs < 0.1 * self.seconds:
+                        # (its ranges all the same, for ranges.jsonl)
+                        t1 = time.time()
+                        self.ranged(c, n, d, o, way, pool, compared, saves,
+                                    node)
+                        self.range_secs += time.time() - t1
+                    return hit
+                cands = []
+            # The decision as a function of all its inputs: the ranges
+            # of each for which it goes the other way (ranged), for what
+            # no one input turns.
+            t1 = time.time()
+            if self.range_secs < 0.25 * self.seconds \
+                    and self.range_seen.get((d, o), 0) < 3:
+                self.range_seen[(d, o)] = self.range_seen.get((d, o), 0) + 1
+                found = self.ranged(c, n, d, o, way, pool, compared, saves,
+                                    node)
+                self.range_secs += time.time() - t1
+                if found:
+                    self.stats["probe_cands"] = \
+                        self.stats.get("probe_cands", 0) + len(found)
+                    hit = self.many(found, want, why)
+                    if hit is not None:
+                        self.stats["probe_hits"] = \
+                            self.stats.get("probe_hits", 0) + 1
+                        self.stats["range_runs"] = \
+                            self.stats.get("range_runs", 0) + 1
+                        return hit
             if not cands and len({x.f["name"] for x in pool}) >= 2:
                 t1 = time.time()
                 if self.pair_secs < PAIR_SHARE * self.seconds:
@@ -3766,7 +3830,7 @@ class Direct:
             self.stats["probe_hits"] = self.stats.get("probe_hits", 0) + 1
         return hit
 
-    def trials(self, c, n, trials, saves, secs=PROBE_SECS):
+    def trials(self, c, n, trials, saves, secs=PROBE_SECS, brief=True):
         """The results of a probe's trials, asked for some at a time and
         for no longer than `secs`: a probe is mostly a few statements,
         but it may be much of a long paragraph, or a loop.  A trial that
@@ -3776,11 +3840,271 @@ class Direct:
             if out and time.time() - t0 > secs:
                 self.stats["probe_cut"] = self.stats.get("probe_cut", 0) + 1
                 break
-            out += c.probe(n, trials[i:i + PROBE_CHUNK], brief=True,
+            out += c.probe(n, trials[i:i + PROBE_CHUNK], brief=brief,
                            bases=saves)
         self.stats["probe_trials"] = self.stats.get("probe_trials", 0) \
             + len(out)
         return out + [{}] * (len(trials) - len(out))
+
+    def ranged(self, c, n, d, o, way, pool, compared, saves, node):
+        """A decision as a function of its inputs, and the ranges of each
+        input for which it goes the other way.
+
+        The decision's probe is that function: the code that leads to
+        the decision, compiled, run in microseconds with any values.
+        For each input (the others as they are) every value it can have
+        is tried when there are few (an item of some digits, a code of a
+        character or two), else values of every size, and where two that
+        follow each other give something else, the values between them,
+        halving, until the place is found where it changes.  What a
+        value "gives" is which comparisons of the decision's condition
+        hold with it and which way the decision goes: values that give
+        the same are one class, a range of the input.  A second look,
+        with the other inputs in another of their classes, finds the
+        comparisons the first values kept the program from making.
+
+        Then one value of each class of each input, in every
+        combination: those with which the decision goes the other way
+        (and the tests on the way go as they went) are its solutions,
+        each a box: a range for every input.  [(witness, how)] for some
+        of them, and self.ranges has the boxes."""
+        places = {}
+        for src in pool:
+            if src.f.get("id") is not None and not self.t.dims(src.f):
+                places.setdefault(src.f["name"], []).append(src)
+        names = list(places)[:RANGE_INPUTS * 2]
+        if not names:
+            return []
+        fs = {nm: places[nm][0].f for nm in names}
+
+        def text(nm, x):
+            f = fs[nm]
+            if f.get("type") == "numeric":
+                return f"{x:.{max(int(f.get('scale') or 0), 0)}f}"
+            return x
+
+        def sig(r):
+            """what a trial gives: None when the way is another"""
+            ds = r.get("decisions") or []
+            if [(x["id"], x["outcome"]) for x in ds if x["id"] != d] != way:
+                return None
+            e = next((x for x in ds if x["id"] == d), None)
+            if e is None:
+                return None
+            return (e["outcome"], tuple((p_.get("n"), p_.get("result"))
+                                        for p_ in e.get("parts", ())))
+
+        def ask(sets):
+            """the signatures of trials, each {item: value}"""
+            return [sig(r) for r in self.trials(c, n, [
+                [{"name": nm, "value": text(nm, x)} for nm, x in t.items()]
+                for t in sets], saves, brief=False)]
+
+        # the values each input is tried with, in order, and what it has
+        now, dom, whole = {}, {}, {}
+        for nm in names:
+            f, src = fs[nm], places[nm][0]
+            if f.get("type") == "numeric":
+                v = self.number_in(node.wit, src)
+                if v is None:
+                    v = 0
+                xs = self.all_numbers(v, f)
+                whole[nm] = bool(xs)
+                if not xs:
+                    known = [x for x in (as_number(k) for k in (
+                        *self.known.get(nm.partition("(")[0], ()),
+                        *compared)) if x is not None]
+                    scale = max(int(f.get("scale") or 0), 0)
+                    top = 10 ** max(int(f.get("digits") or f["size"])
+                                    - scale, 1)
+                    xs = self.numbers_to_probe(v, f) + [
+                        round(x + e, scale) for x in known
+                        for e in (0, 10.0 ** -scale, -(10.0 ** -scale))
+                        if 0 <= x + e < top]
+                now[nm], dom[nm] = v, sorted(set(xs))
+            else:
+                raw = self.bytes_of(node.wit, src).decode("latin-1")
+                size = f["size"]
+                if size <= 2:
+                    chars = [chr(x) for x in range(32, 127)]
+                    xs = chars if size == 1 else [a + b for a in chars
+                                                  for b in chars]
+                    whole[nm] = True
+                else:
+                    xs = [x for x in dict.fromkeys(
+                        [*self.known.get(nm.partition("(")[0], ()),
+                         *sorted(compared), *self.shaped.get(size, ()),
+                         " " * size])
+                        if isinstance(x, str) and len(x) <= size][:80]
+                    whole[nm] = False
+                now[nm], dom[nm] = raw, xs
+        t_end = time.time() + 3 * PROBE_SECS
+
+        def classes_of(nm, others):
+            """the classes of one input, the others as said:
+            [(first value, last value, what they give, [values])]"""
+            xs = dom[nm]
+            got = ask([{**others, nm: x} for x in xs])
+            numeric = fs[nm].get("type") == "numeric"
+            if numeric and not whole[nm]:
+                # between two values that give something else: where
+                # it changes
+                scale = max(int(fs[nm].get("scale") or 0), 0)
+                unit = 10.0 ** -scale
+                more = []
+                gaps = [i for i in range(len(xs) - 1)
+                        if got[i] != got[i + 1]
+                        and xs[i + 1] - xs[i] > unit][:8]
+                for i in gaps:
+                    lo, hi, glo = xs[i], xs[i + 1], got[i]
+                    for _ in range(48):
+                        if hi - lo <= unit or time.time() >= t_end:
+                            break
+                        mid = round((lo + hi) / 2, scale)
+                        if mid in (lo, hi):
+                            break
+                        g2 = ask([{**others, nm: mid}])[0]
+                        more.append((mid, g2))
+                        if g2 == glo:
+                            lo = mid
+                        else:
+                            hi = mid
+                both = sorted(set(zip(xs, got)) | set(more),
+                              key=lambda t: t[0])
+                xs, got = [t[0] for t in both], [t[1] for t in both]
+            out = []
+            if numeric or whole[nm] and fs[nm]["size"] == 1:
+                for x, g_ in zip(xs, got):      # runs of the same
+                    if out and out[-1][2] == g_:
+                        out[-1][1] = x
+                        out[-1][3].append(x)
+                    else:
+                        out.append([x, x, g_, [x]])
+            else:
+                by = {}
+                for x, g_ in zip(xs, got):      # (no order to speak of)
+                    by.setdefault(g_, []).append(x)
+                out = [[v[0], v[-1], g_, v] for g_, v in by.items()]
+            return out
+
+        base = ask([{}])[0]
+        if base is None:
+            return []
+        first = {nm: classes_of(nm, {}) for nm in names
+                 if time.time() < t_end}
+        # the inputs that the decision depends on, as far as is seen
+        deps = [nm for nm, cl in first.items()
+                if len({x[2] for x in cl}) > 1][:RANGE_INPUTS]
+        if not deps:
+            return []
+
+        def rep(nm, cl):
+            """one value of a class: the one it has now, else the nearest
+            to it (a number), else the first"""
+            vals = cl[3]
+            if now[nm] in vals:
+                return now[nm]
+            if fs[nm].get("type") == "numeric":
+                return min(vals, key=lambda x: abs(x - now[nm]))
+            return vals[0]
+        classes = dict(first)
+        for _ in range(3):
+            # once more, the inputs that matter in another of their
+            # classes: what they kept from being compared shows (the
+            # second half of an AND, when the first held for no value
+            # so far), and with it more inputs that matter
+            if time.time() >= t_end:
+                break
+            other = {nm: rep(nm, next((x for x in classes[nm]
+                                       if x[2] != base and x[2] is not None),
+                                      classes[nm][0])) for nm in deps}
+            grew = False
+            for nm in classes:
+                if time.time() >= t_end:
+                    break
+                again = classes_of(nm, {k: v for k, v in other.items()
+                                        if k != nm})
+                if len({x[2] for x in again}) < 2:
+                    continue
+                # the two cut together: a class is values that give the
+                # same both times
+                key1 = {x: i for i, cl in enumerate(classes[nm])
+                        for x in cl[3]}
+                key2 = {x: i for i, cl in enumerate(again) for x in cl[3]}
+                merged = {}
+                for x in sorted(set(key1) | set(key2), key=lambda v: (
+                        isinstance(v, str), v)):
+                    merged.setdefault((key1.get(x), key2.get(x)), []).append(x)
+                if len(merged) > len(classes[nm]):
+                    grew = True
+                    classes[nm] = [[v[0], v[-1], classes[nm][k[0]][2]
+                                    if k[0] is not None else None, v]
+                                   for k, v in merged.items()]
+                    if nm not in deps and len(deps) < RANGE_INPUTS:
+                        deps.append(nm)
+            if not grew:
+                break
+        # one value of each class, in every combination
+        reps = {}
+        for nm in deps:
+            cl = sorted(classes[nm], key=lambda x: (
+                x[2] == base, now[nm] in x[3]))[:RANGE_CLASSES]
+            reps[nm] = [(rep(nm, x), x) for x in cl]
+        while math.prod(len(v) for v in reps.values()) > RANGE_COMBOS:
+            nm = max(reps, key=lambda k: len(reps[k]))
+            reps[nm] = reps[nm][:max(len(reps[nm]) // 2, 1)]
+        combos = list(itertools.product(*(reps[nm] for nm in deps)))
+        got = ask([{nm: r for nm, (r, _) in zip(deps, combo)}
+                   for combo in combos])
+        hits = [combo for combo, g_ in zip(combos, got)
+                if g_ is not None and g_[0] != o]
+        self.stats["ranged"] = self.stats.get("ranged", 0) + 1
+        if not hits:
+            return []
+        self.stats["range_hits"] = self.stats.get("range_hits", 0) + 1
+        # those that change fewest inputs first; the box of each
+        hits.sort(key=lambda combo: sum(
+            1 for nm, (r, _) in zip(deps, combo) if r != now[nm]))
+        boxes = self.ranges.setdefault((d, not o), [])
+        for combo in hits[:4]:
+            box = {}
+            for nm, (r, cl) in zip(deps, combo):
+                if fs[nm].get("type") == "numeric":
+                    box[nm] = {"from": cl[0], "to": cl[1], "all": whole[nm]}
+                else:
+                    box[nm] = {"values": cl[3][:8]}
+            if box not in boxes and len(boxes) < 8:
+                boxes.append(box)
+        out = []
+        # (those that change least, and two from elsewhere among them:
+        # the whole run has more to say about a value than the probe)
+        some = [hits[0], *hits[1:2], hits[len(hits) // 2], hits[-1]]
+        for combo in [x for i, x in enumerate(some) if x not in some[:i]]:
+            changed = [(nm, r) for nm, (r, _) in zip(deps, combo)
+                       if r != now[nm]]
+            if not changed:
+                continue
+            how = " and ".join(f"{nm} = {text(nm, r)!r}" for nm, r in changed) \
+                + " (ranges)"
+            # (each input where it is had from: the first place of each,
+            # the second of each ...)
+            for i in range(min(4, max(len(places[nm]) for nm, _ in changed))):
+                w2 = node.wit
+                for nm, r in changed:
+                    src = places[nm][min(i, len(places[nm]) - 1)]
+                    if w2 is None:
+                        break
+                    if fs[nm].get("type") == "numeric":
+                        w2 = self.with_number(w2, src, r)
+                    else:
+                        data = self.encode(fs[nm], r)
+                        if data is None:
+                            data = r.encode("latin-1", "replace").ljust(
+                                fs[nm]["size"])
+                        w2 = self.with_bytes(w2, src, data)
+                if w2 is not None:
+                    out.append((w2, how))
+        return out
 
     def same_now(self, c, node, srcs):
         """probed(): the places an item may be had from, those that hold
@@ -5132,6 +5456,15 @@ class Direct:
             g.unreachable = None
         self.stats["stuck_s"] = round(self.stuck_secs)
         self.stats["pair_s"] = round(self.pair_secs)
+        self.stats["range_s"] = round(self.range_secs)
+        if self.ranges:
+            # the ranges of the inputs of each decision that were worked
+            # out: for whoever wants values at their ends
+            with open(g.out / "ranges.jsonl", "w") as f:
+                for (dec, way_), boxes in sorted(self.ranges.items()):
+                    f.write(json.dumps({
+                        "decision": dec, "outcome": way_,
+                        "line": self.lines.get(dec), "boxes": boxes}) + "\n")
         self.stats["probe_s"] = round(self.probe_secs)
         g.log(f"direct: {self.stats}")
         try:

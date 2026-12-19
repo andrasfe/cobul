@@ -576,6 +576,37 @@ program compares it with: `programs/PROBETAG.cbl` (a tag turned round and
 changed letter for letter): 2 of 2, in 9,025 trials and 2 whole runs (1 of 2
 without).
 
+**A decision as a function of its inputs (`ranged`).** The probe is that
+function: the code that leads to the decision, compiled, run in
+microseconds with any values. Before anything else is tried, the ranges of
+its inputs for which it goes the other way are worked out:
+
+1. For each input, the others as they are, every value it can have is
+   tried when there are few (an item of some digits, a code of one or two
+   characters); else values of every size and those the program compares
+   the item with, and between two that follow each other and give
+   something else the values in between, halving, to the place where it
+   changes. What a value gives is which comparisons of the condition hold
+   with it and which way the decision goes; values that give the same are
+   one class, a range of the input.
+2. Once more with the inputs that matter in another of their classes: what
+   they kept the program from comparing shows (the second half of an AND),
+   and with it more inputs that matter.
+3. One value of each class of each input, in every combination (20,000 at
+   most): those with which the decision goes the other way, and every test
+   on the way goes as it went, are its solutions, each a box: a range for
+   every input.
+
+Some of them are run whole. `ranges.jsonl` beside the witnesses has the
+boxes: `{"decision": 373, "outcome": true, "line": 213, "boxes":
+[{"MONTH": {"from": 4, "to": 4, "all": true}, "DAY": {"from": 31, "to": 31,
+"all": true}}, ...]}` (`all`: every value of the item was tried, the range
+is exact; else its ends are as near as halving found them; an item of text
+has `values`). For whoever wants values at the ends of a range.
+`programs/PROBEPAIR.cbl` (a kind and a class that go together: 580 trials,
+where every pair of values is 9,025), `programs/PROBEMOD.cbl` (a check digit:
+one number in every 97, each a class). What follows is for what this leaves.
+
 An item may be had from several places: a routine that looks at one date
 after another has each copied into its own items first, and a screen
 program has an item from what it was called with or from what the screen
