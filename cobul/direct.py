@@ -57,6 +57,7 @@ PARTIAL = 20000     # events of such a run looked at
 PARTIAL_FINE = 6000 # ... more, when it is looked at decision by decision
 SOON = 8000         # events a change for such a run gets past the loop
 LATER_DEEP = 40     # records put in place of a file's end for one such run
+LATER_TRIES = 16    # records tried in one place, changes tried for one of them
 LATER_RUNS = 1000   # runs made for that, for one such run
 LATER_FEW = 150     # ... for one that takes nothing new before its loop
 LATER_ALL = 12000   # ... and for all of them
@@ -2125,7 +2126,8 @@ class Direct:
                     w.results, digests[i] = got[0].results, got[1]
         return digests
 
-    def unstick(self, w, dg, depth=0, r=None, gain=None, ended=(), floor=0):
+    def unstick(self, w, dg, depth=0, r=None, gain=None, ended=(), floor=0,
+                put=False):
         """A run that does not end goes round a loop that waits for an
         input to say there is no more (an end of file, a code, a status)
         while what it is given says go on: a routine called with nothing
@@ -2164,12 +2166,12 @@ class Direct:
             ways.setdefault(x, set()).add(o)
         guards = sorted((x for x in count if len(ways[x]) == 1
                          and count[x] >= 10),
-                        key=lambda x: (x not in st.loops, -count[x]))[:5]
+                        key=lambda x: (x not in st.loops, -count[x]))[:8]
         note = self.notes.append if self.notes is not None else (lambda s: 0)
         note("the run does not end; it repeats at its end: " + ", ".join(
             f"decision {x} (line {self.lines.get(x)}) {next(iter(ways[x]))} "
             f"x{count[x]}{' (a loop test)' if x in st.loops else ''}"
-            for x in sorted(count, key=lambda x: -count[x])[:6]))
+            for x in sorted(count, key=lambda x: -count[x])[:12]))
         if not guards:
             note("no decision there always goes one way: no loop test")
         key = (w.key(), tuple(guards))
@@ -2225,6 +2227,10 @@ class Direct:
                 i = next((i for i in times if node.ext[i] == given), None)
                 if i is not None:
                     turns.append((x, i, False))
+                if put:
+                    # (and only that turn: what is past it was tried
+                    # for the run the record was put into)
+                    continue
             # the first turn past what the witness gives that something
             # read can change (the test before the loop's first read
             # has nothing behind it), else the first
@@ -2328,8 +2334,8 @@ class Direct:
             loops = [(y, next(iter(ways[y]))) for y in guards if y in st.loops]
             for w2, read in on[:6]:
                 if depth >= LATER_DEEP or time.time() >= g.deadline \
-                        or self.later_left <= 0 or went >= 2:
-                    break
+                        or self.later_left <= 0 or went:
+                    break       # (one is gone on from: they are alike)
                 self.later_left -= 5
                 r2 = self.partial(w2)
                 t2 = [(e["id"], e["outcome"]) for e in r2.events
@@ -2476,11 +2482,11 @@ class Direct:
                 if str(r.get("status")) == "00" and r.get("fields")]
             note(f"{'  ' * depth}no change ends it; thing asked {k} "
                  f"({x['_cmd'].strip()}) said the file was at its end: "
-                 f"{len(rs[:UNSTICK_TRIES])} records in its place")
+                 f"{len(rs[:LATER_TRIES])} records in its place")
             # (from the witness as its run gave it: a result for each
             # thing asked, in order)
             got = self.judge([self.with_result(node.wit, node, k, r)
-                              for r in rs[:UNSTICK_TRIES]], gain, depth, 2, k)
+                              for r in rs[:LATER_TRIES]], gain, depth, 2, k)
             if got is not None:
                 return got
         return None
@@ -2533,10 +2539,11 @@ class Direct:
                     if on({tuple(x) for x in dg["cov"]}):
                         return c, dg
                     continue
-            got = self.unstick(c, {"end": False, "trail": trail}, depth + 1,
-                               r, gain)
-            if got is not None:
-                return got
+            # (the first that gets as far is gone on from, and no
+            # other: they are alike, and each would be gone on from in
+            # turn)
+            return self.unstick(c, {"end": False, "trail": trail}, depth + 1,
+                                r, gain, put=True)
         if nest:
             for _, c, dg in ended[:2]:
                 node = self.played(c)
@@ -2551,7 +2558,7 @@ class Direct:
                 if not b:
                     continue
                 more = []
-                for w2, _, _, _ in self.changes(node, b[1])[:UNSTICK_TRIES]:
+                for w2, _, _, _ in self.changes(node, b[1])[:LATER_TRIES]:
                     # (this run ended before it asked for all that the
                     # witness has; what comes after the record is still
                     # there for the run that goes on)
