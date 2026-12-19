@@ -58,6 +58,8 @@ PARTIAL = 20000     # events of such a run looked at
 PARTIAL_FINE = 6000 # ... more, when it is looked at decision by decision
 SOON = 8000         # events a change for such a run gets past the loop
 PROBE_ALL = 20000   # an item with no more values than this: all are probed
+STUCK_SHARE = 0.2   # of the time, for runs that do not end, at most ...
+STUCK_ONE = 0.01    # ... and for one of them
 LATER_DEEP = 40     # records put in place of a file's end for one such run
 LATER_TRIES = 16    # records tried in one place, changes tried for one of them
 LATER_RUNS = 1000   # runs made for that, for one such run
@@ -1122,6 +1124,9 @@ class Direct:
         self.probe_of = {x["id"]: x for x in self.t.decisions
                          if x.get("probe") is not None}
         self.probed_seen = set()
+        self.stuck_secs = 0.0       # time given to runs that do not end
+        self.probe_secs = 0.0       # time given to probes
+        self.seconds = 1.0          # the time of the search (run())
         self.probe_misses = {}      # (decision, input) -> probes with no hit
         self.probed_all = set()     # (decision, input) given every value
         self.later_left = 0         # runs left for the later end of one run
@@ -2128,8 +2133,20 @@ class Direct:
         # (the witness then has those results)
         for i, (w, dg) in enumerate(zip(wits, digests)):
             if unstick and not dg.get("end") and self.unstuck < UNSTICK \
-                    and time.time() < g.deadline:
-                got = self.unstick(w, dg)
+                    and time.time() < g.deadline \
+                    and self.stuck_secs < STUCK_SHARE * self.seconds:
+                # (runs that do not end get a share of the time, and each
+                # of them a little of it: in a large program what is done
+                # for them would take all of it)
+                t0 = time.time()
+                was, g.deadline = g.deadline, min(
+                    g.deadline, t0 + max(STUCK_ONE * self.seconds, 2.0),
+                    t0 + STUCK_SHARE * self.seconds - self.stuck_secs)
+                try:
+                    got = self.unstick(w, dg)
+                finally:
+                    g.deadline = was
+                    self.stuck_secs += time.time() - t0
                 if got is not None:
                     w.results, digests[i] = got[0].results, got[1]
         return digests
@@ -3289,6 +3306,13 @@ class Direct:
         return sorted(out, key=lambda x: (abs(x - v), x))
 
     def probed(self, node, at, why):
+        t0 = time.time()
+        try:
+            return self.probed_(node, at, why)
+        finally:
+            self.probe_secs += time.time() - t0
+
+    def probed_(self, node, at, why):
         """The decision's probe (-fcobul-probes): the code that leads to
         it from where a copy of the run can be stopped, compiled again,
         that the runtime runs with values of its own in such a copy and
@@ -4540,6 +4564,7 @@ class Direct:
     def run(self, seconds):
         g = self.g
         g.deadline = g.t0 + seconds
+        self.seconds = max(float(seconds), 1.0)
         self.left = 0
         from witgen import Witness
         zero = Witness(origin="nothing set")
@@ -4585,6 +4610,8 @@ class Direct:
             g.log(f"unreachable: WRONG, so nothing of it is believed: taken "
                   f"although shown impossible: {wrong[:8]}")
             g.unreachable = None
+        self.stats["stuck_s"] = round(self.stuck_secs)
+        self.stats["probe_s"] = round(self.probe_secs)
         g.log(f"direct: {self.stats}")
         try:
             self.blockers()

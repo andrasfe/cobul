@@ -1203,6 +1203,10 @@ left open, by kind, and writes `blocked.jsonl` (`blockers`).
   (`Gen.play_partial`), the decision it repeats the same way at its end
   is the loop's test, and that is made to go the other way at the first
   turn past what the witness gives. `programs/ENDLESS.cbl`: 12 of 12 (3).
+  Runs that do not end get a fifth of the search's time at most, and each
+  of them a hundredth (`STUCK_SHARE`, `STUCK_ONE`): in a large program the
+  runs made for them would take it all. The log's `stuck_s` and `probe_s`
+  are the seconds given to them and to probes.
   A change counts as this run with an end when the run is as it was
   until it reads what the change gives, and still takes what it took up
   to the loop that no other run does. The changes tried are runs that
