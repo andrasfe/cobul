@@ -2465,7 +2465,9 @@ class Direct:
             # into) and still does not end: it is in another loop now
             went = 0
             loops = [(y, next(iter(ways[y]))) for y in guards if y in st.loops]
-            for w2, read in on[:6]:
+            # (in a row of records put one after another, two of them:
+            # each is a run looked at decision by decision)
+            for w2, read in on[:2 if put else 6]:
                 if depth >= LATER_DEEP or time.time() >= g.deadline \
                         or self.later_left <= 0 or went:
                     break       # (one is gone on from: they are alike)
@@ -2517,7 +2519,7 @@ class Direct:
         the record it wants.  The rule for "answers": what that statement
         gives has there what the program holds then.  None when the run
         shows no such comparison."""
-        seen = 0
+        seen, done = 0, set()
         for at in range(len(node.events) - 1, -1, -1):
             e = node.events[at]
             if e.get("ev") != "decision" or e.get("prog") != self.g.program:
@@ -2529,6 +2531,11 @@ class Direct:
                 if (part.get("op"), part.get("result")) not in (
                         ("=", False), ("<>", True)):
                     continue
+                # (a comparison is looked at the last time it was made,
+                # not every turn of the loop)
+                if (e["id"], part.get("n")) in done:
+                    continue
+                done.add((e["id"], part.get("n")))
                 sides = [self.operand(part, side)
                          for side in ("left", "right")]
                 if not all(x[0] for x in sides):
@@ -3785,7 +3792,8 @@ class Direct:
                         # (its ranges all the same, for ranges.jsonl)
                         t1 = time.time()
                         self.ranged(c, n, d, o, way, pool, compared, saves,
-                                    node)
+                                    node,
+                                    prefer=self.named_in(node.events[at]))
                         self.range_secs += time.time() - t1
                     return hit
                 cands = []
@@ -3796,10 +3804,16 @@ class Direct:
             if self.range_secs < 0.25 * self.seconds \
                     and self.range_seen.get((d, o), 0) < 3:
                 self.range_seen[(d, o)] = self.range_seen.get((d, o), 0) + 1
-                found = self.ranged(c, n, d, o, way, pool, compared, saves,
-                                    node)
+                res = self.ranged(c, n, d, o, way, pool, compared, saves,
+                                  node, raw=True,
+                                  prefer=self.named_in(node.events[at]))
                 self.range_secs += time.time() - t1
-                if found:
+                allowed = {}
+                for again in range(3):
+                    found = self.range_cands(res, node, allowed) \
+                        if res else []
+                    if not found:
+                        break
                     self.stats["probe_cands"] = \
                         self.stats.get("probe_cands", 0) + len(found)
                     hit = self.many(found, want, why)
@@ -3808,7 +3822,28 @@ class Direct:
                             self.stats.get("probe_hits", 0) + 1
                         self.stats["range_runs"] = \
                             self.stats.get("range_runs", 0) + 1
+                        if again:
+                            self.stats["range_refined"] = \
+                                self.stats.get("range_refined", 0) + 1
                         return hit
+                    if again == 2 or time.time() >= g.deadline:
+                        break
+                    # The run left the way before this decision: an
+                    # earlier one that the same inputs go into went the
+                    # other way.  Its ranges, with which it goes as it
+                    # went, cut this one's: a value in both.
+                    t1 = time.time()
+                    more = self.kept_by(node, at, found[0][0])
+                    self.range_secs += time.time() - t1
+                    if os.environ.get("COBUL_PROBE_LOG"):
+                        g.log(f"refine: {want} round {again}: tried "
+                              f"{[h for _, h in found][:3]}; kept_by gives "
+                              f"{sorted(more) if more else more}; places "
+                              f"{[(nm, [self.place(x) for x in res['places'][nm]][:3]) for nm in res['deps']]}")
+                    if not more:
+                        break
+                    for where_, test in more.items():
+                        allowed.setdefault(where_, []).append(test)
             if not cands and len({x.f["name"] for x in pool}) >= 2:
                 t1 = time.time()
                 if self.pair_secs < PAIR_SHARE * self.seconds:
@@ -3846,7 +3881,23 @@ class Direct:
             + len(out)
         return out + [{}] * (len(trials) - len(out))
 
-    def ranged(self, c, n, d, o, way, pool, compared, saves, node):
+    def named_in(self, e):
+        """the items a decision's condition names in a run's event, and
+        the items inside them"""
+        out = []
+        for part in e.get("parts", ()):
+            for side in ("left", "right"):
+                name = self.operand(part, side)[1]
+                f = self.t.field(name.partition("(")[0]) if name else None
+                if f is None:
+                    continue
+                out.append(f["name"])
+                if f["type"] == "group":
+                    out += [x["name"] for x in self.t.elementary(f["id"])]
+        return out
+
+    def ranged(self, c, n, d, o, way, pool, compared, saves, node,
+               keep=False, raw=False, prefer=()):
         """A decision as a function of its inputs, and the ranges of each
         input for which it goes the other way.
 
@@ -3867,14 +3918,19 @@ class Direct:
         combination: those with which the decision goes the other way
         (and the tests on the way go as they went) are its solutions,
         each a box: a range for every input.  [(witness, how)] for some
-        of them, and self.ranges has the boxes."""
+        of them, and self.ranges has the boxes.  keep: the boxes with
+        which it goes as it went.  raw: what was found, for
+        range_cands()."""
         places = {}
         for src in pool:
             if src.f.get("id") is not None and not self.t.dims(src.f):
                 places.setdefault(src.f["name"], []).append(src)
-        names = list(places)[:RANGE_INPUTS * 2]
+        # (what the condition names first: a paragraph may be given
+        # many items that this decision has nothing to do with)
+        names = sorted(places, key=lambda nm: nm not in prefer)[
+            :RANGE_INPUTS * 2]
         if not names:
-            return []
+            return None if raw else []
         fs = {nm: places[nm][0].f for nm in names}
 
         def text(nm, x):
@@ -3989,14 +4045,14 @@ class Direct:
 
         base = ask([{}])[0]
         if base is None:
-            return []
+            return None if raw else []
         first = {nm: classes_of(nm, {}) for nm in names
                  if time.time() < t_end}
         # the inputs that the decision depends on, as far as is seen
         deps = [nm for nm, cl in first.items()
                 if len({x[2] for x in cl}) > 1][:RANGE_INPUTS]
         if not deps:
-            return []
+            return None if raw else []
 
         def rep(nm, cl):
             """one value of a class: the one it has now, else the nearest
@@ -4057,15 +4113,16 @@ class Direct:
         got = ask([{nm: r for nm, (r, _) in zip(deps, combo)}
                    for combo in combos])
         hits = [combo for combo, g_ in zip(combos, got)
-                if g_ is not None and g_[0] != o]
+                if g_ is not None and (g_[0] == o) == keep]
         self.stats["ranged"] = self.stats.get("ranged", 0) + 1
         if not hits:
-            return []
-        self.stats["range_hits"] = self.stats.get("range_hits", 0) + 1
+            return None if raw else []
+        if not keep:
+            self.stats["range_hits"] = self.stats.get("range_hits", 0) + 1
         # those that change fewest inputs first; the box of each
         hits.sort(key=lambda combo: sum(
             1 for nm, (r, _) in zip(deps, combo) if r != now[nm]))
-        boxes = self.ranges.setdefault((d, not o), [])
+        boxes = self.ranges.setdefault((d, o if keep else not o), [])
         for combo in hits[:4]:
             box = {}
             for nm, (r, cl) in zip(deps, combo):
@@ -4075,36 +4132,161 @@ class Direct:
                     box[nm] = {"values": cl[3][:8]}
             if box not in boxes and len(boxes) < 8:
                 boxes.append(box)
+        res = {"deps": deps, "places": places, "fs": fs, "now": now,
+               "hits": hits, "whole": whole}
+        return res if raw else self.range_cands(res, node)
+
+    @staticmethod
+    def place(src):
+        """the bytes of the input a place is, however the item is called
+        that is had from them; None when that cannot be said"""
+        if src.kind == "entry":
+            return ("entry", src.item, src.off, src.n)
+        if src.kind == "res" and len(src.pieces) == 1:
+            return ("res", src.k, src.pieces[0][0], src.pieces[0][1],
+                    src.pieces[0][3])
+        return None
+
+    def range_cands(self, res, node, allowed=None):
+        """ranged(): witnesses for some of the boxes found, each input
+        put where it is had from.  allowed: {place: [what a value there
+        has to be for decisions before this one to go as they went]}
+        (kept_by): the value of a class that is one of those."""
+        deps, places, fs, now, hits = (res[k] for k in (
+            "deps", "places", "fs", "now", "hits"))
+
+        def text(nm, x):
+            if fs[nm].get("type") == "numeric":
+                return f"{x:.{max(int(fs[nm].get('scale') or 0), 0)}f}"
+            return x
         out = []
         # (those that change least, and two from elsewhere among them:
         # the whole run has more to say about a value than the probe)
         some = [hits[0], *hits[1:2], hits[len(hits) // 2], hits[-1]]
+        if allowed:
+            some = hits[:40]
         for combo in [x for i, x in enumerate(some) if x not in some[:i]]:
-            changed = [(nm, r) for nm, (r, _) in zip(deps, combo)
-                       if r != now[nm]]
-            if not changed:
-                continue
-            how = " and ".join(f"{nm} = {text(nm, r)!r}" for nm, r in changed) \
-                + " (ranges)"
             # (each input where it is had from: the first place of each,
             # the second of each ...)
-            for i in range(min(4, max(len(places[nm]) for nm, _ in changed))):
-                w2 = node.wit
-                for nm, r in changed:
+            for i in range(min(4, max(len(places[nm]) for nm in deps))):
+                w2, changed = node.wit, []
+                for nm, (r, cl) in zip(deps, combo):
                     src = places[nm][min(i, len(places[nm]) - 1)]
-                    if w2 is None:
-                        break
+                    tests = (allowed or {}).get(self.place(src), ())
+                    v = r
+                    if any(not t(v) for t in tests):
+                        ok = [x for x in cl[3] if all(t(x) for t in tests)]
+                        if not ok:
+                            w2 = None
+                            break
+                        v = min(ok, key=lambda x: abs(x - now[nm])) \
+                            if fs[nm].get("type") == "numeric" else ok[0]
+                    if v == now[nm]:
+                        continue
+                    changed.append((nm, v))
                     if fs[nm].get("type") == "numeric":
-                        w2 = self.with_number(w2, src, r)
+                        w2 = self.with_number(w2, src, v)
                     else:
-                        data = self.encode(fs[nm], r)
+                        data = self.encode(fs[nm], v)
                         if data is None:
-                            data = r.encode("latin-1", "replace").ljust(
+                            data = v.encode("latin-1", "replace").ljust(
                                 fs[nm]["size"])
                         w2 = self.with_bytes(w2, src, data)
-                if w2 is not None:
-                    out.append((w2, how))
+                    if w2 is None:
+                        break
+                if w2 is not None and changed:
+                    how = " and ".join(f"{nm} = {text(nm, v)!r}"
+                                       for nm, v in changed) + " (ranges)"
+                    if all(w2.key() != x.key() for x, _ in out):
+                        out.append((w2, how))
+            if len(out) >= 16:
+                break
         return out
+
+    def inputs_at(self, node, at, info):
+        """probed(): where the inputs of a decision's probe may be had
+        from in a run (as the compiler says them: the items its way
+        reads before it writes them)"""
+        found = []
+        for fid in info.get("probe_inputs") or ():
+            f = self.t.fields[fid]
+            if self.t.dims(f):
+                continue
+            for x in (self.t.elementary(fid) if f["type"] == "group" else [f]):
+                if not self.t.dims(x):
+                    found += self.sources(x["name"], node, at)[:12]
+        return found
+
+    def kept_by(self, node, at, w2):
+        """ranged(): a value from a decision's box was run whole and the
+        run left the way before the decision: at an earlier decision
+        that the same input goes into.  The ranges of that one's inputs
+        with which it goes as it went ({place: test of a value}), for a
+        value that is in both; None when it cannot be said."""
+        g = self.g
+        self.stats["runs"] += 1
+        dg = self.plays([w2], unstick=False)[0]
+        t2 = [tuple(x) for x in dg.get("trail", ())]
+        k = next((i for i, (p_, q) in enumerate(zip(t2, node.trail))
+                  if p_ != q), None)
+        if os.environ.get("COBUL_PROBE_LOG"):
+            g.log(f"kept_by: at {at}, differs at {k}: "
+                  f"{node.trail[k] if k is not None and k < len(node.trail) else None} "
+                  f"line {self.lines.get(node.trail[k][0]) if k is not None and k < len(node.trail) else None}"
+                  f" end {dg.get('end')} len {len(t2)}/{len(node.trail)}")
+        if k is None or k >= at:
+            return None
+        e, oe = node.trail[k]
+        info = self.probe_of.get(e)
+        if info is None or e in self.probe_bad:
+            return None
+        found = self.inputs_at(node, k, info)
+        if not found:
+            return None
+        c2 = g.probe_copy(node.wit, e, sum(1 for x, _ in node.trail[:k + 1]
+                                           if x == e))
+        self.stats["probe_copies"] = self.stats.get("probe_copies", 0) + 1
+        if c2 is None:
+            return None
+        try:
+            pool = []
+            for src in self.same_now(c2, node, found):
+                if sum(1 for x in pool
+                       if x.f["name"] == src.f["name"]) < 8 \
+                        and src not in pool:
+                    pool.append(src)
+            saves = info.get("probe_saves")
+            base = c2.probe(info["probe"], [[]], brief=True,
+                            bases=saves)[0].get("decisions", [])
+            way = [(x["id"], x["outcome"]) for x in base if x["id"] != e]
+            res = self.ranged(c2, info["probe"], e, oe, way, pool, set(),
+                              saves, node, keep=True, raw=True,
+                              prefer=self.named_in(node.events[k]))
+        except (CobulError, OSError, socket.timeout):
+            return None
+        finally:
+            g.shut(c2)
+        if not res:
+            return None
+        self.stats["range_kept"] = self.stats.get("range_kept", 0) + 1
+        out = {}
+        for j, nm in enumerate(res["deps"]):
+            if res["fs"][nm].get("type") == "numeric":
+                spans = sorted({(combo[j][1][0], combo[j][1][1])
+                                for combo in res["hits"]})
+
+                def test(x, spans=spans):
+                    return isinstance(x, (int, float)) and any(
+                        lo <= x <= hi for lo, hi in spans)
+            else:
+                vals = {x for combo in res["hits"] for x in combo[j][1][3]}
+
+                def test(x, vals=vals):
+                    return x in vals
+            for src in res["places"][nm]:
+                if self.place(src) is not None:
+                    out[self.place(src)] = test
+        return out or None
 
     def same_now(self, c, node, srcs):
         """probed(): the places an item may be had from, those that hold

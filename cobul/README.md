@@ -532,7 +532,12 @@ program's function with entry -30 so that it jumps to the probe, reports
 every decision the probe makes as a decision event would (`{"id",
 "outcome", "parts"}`), and puts every data item back as it was. A trial costs
 microseconds (a thousand in 5 ms for `programs/PROBECALC.cbl`), and the copy
-goes on afterwards as if nothing had been tried. A copy that a signal ends
+goes on afterwards as if nothing had been tried. A probe runs on a stack of
+its own (a thread the command waits for): it is the program's own function
+entered once more, the function of a large program has a frame of megabytes
+when the C compiler does not optimise (791 KB for 52,000 lines of the
+simplest statements), and a process that runs out of stack ends without a
+word. A copy that a signal ends
 anywhere else says so with its last word, in place of a reply or a stop:
 `{"ok":false,"fatal":true,"error":"the copy ended on signal 11 in a probe:
 its code"}` (`Session` raises it as a `CobulError`). With `"bases": [...]` (the
@@ -603,6 +608,13 @@ boxes: `{"decision": 373, "outcome": true, "line": 213, "boxes":
 "all": true}}, ...]}` (`all`: every value of the item was tried, the range
 is exact; else its ends are as near as halving found them; an item of text
 has `values`). For whoever wants values at the ends of a range.
+A value from a box may still not be the run: an earlier decision that the
+same input goes into went the other way with it (a date that has to be
+after a first day before it is looked at any further). The whole run says
+where it left the way; that decision's ranges with which it goes as it went
+are worked out the same way (`kept_by`), and the next values are taken from
+both (`range_cands`), three times at most: the conditions of a path, added
+one at a time as they get in the way. `range_kept` in the stats.
 `programs/PROBEPAIR.cbl` (a kind and a class that go together: 580 trials,
 where every pair of values is 9,025), `programs/PROBEMOD.cbl` (a check digit:
 one number in every 97, each a class). What follows is for what this leaves.

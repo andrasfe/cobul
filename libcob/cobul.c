@@ -38,6 +38,7 @@
 #ifndef	_WIN32
 #include <signal.h>
 #include <setjmp.h>
+#include <pthread.h>
 #include <fcntl.h>
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -2341,7 +2342,7 @@ cob_cobul_probe_fail (const int code)
 }
 
 static const char *
-cmd_probe (const struct jv *cmd, struct sb *out)
+cmd_probe_ (const struct jv *cmd, struct sb *out)
 {
 	static const int	sigs[] = { SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT };
 	const struct act	*a = top_act ();
@@ -2504,6 +2505,61 @@ cmd_probe (const struct jv *cmd, struct sb *out)
 	cob_free (save);
 	cob_free (keep);
 	return NULL;
+}
+
+/* A probe is the program's own function, entered once more while it is
+   under way: its frame comes on top of the one in use, and the function
+   of a large program has a frame of megabytes (every temporary of every
+   statement, when the C compiler does not optimise).  On the stack the
+   program runs on there may be no room for a second one, and a process
+   that runs out of stack ends without a word.  So a probe has a stack of
+   its own: a thread that the command waits for. */
+struct probe_job {
+	const struct jv	*cmd;
+	struct sb	*out;
+	const char	*err;
+};
+
+static void *
+probe_thread (void *arg)
+{
+	struct probe_job	*j = arg;
+
+	j->err = cmd_probe_ (j->cmd, j->out);
+	return NULL;
+}
+
+static const char *
+cmd_probe (const struct jv *cmd, struct sb *out)
+{
+	static const size_t	sizes[] = { (size_t)1 << 30, (size_t)256 << 20,
+					    (size_t)64 << 20 };
+	struct probe_job	j;
+	size_t			i;
+
+	j.cmd = cmd;
+	j.out = out;
+	j.err = NULL;
+	if (getenv ("COBUL_PROBE_SAME_STACK")) {
+		return cmd_probe_ (cmd, out);	/* (to see what that does) */
+	}
+	for (i = 0; i < sizeof (sizes) / sizeof (sizes[0]); i++) {
+		pthread_attr_t	at;
+		pthread_t	t;
+		int		made;
+
+		if (pthread_attr_init (&at)) {
+			break;
+		}
+		made = !pthread_attr_setstacksize (&at, sizes[i])
+		    && !pthread_create (&t, &at, probe_thread, &j);
+		pthread_attr_destroy (&at);
+		if (made) {
+			pthread_join (t, NULL);
+			return j.err;
+		}
+	}
+	return cmd_probe_ (cmd, out);	/* (no such stack: on this one) */
 }
 
 static const char *
