@@ -1745,6 +1745,26 @@ tape does not fit. Such a run was kept with what the replay took and
 counted in `real_mismatch`; it is now dropped (`real_unfit` in the
 stats), so every witness there is replays.
 
+### Where a decision has what it tests from, measured (`scan.py`, `--scan`)
+
+The search has a model of how a value gets from the input to the item a
+decision tests (`sources()`), put together from what the statements say.
+Where the model is wrong a value is put on the tape and does not arrive,
+and nothing says so. `scan.py` asks the program instead: for a decision
+and a witness whose run comes to it, the run is made once more, stopped
+at each thing it asks of the outside (a mark at each); then each byte of
+each thing it was given before the decision is changed in a copy from the
+mark before it (halves first, so bytes that change nothing cost little),
+and the copy's decisions are compared with the run's. What the decision
+compares then either changes with the run coming to it the same way
+(`tracks`: the bytes it is had from, each with the place it lands in),
+or changes only where an earlier decision went the other way (`after`: a
+switch set under it, or what a record the run was not given would set),
+or does not change. The bytes that turn an earlier decision first name
+that decision. No search and no model; some hundred copies a second.
+`programs/SCANNED.cbl` has one of each kind. It is a measurement for now:
+the search does not use it yet.
+
 ### Programs it was not made on (`sweep.py`)
 
 What witgen does with a program it has never seen is what it is worth.

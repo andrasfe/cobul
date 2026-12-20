@@ -3116,6 +3116,16 @@ def main(argv=None) -> int:
                     "witnesses.jsonl); --explain-id picks one")
     ap.add_argument("--explain-id", type=int, metavar="N",
                     help="with --explain: witness N")
+    ap.add_argument("--scan", metavar="DECISIONS",
+                    help="no search: for these decisions (numbers, or "
+                    "blocked[:N] for those most open outcomes wait for), "
+                    "which bytes of what a witness's run was given does "
+                    "what they compare depend on.  Measured by changing "
+                    "each byte in a copy of the run (scan.py).  Needs "
+                    "--scan-from")
+    ap.add_argument("--scan-from", metavar="WITNESSES.jsonl",
+                    help="the witnesses for --scan (an earlier run's "
+                    "witnesses.jsonl; its blocked.jsonl is beside it)")
     ap.add_argument("--goal-lines", metavar="LINES",
                     help="the lines of the source whose decisions count "
                     "and are aimed at: 120-3400,3900-4100 or @FILE with "
@@ -3194,6 +3204,11 @@ def main(argv=None) -> int:
     if g.goals is not None:
         g.log(f"{len(g.goals)} of {len(g.table.decisions)} decisions are "
               f"asked for; the others are run and not counted")
+    if a.scan:
+        import scan
+        rc = scan.run(g, a.scan, a.scan_from, max(a.seconds, 60), g.log)
+        g.close()
+        return rc
     if a.explain:
         from direct import Direct
         d, _, o = a.explain.partition(",")

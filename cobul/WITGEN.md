@@ -132,6 +132,8 @@ A program with parameters gets a driver of its own, `WITRUN`.
 | `--entry NAME` | for CICS: `EIBCALEN`, `EIBAID` | an item of the main program that is an input. Not needed for CICS programs, nor for parameters |
 | `--explain D,T` or `D,F` | | no search: say why decision D does not go that way (true or false) in an earlier run's witnesses. Needs `--explain-from`. Section 8a |
 | `--explain-from FILE` | | the `witnesses.jsonl` of an earlier run, for `--explain`. `--explain-id N` picks witness N; without it the first that comes to the decision |
+| `--scan DECISIONS` | | no search: which bytes of what a run was given does what these decisions compare depend on. Numbers, or `blocked` for those most open outcomes wait for. Needs `--scan-from`. Section 8a, step 8 |
+| `--scan-from FILE` | | the `witnesses.jsonl` of an earlier run, for `--scan` |
 | `--skip-paragraphs REGEX` | | the decisions of paragraphs whose name matches are not counted and not aimed at. For a program with code around it that is not its own. Section 8a, step 7 |
 | `--goal-lines LINES` | | the same by lines: `120-3400,3900-4100`, or `@FILE` with such a list. Only decisions on these lines of the source count |
 | `--ends NAME` | `CEE3ABD`, `ILBOABN0` | a program whose `CALL` does not return, such as an abend routine: the run ends there. Repeatable; adds to the two |
@@ -955,6 +957,36 @@ and `report.txt.json` has `goal_outcomes_possible`, `goal_outcomes_covered`
 and `goal_outcomes_impossible`; a line of `not_reached.jsonl` has `"asked":
 false` for an outcome that is not. On that program, 60 seconds: 136 of the
 program's 138 outcomes with the option, 130 without.
+
+**8. Where a decision has what it tests from** (no search; seconds):
+
+```
+cobul/witgen.py --source PROG.cbl -I COPYBOOKS --out found-scan \
+    --scan blocked --scan-from found/witnesses.jsonl
+```
+
+`blocked` takes the twelve decisions that most open outcomes wait for
+(`blocked:30` for thirty); `--scan 12,40` names decisions. For each, a
+witness whose run comes to it is run once more; then every byte of
+everything that run was given before the decision is changed, one at a
+time, in a copy that goes on from there, and what the decision compares is
+looked at again. Nothing is assumed about how the program moves its data:
+the program is asked.
+
+```
+scan: decision 1 (line 35) went true at 1 of 2 decisions of w0003: 2 things given before it, 9 bytes, 11 copies in 0.0 s
+scan:   test 1 left [numeric(7) WORKING-STORAGE >]: tracks 5 input bytes of 1 things given (the 1. asked)
+```
+
+| It says | Meaning |
+|---|---|
+| `tracks N input bytes` | the item has its value from those bytes: a value put there arrives |
+| `changes only after an earlier decision went the other way` | the item is set under that decision (a switch, a code), or by a record this run was not given: that decision is the one to turn |
+| `no byte tried changes it` | nothing this run was given reaches it: a constant, or something only another record or another path sets |
+| `input bytes that turn an earlier decision first: decision X ...` | those bytes are tested on the way: X stands between them and this decision |
+
+`scan.jsonl` in `--out` has the same with the places (which thing asked,
+which byte). Printed are numbers, lines, sizes and counts only.
 
 How each of these works is in `README.md` of this directory ("The
 whole-run search").

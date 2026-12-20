@@ -498,3 +498,37 @@ def test_what_is_not_the_programs_own_is_run_and_not_counted(tmp_path_factory):
     goals = witgen.goals_of(Table(out / "build" / "ONEREAD.cobul.json"),
                             lines=f"{first[0]}-{first[1]}")
     assert goals == {d["id"] for d in own}
+
+
+def test_what_a_decision_tests_is_traced_by_changing_the_input(tmp_path_factory):
+    """--scan (scan.py): each byte of what a witness's run was given is
+    changed in a copy of the run, and what a decision compares is looked
+    at again.  programs/SCANNED.cbl has one of each: a date copied from
+    the record part by part (it tracks those four bytes), a total worked
+    out from the record (it tracks the five of the amount), and a mark
+    that is a literal set under an earlier decision (it changes only in
+    runs in which that decision went the other way)."""
+    out, rep = search(tmp_path_factory, "scanned", own_program("SCANNED"),
+                      seconds=30)
+    assert rep["outcomes_covered"] == rep["outcomes_possible"] == 8
+    table = json.loads((out / "build" / "SCANNED.cobul.json").read_text())
+    kind, date, total, mark = [d["id"] for d in sorted(
+        table["decisions"], key=lambda d: d["line"])]
+    there = tmp_path_factory.mktemp("scan") / "out"
+    assert witgen.main(["--source", str(own_program("SCANNED")), "--out",
+                        str(there), "--scan", f"{date},{total},{mark}",
+                        "--scan-from", str(out / "witnesses.jsonl")]) == 0
+    got = {(r["decision"], r["went"]): r for r in map(
+        json.loads, (there / "scan.jsonl").open())}
+    # the date, where it is one: its four bytes are the record's first four
+    side, = got[date, False]["sides"]
+    assert sorted(t[2] for t in side["tracks"]) == [0, 1, 2, 3]
+    assert sorted(t[3][0] for t in side["tracks"]) == [0, 1, 2, 3]
+    # the total: the five bytes of the amount
+    side, = got[total, True]["sides"]
+    assert sorted(t[2] for t in side["tracks"]) == [4, 5, 6, 7, 8]
+    # the mark, where it is set: no byte of the record is in it; the byte
+    # of the kind turns the decision it is set under
+    side, = got[mark, True]["sides"]
+    assert side["tracks"] == [] and [a[2] for a in side["after"]] == [9]
+    assert got[mark, True]["turn_first"][0][0] == kind
