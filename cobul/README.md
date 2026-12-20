@@ -1795,6 +1795,11 @@ by design and one makes more events than `--max-events` in its one run
   of them, checked against `libcob/intrinsic.c` by a test.
 - When the solver's model and a witness differ, the log says at which
   decision.
+- **A source with an error ended the compiler with a signal.** `-fcobul`
+  collects the cross-reference of every program (which paragraph uses
+  which item); GnuCOBOL's code for that takes a name that is not defined
+  for a field (its own `-Xref` ends the same way). The compiler now says
+  what is wrong and ends with status 1 (`cobc_xref_set_receiving`).
 
 ### Specter's witnesses
 

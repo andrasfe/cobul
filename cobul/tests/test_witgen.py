@@ -230,6 +230,30 @@ def test_a_program_without_a_decision_has_its_one_run(tmp_path):
     assert (out / "w0000.tape.jsonl").exists()
 
 
+def test_an_error_in_the_source_is_a_message_not_a_signal(tmp_path):
+    """A name that is not defined, where it is written to: the compiler
+    says so and ends with status 1.  With -fcobul it collects the
+    cross-reference of every program, and took the name for a field: it
+    ended with a signal."""
+    source = tmp_path / "UNDEF.cbl"
+    source.write_text(
+        "       IDENTIFICATION DIVISION.\n"
+        "       PROGRAM-ID. UNDEF.\n"
+        "       DATA DIVISION.\n"
+        "       WORKING-STORAGE SECTION.\n"
+        "       01  WS-A PIC 9.\n"
+        "       PROCEDURE DIVISION.\n"
+        "           MOVE 1 TO WS-NOT-THERE\n"
+        "           ADD 1 TO WS-NOT-THERE GIVING WS-ALSO-NOT\n"
+        "           IF WS-A = 1 DISPLAY 'ONE' END-IF\n"
+        "           GOBACK.\n")
+    r = run([FORK_COBC, "-x", "-fcobul", "-fcobul-decisions", "-fcobul-code",
+             "-fcobul-probes", *BASE_FLAGS, "-o", tmp_path / "UNDEF", source],
+            cwd=tmp_path)
+    assert r.rc == 1, (r.rc, r.err.decode()[-500:])
+    assert b"'WS-NOT-THERE' is not defined" in r.err
+
+
 def test_the_logs_go_where_they_are_told(tmp_path):
     """--logs names the directory for witgen.log and, for each witness,
     the events of its real run and what the program displayed.  Nothing

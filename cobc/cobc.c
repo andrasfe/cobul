@@ -5903,6 +5903,17 @@ cobc_xref_set_receiving (const cb_tree target_ext)
 	if (!CB_REF_OR_FIELD_P (target)) {
 		return;
 	}
+	/* cobul: a name that is not defined (the error is reported where it
+	   is used) refers to no field.  -fcobul collects the cross-reference
+	   for every program, so this is come to with such a name; taking it
+	   for a field wrote into memory that is not one, and the compiler
+	   ended with a signal in place of its message. */
+	if (CB_REFERENCE_P (target)) {
+		cb_tree	resolved = cb_ref (target);
+		if (resolved == cb_error_node || !CB_FIELD_P (resolved)) {
+			return;
+		}
+	}
 	target_fld = CB_FIELD_PTR (target);
 	target_fld->count++;
 #ifdef COB_INTERNAL_XREF
