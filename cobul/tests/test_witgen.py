@@ -199,16 +199,31 @@ def test_a_cics_program_from_its_source(tmp_path):
     assert r.rc == 0 and r.out.strip() in (b"MANY", b"FEW")
 
 
+NOPERIOD = """\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. NOPERIOD
+       AUTHOR. COBUL.
+       PROCEDURE DIVISION.
+           DISPLAY 'ONE RUN'.
+           GOBACK.
+"""
+
+
 def test_a_program_without_a_decision_has_its_one_run(tmp_path):
-    """NOPERIOD has no period after its name (IBM's compiler takes that),
-    no paragraph and no decision: it compiles, and its run is a witness
-    that is needed, with a tape."""
-    text = own_program("NOPERIOD").read_text()
-    closed = witgen.closed_program_id(text)
+    """No period after the name in PROGRAM-ID (IBM's compiler takes
+    that), no paragraph and no decision: it compiles, and its run is a
+    witness that is needed, with a tape.  (The source is here and not in
+    programs/: the compiler alone does not take it.)"""
+    closed = witgen.closed_program_id(NOPERIOD)
     assert "PROGRAM-ID. NOPERIOD." in closed
-    assert len(closed.splitlines()) == len(text.splitlines())
+    assert len(closed.splitlines()) == len(NOPERIOD.splitlines())
     assert witgen.closed_program_id(closed) == closed
-    out, rep = from_source(tmp_path, "NOPERIOD", "--seconds", "20")
+    source = tmp_path / "NOPERIOD.cbl"
+    source.write_text(NOPERIOD)
+    out = tmp_path / "found"
+    assert witgen.main(["--source", str(source), "--out", str(out),
+                        "--seconds", "20", "--threads", "1"]) == 0
+    rep = json.loads((out / "report.txt.json").read_text())
     assert rep["outcomes_possible"] == 0
     assert rep["witnesses"] == 1 and rep["witnesses_needed"] == [0]
     assert rep["stats"]["real_mismatch"] == 0

@@ -1787,7 +1787,6 @@ by design and one makes more events than `--max-events` in its one run
   settled.
 - **A program without a decision has one run**, and that run is its
   witness (there was none: nothing in it was "new").
-  `programs/NOPERIOD.cbl`.
 - **Intrinsic functions that are given a count of their arguments.** The
   solver calls the runtime's functions; its list of those that take a
   count had the ones programs had used so far, and on Apple's arm64 such
