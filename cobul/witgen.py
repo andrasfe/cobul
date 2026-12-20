@@ -1465,7 +1465,16 @@ class Gen:
         name = f"w{len(self.witnesses):04d}"
         rc, events = self.real_run(wit, name)
         real = self.coverage(events)
-        if real != cov or rc == 96:
+        if rc == 96:
+            # the tape is not a run of the program (it ended before the
+            # program did, or an entry is for another call): nothing to
+            # replay, so no witness
+            self.stats["real_unfit"] = self.stats.get("real_unfit", 0) + 1
+            (self.out / f"{name}.tape.jsonl").unlink(missing_ok=True)
+            for f in self.log_files(name):
+                f.unlink(missing_ok=True)
+            return None
+        if real != cov:
             self.stats["real_mismatch"] += 1
             self.log(f"   real run of {name} differs from its copy: "
                      f"status {rc}, {len(real)} against {len(cov)} outcomes")

@@ -81,6 +81,7 @@ HOT = 300           # runs whose events are held in memory
 WRITERS = 6         # decisions that could set an item, tried for one decision
 DIGITS = 800        # values one digit from a known one, for one item
 LATER = 1 << 30     # in the list: after everything that is asked for
+FIRST = 99999       # ... and before it: as much as any arm can open
 CLASSES = {"NUMERIC": (b"0", b"A"), "ALPHABETIC": (b"A", b"1"),
            "ALPHABETIC-UPPER": (b"A", b"a"), "ALPHABETIC-LOWER": (b"a", b"A")}
 MIRROR = {"=": "=", "<>": "<>", "<": ">", ">": "<", "<=": ">=", ">=": "<="}
@@ -3139,7 +3140,10 @@ class Direct:
         if node.wit.id is None or not node.externals:
             return
         self.count += 1
-        heapq.heappush(self.heap, (0, 0, -1, len(node.trail) // 512,
+        # (first in line: what the outside gives is the program's input,
+        # and no file, one record and many is where tests begin.  It is
+        # as much as an arm that opens the whole program.)
+        heapq.heappush(self.heap, (0, 0, -FIRST, len(node.trail) // 512,
                                    -node.wit.id, self.count, None,
                                    (node, None), "w%04d" % node.wit.id))
 

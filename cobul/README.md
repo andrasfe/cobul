@@ -1725,6 +1725,26 @@ them the program's): 136 of the program's 138 outcomes in 60 seconds with
 them after 29 seconds, not 36). Test: `test_direct.py`
 (`programs/ONEREAD.cbl` with its reading routine taken as not its own).
 
+**What the outside gives comes first.** Each thing a witness asked of the
+outside with each other result, and more rounds of what it asked again
+and again (more records of a file), were on the list with the weight of
+an arm that opens one decision, behind every arm that opens more. No
+file, one record and many is where tests of a program that reads begin,
+and what a loop over a file does with its records is most of such a
+program: they are now first in line (`FIRST`). The four CardDemo batch
+programs under a mock harness, their own outcomes, 90 seconds: `CBACT04C`
+123 of 124 (77 before; half of them after 2 seconds, not 94), `CBTRN02C`
+95% after 18 seconds (52), `CBTRN03C` after 10 (36), `CBTRN01C` as before.
+CardDemo as it is (33 programs, 60 seconds each, the search alone) and the
+two sets below: the same within what two runs differ by.
+
+**A tape that is not a run is no witness.** A run in a copy may take a
+way the program itself does not when its tape is played (a label of a
+HANDLE that CICS would not take): the replay ends with status 96, the
+tape does not fit. Such a run was kept with what the replay took and
+counted in `real_mismatch`; it is now dropped (`real_unfit` in the
+stats), so every witness there is replays.
+
 ### Programs it was not made on (`sweep.py`)
 
 What witgen does with a program it has never seen is what it is worth.
