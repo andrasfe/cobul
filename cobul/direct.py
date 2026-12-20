@@ -1148,6 +1148,7 @@ class Direct:
                          if x.get("probe") is not None}
         self.probed_seen = set()
         self.stuck_secs = 0.0       # time given to runs that do not end
+        self.stuck_one = None       # (the time of one such run, its latest end)
         self.pair_secs = 0.0        # time given to two inputs at once
         self.range_secs = 0.0       # time given to ranges (ranged)
         self.range_seen = {}        # (decision, way) -> times worked out
@@ -2233,17 +2234,28 @@ class Direct:
                 # more: see later())
                 self.stuck_most = min(
                     g.deadline, left, t0 + max(STUCK_NEW * self.seconds, 8.0))
-                was, g.deadline = g.deadline, min(
-                    g.deadline, t0 + max(STUCK_ONE * self.seconds, 2.0), left)
+                one = max(STUCK_ONE * self.seconds, 2.0)
+                was, g.deadline = g.deadline, min(g.deadline, t0 + one, left)
+                # (its time is for the changes that are tried: the run is
+                # first made again as far as it gets, which may take as
+                # long as that by itself; see unstick())
+                self.stuck_one = (one, min(was, left))
                 try:
                     got = self.unstick(w, dg)
                 finally:
-                    g.deadline = was
+                    g.deadline, self.stuck_one = was, None
                     self.stuck_secs += time.time() - t0
                 if got is not None:
                     w.results, digests[i] = got[0].results, got[1]
                     w.rules = list(got[0].rules)
         return digests
+
+    def replayed(self, depth):
+        """The run that does not end was made again as far as it gets:
+        its time (plays()) is for what is tried from here on"""
+        if not depth and self.stuck_one:
+            one, most = self.stuck_one
+            self.g.deadline = min(most, time.time() + one)
 
     def unstick(self, w, dg, depth=0, r=None, gain=None, ended=(), floor=0,
                 put=False, again=False):
@@ -2274,6 +2286,7 @@ class Direct:
                 return None
             self.stuck_seen[key0] = None
             r = self.partial(w)
+            self.replayed(depth)
             trail = [(e["id"], e["outcome"]) for e in r.events
                      if e.get("ev") == "decision" and e.get("prog") == g.program]
         tail = trail[-4000:]
@@ -2312,6 +2325,7 @@ class Direct:
             r = self.play(w)
             if not r.events:
                 r = self.partial(w)
+            self.replayed(depth)
         node = self.as_node(w, r.events, r.externals)
         given = len(w.results)
         if depth < LATER_DEEP and time.time() < g.deadline:
