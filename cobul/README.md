@@ -1698,6 +1698,33 @@ the same way on this machine: the same 89 tests fail in both, all of them
 because the macOS linker prints a deprecation warning for every module it
 builds.
 
+### Code that is not the program's own (`--skip-paragraphs`, `--goal-lines`)
+
+A program is often compiled with code that is not its own: a harness that
+stands in for its files and sets its items, routines a generator added.
+To the compiler those decisions are as good as any, and they can be three
+quarters of all there are. A search that counts them all reports how well
+it covers the harness, and spends its turns there.
+
+`witgen.goals_of` makes the set of decisions that are asked for, from a
+regular expression for the paragraphs that are not the program's or from
+the lines of the source that are. Nothing else changes in how a run is
+made: every decision is still run and can be turned, since the way to the
+program's own leads through the others. What changes is what is aimed at:
+
+- `Direct.open_targets` has only outcomes that are asked for, so the
+  pursuits and the count of what is left are about those;
+- `Static.weight`, what an arm opens, counts only decisions that are asked
+  for, so an arm of the harness that leads to none opens nothing;
+- on the list, an outcome that is not asked for and opens nothing that is
+  waits until the others have had their turns (`LATER`).
+
+CardDemo's `CBTRN02C` under Specter's mock harness (279 decisions, 69 of
+them the program's): 136 of the program's 138 outcomes in 60 seconds with
+`--skip-paragraphs '^SPECTER-'`, 130 without, and each mark sooner (120 of
+them after 29 seconds, not 36). Test: `test_direct.py`
+(`programs/ONEREAD.cbl` with its reading routine taken as not its own).
+
 ### Programs it was not made on (`sweep.py`)
 
 What witgen does with a program it has never seen is what it is worth.

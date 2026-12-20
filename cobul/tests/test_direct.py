@@ -471,3 +471,27 @@ def test_both_goes_on_with_the_first_search(tmp_path_factory):
     assert "the paragraph search goes on from" in log
     assert (out / "blocked.jsonl").read_text().count("\n") >= 1
     assert summary["outcomes_covered"] >= 34
+
+
+def test_what_is_not_the_programs_own_is_run_and_not_counted(tmp_path_factory):
+    """--skip-paragraphs: a program may come with code that is not its own
+    (a harness, a generator's routines).  ONEREAD with its reading routine
+    taken as such: the routine's decisions are run and turned as before
+    (every outcome is still taken), but they are not what is counted,
+    aimed at or listed as open; --goal-lines says the same by lines."""
+    out, rep = search(tmp_path_factory, "goals", own_program("ONEREAD"),
+                      more=("--skip-paragraphs", "^NEXT-RECORD$"))
+    table = json.loads((out / "build" / "ONEREAD.cobul.json").read_text())
+    own = [d for d in table["decisions"]
+           if table["paragraphs"][d["para"]]["name"] != "NEXT-RECORD"]
+    assert 0 < len(own) < len(table["decisions"])
+    assert rep["goal_outcomes_possible"] == 2 * len(own)
+    assert rep["goal_outcomes_covered"] == 2 * len(own)
+    assert rep["outcomes_covered"] == rep["outcomes_possible"] == 14
+    assert "of those asked for" in (out / "report.txt").read_text()
+    # the same by lines: those of the first paragraph
+    first = min(d["line"] for d in own), max(d["line"] for d in own)
+    from parafuzz import Table
+    goals = witgen.goals_of(Table(out / "build" / "ONEREAD.cobul.json"),
+                            lines=f"{first[0]}-{first[1]}")
+    assert goals == {d["id"] for d in own}

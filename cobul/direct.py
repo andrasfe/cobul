@@ -80,6 +80,7 @@ SCAN = 40000        # decisions of a run gone back through for what set an item
 HOT = 300           # runs whose events are held in memory
 WRITERS = 6         # decisions that could set an item, tried for one decision
 DIGITS = 800        # values one digit from a known one, for one item
+LATER = 1 << 30     # in the list: after everything that is asked for
 CLASSES = {"NUMERIC": (b"0", b"A"), "ALPHABETIC": (b"A", b"1"),
            "ALPHABETIC-UPPER": (b"A", b"a"), "ALPHABETIC-LOWER": (b"a", b"A")}
 MIRROR = {"=": "=", "<>": "<>", "<": ">", ">": "<", "<=": ">=", ">=": "<="}
@@ -112,6 +113,8 @@ def step_text(text, by):
 class Static:
     """What the code says without being run: which decision encloses
     which, and which items the statements under a decision write."""
+
+    goals = None                # the decisions asked for (witgen.goals_of)
 
     def __init__(self, code, table, files=(), ends=()):
         self.t = table
@@ -833,7 +836,12 @@ class Static:
         next part of the program opens all of that."""
         if self._under is None:
             self._under = {}
+            # (only the decisions that are asked for are counted: an arm
+            # that leads to none of them opens nothing)
+            asked = self.goals
             for d in self.parent:
+                if asked is not None and d not in asked:
+                    continue
                 a = self.parent.get(d)
                 n = 0
                 while a is not None and n < 4000:
@@ -842,7 +850,8 @@ class Static:
                     n += 1
             self._in_label = {}
             for d, lab in self.label_of.items():
-                self._in_label[lab] = self._in_label.get(lab, 0) + 1
+                if asked is None or d in asked:
+                    self._in_label[lab] = self._in_label.get(lab, 0) + 1
             self._at = {lab: i for i, lab in enumerate(self.order)}
         got = self._weight.get(arm)
         if got is None:
@@ -1096,6 +1105,7 @@ class Direct:
                           .read_text())
         self.static = Static(code["code"], self.t, code.get("files"),
                              getattr(g, "ends", ()) or ())
+        self.static.goals = getattr(g, "goals", None)
         self.places = {}            # name of an item -> where it is
         self.lines = {d["id"]: d.get("line") for d in self.t.decisions}
         self.buf_at = None          # record -> [(offset, size, place in buffer)]
@@ -3038,9 +3048,12 @@ class Direct:
             # first what opens most of the program: a WHEN that sets one
             # item waits for an IF that performs the next part)
             wt = self.static.weight(target)
+            # (what is not asked for and leads to nothing that is waits
+            # until what does has had its turns)
+            late = 0 if wt or g.is_goal(d) else LATER
             heapq.heappush(self.heap, (
                 1 if took else 0,
-                0 if took else self.tries.get(target, 0) // self.span(wt),
+                0 if took else late + self.tries.get(target, 0) // self.span(wt),
                 -wt, cost, -wid, self.count, target, (node, i), why))
 
     def ladder(self, node, i):
@@ -5791,6 +5804,8 @@ class Direct:
         never = g.unreachable or ()
         out = []
         for d in self.t.decisions:
+            if not g.is_goal(d["id"]):
+                continue        # (run and turned, not aimed at)
             for o in (True, False):
                 if (d["id"], o) not in g.covered and (d["id"], o) not in never:
                     out.append((d["id"], o))

@@ -132,6 +132,8 @@ A program with parameters gets a driver of its own, `WITRUN`.
 | `--entry NAME` | for CICS: `EIBCALEN`, `EIBAID` | an item of the main program that is an input. Not needed for CICS programs, nor for parameters |
 | `--explain D,T` or `D,F` | | no search: say why decision D does not go that way (true or false) in an earlier run's witnesses. Needs `--explain-from`. Section 8a |
 | `--explain-from FILE` | | the `witnesses.jsonl` of an earlier run, for `--explain`. `--explain-id N` picks witness N; without it the first that comes to the decision |
+| `--skip-paragraphs REGEX` | | the decisions of paragraphs whose name matches are not counted and not aimed at. For a program with code around it that is not its own. Section 8a, step 7 |
+| `--goal-lines LINES` | | the same by lines: `120-3400,3900-4100`, or `@FILE` with such a list. Only decisions on these lines of the source count |
 | `--ends NAME` | `CEE3ABD`, `ILBOABN0` | a program whose `CALL` does not return, such as an abend routine: the run ends there. Repeatable; adds to the two |
 | `--bufsize N` | 2000 | CICS: how many bytes of the communication area are an input. Make it at least the length of the program's `DFHCOMMAREA` |
 | `--program NAME` | the `PROGRAM-ID` in the source | |
@@ -925,6 +927,34 @@ new.
 | `steer_runs`, `steer_kept`, `steer_copies` | step 4 |
 | `later_deep`, `carried`, `unstuck` | runs that did not end: records put after a file's end, chains gone on with, runs brought to an end |
 | `stuck_s`, `probe_s`, `range_s`, `pair_s` | seconds spent on runs that do not end, probes, ranges, pairs |
+
+**7. A program with code around it that is not its own.** A test harness
+that stands in for files, or routines a generator added, are compiled and
+run with the program, and their decisions are decisions too. They can be
+most of what there is: a batch program of 69 decisions in a mock harness
+has 279. To count and aim at the program's own:
+
+```
+cobul/witgen.py --method direct --skip-paragraphs '^MOCK-' ...
+cobul/witgen.py --method direct --goal-lines 120-3400,3900-4100 ...
+```
+
+`--skip-paragraphs` takes a regular expression for the names of the
+paragraphs that are not the program's; `--goal-lines` the lines of the
+source that are (`@FILE` reads the list from a file). Everything is still
+run, and a decision that is not asked for is still turned when the way to
+one that is leads through it; it is only not counted, not listed as open,
+and tried after what is asked for. The report then has a second line:
+
+```
+decision outcomes  400 of 558 in whole runs
+                   of those asked for: 136 of 138, 0 reached by no input
+```
+
+and `report.txt.json` has `goal_outcomes_possible`, `goal_outcomes_covered`
+and `goal_outcomes_impossible`; a line of `not_reached.jsonl` has `"asked":
+false` for an outcome that is not. On that program, 60 seconds: 136 of the
+program's 138 outcomes with the option, 130 without.
 
 How each of these works is in `README.md` of this directory ("The
 whole-run search").

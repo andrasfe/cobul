@@ -1435,6 +1435,11 @@ class Gen:
             shown.unlink(missing_ok=True)
         return p.returncode, events
 
+    goals = None                # see goals_of(): None is every decision
+
+    def is_goal(self, dec):
+        return self.goals is None or dec in self.goals
+
     def consider(self, wit, run, why, how="lift"):
         """A candidate that ran to its end in a copy.  It becomes a
         witness when the real run of its tape shows something new."""
@@ -2370,6 +2375,8 @@ class Gen:
                            if self.unreachable is not None else {}),
                         "stmt": dec["stmt"], "line": dec["line"],
                         **({"source": dec["source"]} if "source" in dec else {}),
+                        **({"asked": self.is_goal(dec["id"])}
+                           if self.goals is not None else {}),
                         "paragraph": names[para] if para is not None else None,
                         "paragraph_reached": para is not None
                         and names[para] in self.paras_covered}) + "\n")
@@ -2735,6 +2742,10 @@ def report(g: Gen, path):
         f"program            {g.program}",
         f"paragraphs reached {len(g.paras_covered & set(named))} of {len(named)}",
         f"decision outcomes  {len(g.covered)} of {possible} in whole runs",
+        *([f"                   of those asked for: "
+           f"{sum(g.is_goal(d) for d, _ in g.covered)} of "
+           f"{2 * len(g.goals)}, {sum(g.is_goal(d) for d, _ in never)} "
+           f"reached by no input"] if g.goals is not None else []),
         f"                   {len(local)} more only inside a paragraph, with "
         f"values set at its start",
         *solved,
@@ -2773,6 +2784,10 @@ def report(g: Gen, path):
         "replay": replay, "paragraphs": len(named),
         "paragraphs_reached": len(g.paras_covered & set(named)),
         "outcomes_possible": possible, "outcomes_covered": len(g.covered),
+        **({"goal_outcomes_possible": 2 * len(g.goals),
+            "goal_outcomes_covered": sum(g.is_goal(d) for d, _ in g.covered),
+            "goal_outcomes_impossible": sum(g.is_goal(d) for d, _ in never)}
+           if g.goals is not None else {}),
         "outcomes_paragraph_only": len(local),
         "outcomes_impossible": len(never)
         if g.solving or g.unreachable is not None else None,
@@ -2786,6 +2801,41 @@ def report(g: Gen, path):
     }
     Path(str(path) + ".json").write_text(json.dumps(summary, indent=1))
     return lines
+
+
+def goals_of(table, lines=None, skip=None):
+    """The decisions that are asked for (their ids), or None: all.
+
+    A program may come with code that is not its own: what a harness or
+    a generator put around it or into it.  Its decisions are run and
+    turned as any other, since the way to the program's own leads
+    through them, but they are not what is counted or aimed at.  lines:
+    "120-3400,3900" or @FILE with such a list: the lines of the program's
+    source (not of its copybooks) whose decisions count.  skip: a regular
+    expression; the decisions of paragraphs whose name it matches do
+    not."""
+    if not lines and not skip:
+        return None
+    ranges = None
+    if lines:
+        text = Path(lines[1:]).read_text() if lines.startswith("@") else lines
+        ranges = []
+        for part in re.split(r"[,\s]+", text.strip()):
+            if part:
+                a, _, b = part.partition("-")
+                ranges.append((int(a), int(b or a)))
+    rx = re.compile(skip, re.I) if skip else None
+    out = set()
+    for d in table.decisions:
+        name = table.paragraphs[d["para"]]["name"] \
+            if d.get("para") is not None else None
+        if rx is not None and name and rx.search(name):
+            continue
+        if ranges is not None and not d.get("source") and not any(
+                a <= d["line"] <= b for a, b in ranges):
+            continue
+        out.add(d["id"])
+    return out
 
 
 COBC_FLAGS = ["-std=ibm", "-Wno-dialect", "-frelax-syntax-checks"]
@@ -3057,6 +3107,15 @@ def main(argv=None) -> int:
                     "witnesses.jsonl); --explain-id picks one")
     ap.add_argument("--explain-id", type=int, metavar="N",
                     help="with --explain: witness N")
+    ap.add_argument("--goal-lines", metavar="LINES",
+                    help="the lines of the source whose decisions count "
+                    "and are aimed at: 120-3400,3900-4100 or @FILE with "
+                    "such a list.  For a program with code around it that "
+                    "is not its own (a harness, generated code): all of "
+                    "it is run, the rest is not counted")
+    ap.add_argument("--skip-paragraphs", metavar="REGEX",
+                    help="the decisions of paragraphs whose name matches "
+                    "do not count and are not aimed at")
     ap.add_argument("--method", choices=("paragraph", "direct", "both"),
                     default="paragraph",
                     help="how to search: paragraph (fuzz a paragraph, then "
@@ -3122,6 +3181,10 @@ def main(argv=None) -> int:
         before = {sig: signal.signal(sig, stop) for sig in signals}
     interrupted = False
     g.open()
+    g.goals = goals_of(g.table, a.goal_lines, a.skip_paragraphs)
+    if g.goals is not None:
+        g.log(f"{len(g.goals)} of {len(g.table.decisions)} decisions are "
+              f"asked for; the others are run and not counted")
     if a.explain:
         from direct import Direct
         d, _, o = a.explain.partition(",")
