@@ -276,6 +276,26 @@ def test_two_inputs_of_a_probe_at_once(tmp_path_factory):
         in [b for r in rows if r["line"] == 67 for b in r["boxes"]]
 
 
+def test_a_condition_on_several_inputs_at_once(tmp_path_factory):
+    """programs/PROBEGROUP.cbl: a date in three parts, each asked for by
+    itself.  It has to be a number as a whole (no part makes it one:
+    a few values of each in every combination find a start), and then
+    it is compared with a limit as one number (no part alone reaches
+    it: each in turn is given the value with which the two sides are
+    nearest, until the comparison turns).  From there the ranges."""
+    out, summary = search(tmp_path_factory, "probegroup",
+                          own_program("PROBEGROUP"), seconds=60)
+    assert summary["outcomes_possible"] == 6
+    assert summary["outcomes_covered"] == 6
+    log = "".join(p.read_text() for p in (out / "logs").glob("*.log"))
+    assert "'range_descents': " in log, log[-2000:]
+    rows = [json.loads(x) for x in
+            (out / "ranges.jsonl").read_text().splitlines()]
+    late = [b for r in rows if r["line"] == 34 and r["outcome"]
+            for b in r["boxes"]]
+    assert late and all(b["IN-YEAR"]["values"] == ["99"] for b in late)
+
+
 def test_the_ranges_of_a_check_digit(tmp_path_factory):
     """programs/PROBEMOD.cbl: the account numbers whose check digit is
     right are not one range but one number in every 97: each is a class

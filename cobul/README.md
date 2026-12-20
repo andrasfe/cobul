@@ -608,6 +608,16 @@ boxes: `{"decision": 373, "outcome": true, "line": 213, "boxes":
 "all": true}}, ...]}` (`all`: every value of the item was tried, the range
 is exact; else its ends are as near as halving found them; an item of text
 has `values`). For whoever wants values at the ends of a range.
+When no input alone changes anything, the decision asks something of
+several at once. A date in three parts that has to be a number as a whole:
+a few values of each (the ends, zeros, nines, letters) in every combination
+give a start, and the inputs are looked at again from there (`range_seeds`).
+A number that three inputs make up, compared with a limit: how far the two
+sides of the comparison are apart says which way to go, and each input in
+turn is given the value with which they are nearest, the others as they are
+then, until the decision turns (`range_descents`); the classes are then
+worked out around that point. `programs/PROBEGROUP.cbl`: 6 of 6.
+
 A value from a box may still not be the run: an earlier decision that the
 same input goes into went the other way with it (a date that has to be
 after a first day before it is looked at any further). The whole run says

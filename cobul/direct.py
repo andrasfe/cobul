@@ -3950,18 +3950,23 @@ class Direct:
             return (e["outcome"], tuple((p_.get("n"), p_.get("result"))
                                         for p_ in e.get("parts", ())))
 
+        shift = {}                  # values the others have, see below
+
         def ask(sets):
             """the signatures of trials, each {item: value}"""
             return [sig(r) for r in self.trials(c, n, [
-                [{"name": nm, "value": text(nm, x)} for nm, x in t.items()]
+                [{"name": nm, "value": text(nm, x)}
+                 for nm, x in {**shift, **t}.items()]
                 for t in sets], saves, brief=False)]
 
         # the values each input is tried with, in order, and what it has
-        now, dom, whole = {}, {}, {}
+        now, dom, whole, near = {}, {}, {}, {}
         for nm in names:
             f, src = fs[nm], places[nm][0]
             if f.get("type") == "numeric":
                 v = self.number_in(node.wit, src)
+                raw = self.bytes_of(node.wit, src)
+                unset = v is None or not raw.strip(b" ").isdigit()
                 if v is None:
                     v = 0
                 xs = self.all_numbers(v, f)
@@ -3977,7 +3982,9 @@ class Direct:
                         round(x + e, scale) for x in known
                         for e in (0, 10.0 ** -scale, -(10.0 ** -scale))
                         if 0 <= x + e < top]
-                now[nm], dom[nm] = v, sorted(set(xs))
+                # (bytes that are no number: any number is a change)
+                near[nm] = v
+                now[nm], dom[nm] = None if unset else v, sorted(set(xs))
             else:
                 raw = self.bytes_of(node.wit, src).decode("latin-1")
                 size = f["size"]
@@ -4046,74 +4053,188 @@ class Direct:
         base = ask([{}])[0]
         if base is None:
             return None if raw else []
-        first = {nm: classes_of(nm, {}) for nm in names
-                 if time.time() < t_end}
-        # the inputs that the decision depends on, as far as is seen
-        deps = [nm for nm, cl in first.items()
-                if len({x[2] for x in cl}) > 1][:RANGE_INPUTS]
-        if not deps:
-            return None if raw else []
+        def solve(seeded=()):
+            """the inputs that matter and the combinations of their
+            classes with which the decision goes the way wanted"""
+            first = {nm: classes_of(nm, {}) for nm in names
+                     if time.time() < t_end}
+            # the inputs that the decision depends on, as far as is seen
+            deps = [nm for nm, cl in first.items()
+                    if len({x[2] for x in cl}) > 1][:RANGE_INPUTS]
+            if seeded:
+                deps = [nm for nm in dict.fromkeys([*seeded, *deps])
+                        if nm in first][:RANGE_INPUTS]
+            if not deps and time.time() < t_end:
+                # No input alone changes anything: what the decision asks
+                # may be asked of several at once (a date in three parts
+                # that has to be a number: no part makes it one).  A few
+                # values of each, in every combination; from one with which
+                # something changes, the inputs are looked at again.
+                some = names[:RANGE_INPUTS]
+                grid = {}
+                for nm in some:
+                    if fs[nm].get("type") == "numeric":
+                        xs = [x for x in (0, 1, dom[nm][-1] if dom[nm] else 0)]
+                    else:
+                        size = fs[nm]["size"]
+                        xs = [" ", "0" * size, "9" * size, "A" * size]
+                    xs += [x for x in dom[nm][:2]]
+                    grid[nm] = list(dict.fromkeys(xs))[:5]
+                while math.prod(len(v) for v in grid.values()) > RANGE_COMBOS:
+                    nm = max(grid, key=lambda k: len(grid[k]))
+                    grid[nm] = grid[nm][:-1]
+                tries = [dict(zip(some, combo))
+                         for combo in itertools.product(*(grid[nm] for nm in some))]
+                got = ask(tries)
+                seed = next((t for t, g_ in zip(tries, got)
+                             if g_ is not None and (g_[0] == o) == keep), None) \
+                    or next((t for t, g_ in zip(tries, got)
+                             if g_ is not None and g_ != base), None)
+                if seed is not None:
+                    self.stats["range_seeds"] = \
+                        self.stats.get("range_seeds", 0) + 1
+                    shift.update(seed)
+                    first = {nm: classes_of(nm, {}) for nm in names
+                             if time.time() < t_end}
+                    deps = [nm for nm, cl in first.items()
+                            if len({x[2] for x in cl}) > 1][:RANGE_INPUTS]
+                    # (those of the seed all the same: each has to have a
+                    # value of its class, which it may not have now)
+                    deps = [nm for nm in dict.fromkeys([*some, *deps])
+                            if nm in first][:RANGE_INPUTS]
+            if not deps:
+                return [], []
 
-        def rep(nm, cl):
-            """one value of a class: the one it has now, else the nearest
-            to it (a number), else the first"""
-            vals = cl[3]
-            if now[nm] in vals:
-                return now[nm]
-            if fs[nm].get("type") == "numeric":
-                return min(vals, key=lambda x: abs(x - now[nm]))
-            return vals[0]
-        classes = dict(first)
-        for _ in range(3):
-            # once more, the inputs that matter in another of their
-            # classes: what they kept from being compared shows (the
-            # second half of an AND, when the first held for no value
-            # so far), and with it more inputs that matter
-            if time.time() >= t_end:
-                break
-            other = {nm: rep(nm, next((x for x in classes[nm]
-                                       if x[2] != base and x[2] is not None),
-                                      classes[nm][0])) for nm in deps}
-            grew = False
-            for nm in classes:
+            def rep(nm, cl):
+                """one value of a class: the one the others were looked at
+                with, else the one it has now, else the nearest to it (a
+                number), else the first"""
+                vals = cl[3]
+                if nm in shift and shift[nm] in vals:
+                    return shift[nm]
+                if now[nm] in vals:
+                    return now[nm]
+                if fs[nm].get("type") == "numeric":
+                    return min(vals, key=lambda x: abs(x - near[nm]))
+                return vals[0]
+            classes = dict(first)
+            for _ in range(3):
+                # once more, the inputs that matter in another of their
+                # classes: what they kept from being compared shows (the
+                # second half of an AND, when the first held for no value
+                # so far), and with it more inputs that matter
                 if time.time() >= t_end:
                     break
-                again = classes_of(nm, {k: v for k, v in other.items()
-                                        if k != nm})
-                if len({x[2] for x in again}) < 2:
-                    continue
-                # the two cut together: a class is values that give the
-                # same both times
-                key1 = {x: i for i, cl in enumerate(classes[nm])
-                        for x in cl[3]}
-                key2 = {x: i for i, cl in enumerate(again) for x in cl[3]}
-                merged = {}
-                for x in sorted(set(key1) | set(key2), key=lambda v: (
-                        isinstance(v, str), v)):
-                    merged.setdefault((key1.get(x), key2.get(x)), []).append(x)
-                if len(merged) > len(classes[nm]):
-                    grew = True
-                    classes[nm] = [[v[0], v[-1], classes[nm][k[0]][2]
-                                    if k[0] is not None else None, v]
-                                   for k, v in merged.items()]
-                    if nm not in deps and len(deps) < RANGE_INPUTS:
-                        deps.append(nm)
-            if not grew:
-                break
-        # one value of each class, in every combination
-        reps = {}
-        for nm in deps:
-            cl = sorted(classes[nm], key=lambda x: (
-                x[2] == base, now[nm] in x[3]))[:RANGE_CLASSES]
-            reps[nm] = [(rep(nm, x), x) for x in cl]
-        while math.prod(len(v) for v in reps.values()) > RANGE_COMBOS:
-            nm = max(reps, key=lambda k: len(reps[k]))
-            reps[nm] = reps[nm][:max(len(reps[nm]) // 2, 1)]
-        combos = list(itertools.product(*(reps[nm] for nm in deps)))
-        got = ask([{nm: r for nm, (r, _) in zip(deps, combo)}
-                   for combo in combos])
-        hits = [combo for combo, g_ in zip(combos, got)
-                if g_ is not None and (g_[0] == o) == keep]
+                other = {nm: rep(nm, next((x for x in classes[nm]
+                                           if x[2] != base and x[2] is not None),
+                                          classes[nm][0])) for nm in deps}
+                grew = False
+                for nm in classes:
+                    if time.time() >= t_end:
+                        break
+                    again = classes_of(nm, {k: v for k, v in other.items()
+                                            if k != nm})
+                    if len({x[2] for x in again}) < 2:
+                        continue
+                    # the two cut together: a class is values that give the
+                    # same both times
+                    key1 = {x: i for i, cl in enumerate(classes[nm])
+                            for x in cl[3]}
+                    key2 = {x: i for i, cl in enumerate(again) for x in cl[3]}
+                    merged = {}
+                    for x in sorted(set(key1) | set(key2), key=lambda v: (
+                            isinstance(v, str), v)):
+                        merged.setdefault((key1.get(x), key2.get(x)), []).append(x)
+                    if len(merged) > len(classes[nm]):
+                        grew = True
+                        classes[nm] = [[v[0], v[-1], classes[nm][k[0]][2]
+                                        if k[0] is not None else None, v]
+                                       for k, v in merged.items()]
+                        if nm not in deps and len(deps) < RANGE_INPUTS:
+                            deps.append(nm)
+                if not grew:
+                    break
+            # one value of each class, in every combination
+            reps = {}
+            for nm in deps:
+                cl = sorted(classes[nm], key=lambda x: (
+                    x[2] == base, now[nm] in x[3]))[:RANGE_CLASSES]
+                reps[nm] = [(rep(nm, x), x) for x in cl]
+            while math.prod(len(v) for v in reps.values()) > RANGE_COMBOS:
+                nm = max(reps, key=lambda k: len(reps[k]))
+                reps[nm] = reps[nm][:max(len(reps[nm]) // 2, 1)]
+            combos = list(itertools.product(*(reps[nm] for nm in deps)))
+            got = ask([{nm: r for nm, (r, _) in zip(deps, combo)}
+                       for combo in combos])
+            return deps, [combo for combo, g_ in zip(combos, got)
+                          if g_ is not None and (g_[0] == o) == keep]
+
+        def descend():
+            """No combination of classes turns the decision, as far as
+            the inputs were looked at one at a time from where they are:
+            a number compared with a limit that three inputs make up.
+            How far the two sides of a comparison are apart says which
+            way to go: each input in turn is given the value with which
+            they are nearest, the others as they are then, until the
+            decision goes the other way.  {input: value} or None."""
+            parts0 = dict(base[1])
+
+            def far(r):
+                e = next((x for x in r.get("decisions") or ()
+                          if x["id"] == d), None)
+                total, seen = 0.0, False
+                for p_ in (e or {}).get("parts", ()):
+                    lv, rv = as_number(p_.get("left")), as_number(
+                        p_.get("right"))
+                    if lv is None or rv is None:
+                        continue
+                    seen = True
+                    if p_.get("result") == parts0.get(p_.get("n")):
+                        total += abs(lv - rv)
+                return total if seen else None
+            cur = dict(shift)
+            for _ in range(3):
+                moved = False
+                for nm in names[:RANGE_INPUTS]:
+                    if time.time() >= t_end:
+                        return None
+                    xs = dom[nm]
+                    if len(xs) > 2000:
+                        xs = xs[::max(len(xs) // 2000, 1)] + xs[-1:]
+                    rs = self.trials(c, n, [
+                        [{"name": k, "value": text(k, v)}
+                         for k, v in {**cur, nm: x}.items()]
+                        for x in xs], saves, brief=False)
+                    best = None
+                    for x, r in zip(xs, rs):
+                        g_ = sig(r)
+                        if g_ is None:
+                            continue
+                        if g_[0] != o:
+                            cur[nm] = x
+                            return cur
+                        gap = far(r)
+                        if gap is not None and (best is None
+                                                or gap < best[0]):
+                            best = (gap, x)
+                    if best is not None and best[1] != cur.get(nm):
+                        cur[nm] = best[1]
+                        moved = True
+                if not moved:
+                    return None
+            return None
+
+        deps, hits = solve()
+        if not hits and not keep and time.time() < t_end + PROBE_SECS:
+            t_end = time.time() + 3 * PROBE_SECS
+            found = descend()
+            if found:
+                self.stats["range_descents"] = \
+                    self.stats.get("range_descents", 0) + 1
+                shift.clear()
+                shift.update(found)
+                t_end = time.time() + 3 * PROBE_SECS
+                deps, hits = solve(tuple(found))
         self.stats["ranged"] = self.stats.get("ranged", 0) + 1
         if not hits:
             return None if raw else []
@@ -4133,7 +4254,7 @@ class Direct:
             if box not in boxes and len(boxes) < 8:
                 boxes.append(box)
         res = {"deps": deps, "places": places, "fs": fs, "now": now,
-               "hits": hits, "whole": whole}
+               "hits": hits, "whole": whole, "near": near}
         return res if raw else self.range_cands(res, node)
 
     @staticmethod
@@ -4179,7 +4300,7 @@ class Direct:
                         if not ok:
                             w2 = None
                             break
-                        v = min(ok, key=lambda x: abs(x - now[nm])) \
+                        v = min(ok, key=lambda x: abs(x - res["near"][nm])) \
                             if fs[nm].get("type") == "numeric" else ok[0]
                     if v == now[nm]:
                         continue
@@ -5437,6 +5558,7 @@ class Direct:
         self.notes = []
         digests = self.plays(wits)
         notes, self.notes = self.notes, None
+        shown = 0
         for (w2, how, item, rank), dg in zip(cands[:most], digests):
             trail = [tuple(x) for x in dg.get("trail", ())]
             if not dg.get("end"):
@@ -5457,6 +5579,29 @@ class Direct:
                                f"{base[j][1] if j < len(base) else '-'}")
                 else:
                     verdict = f"same up to the decision, which still goes {not want}"
+                # where the run went then: whether it came to the
+                # decision at all, what the decision tested there, and
+                # the last it did
+                came = [o for x, o in trail if x == d]
+                verdict += (f"; the run: {len(trail)} decisions, "
+                            f"{len(dg.get('externals', ()))} things asked; ")
+                if came:
+                    verdict += (f"comes to the decision {len(came)} times, "
+                                f"going {sorted(set(came))}")
+                    if shown < 2:
+                        shown += 1
+                        _, r2 = g.play(w2)
+                        e2 = next((e for e in reversed(r2.events)
+                                   if e.get("ev") == "decision"
+                                   and e.get("id") == d), None)
+                        if e2 is not None:
+                            verdict += (", testing "
+                                        + json.dumps(e2.get("parts"))[:240])
+                else:
+                    verdict += "never comes to the decision"
+                verdict += "; its last decisions: " + ", ".join(
+                    f"{x} (line {self.lines.get(x)}) {o}"
+                    for x, o in trail[-3:])
             say(f"  {how[:90]} -> {verdict}")
         if notes:
             say("runs that did not end, and what was done:")
