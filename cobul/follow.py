@@ -594,12 +594,17 @@ def run(g, count, source, seconds, log=print):
         w = Witness(row.get("entry"), row.get("results"),
                     row.get("origin", ""))
         w.rules, w.id = row.get("rules") or [], row.get("id", 0)
-        if w.entry or w.rules:
-            log(f"follow: w{w.id:04d}: started with items set, or given "
-                f"by rule: not followed")
+        if w.entry:
+            log(f"follow: w{w.id:04d}: started with items set: not followed")
             continue
         dg = g.plays([w])[0]
         real = [tuple(x) for x in dg.get("trail", ())]
+        # what the run was given, as the run itself says it: where a rule
+        # gave a record, the record it gave
+        w.results = [{**x["result"], "_cmd": x["_cmd"], "_name": x["_name"],
+                      **({"_op": x["_op"]} if x["_op"] != "call" else {})}
+                     for x in dg["externals"]]
+        w.rules = []
         results = [{**r.get("fields", {}),
                     "return_code": r.get("return_code", 0),
                     **{k: r[k] for k in ("status", "value", "hex") if k in r}}
