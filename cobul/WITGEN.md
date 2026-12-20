@@ -60,6 +60,7 @@ Contents: [what you need](#1-what-you-need) ·
 [IMS](#7c-programs-with-exec-dli-ims) ·
 [ACCEPT](#7d-accept) ·
 [how it works, and how long it takes](#8-how-it-works-and-how-long-it-takes) ·
+[the whole-run search](#8a-the-whole-run-search---method-direct-or-both) ·
 [when something goes wrong](#9-when-something-goes-wrong) ·
 [from Python](#10-from-python) · [limits](#11-limits)
 
@@ -127,6 +128,8 @@ A program with parameters gets a driver of its own, `WITRUN`.
 | `--threads N` | processors less two, at most 8 | runs made at the same time |
 | `--solvers N` | half of `--threads`, and no more than one for every 6 GB of the machine's memory | processes that work out inputs from the code, beside the search. 0: none. Each can need a lot of memory (below) |
 | `--entry NAME` | for CICS: `EIBCALEN`, `EIBAID` | an item of the main program that is an input. Not needed for CICS programs, nor for parameters |
+| `--explain D,T` or `D,F` | | no search: say why decision D does not go that way (true or false) in an earlier run's witnesses. Needs `--explain-from`. Section 8a |
+| `--explain-from FILE` | | the `witnesses.jsonl` of an earlier run, for `--explain`. `--explain-id N` picks witness N; without it the first that comes to the decision |
 | `--ends NAME` | `CEE3ABD`, `ILBOABN0` | a program whose `CALL` does not return, such as an abend routine: the run ends there. Repeatable; adds to the two |
 | `--bufsize N` | 2000 | CICS: how many bytes of the communication area are an input. Make it at least the length of the program's `DFHCOMMAREA` |
 | `--program NAME` | the `PROGRAM-ID` in the source | |
@@ -157,6 +160,8 @@ found/
   wNNNN.tape.jsonl      one tape per witness
   paragraph_only.jsonl  outcomes reached only inside a paragraph (section 6)
   not_reached.jsonl     outcomes not reached at all
+  blocked.jsonl         --method direct or both: why each open outcome is open (section 8a)
+  ranges.jsonl          --method direct or both: values that turn a decision (section 8a)
   build/                the compiled program, PROG.cobul.json, compiler logs
 ```
 
@@ -797,6 +802,131 @@ trials found nothing more in three CardDemo programs.
 Each run of the program costs 2 to 3 ms, and a search can make hundreds of
 thousands. `--threads` spreads them over processors.
 
+## 8a. The whole-run search (`--method direct` or `both`)
+
+Use it when the first search stops at a small part of the program. That
+happens with large programs that take their orders from files: nothing in
+a paragraph says which record leads to it.
+
+**1. Run it.**
+
+```
+cobul/witgen.py --method both \
+    --source PROG.cbl -I COPYBOOKS \
+    --out found --seconds 1500
+```
+
+`both` gives this search up to four fifths of the time and the first search
+the rest. `direct` runs it alone: use that to compare two runs, with
+`--solvers 0` so that nothing else adds to the count. Give a large program
+1,500 seconds or more. Nothing else has to be set: `--source` compiles the
+program with all it needs. A program you compiled yourself needs `cobc
+-fcobul -fcobul-decisions -fcobul-code -fcobul-probes`; without the last
+flag the search runs, but cannot try values without a whole run for each.
+
+**2. Read how far it got.** The report is as for the first search (section
+6). The log ends with what is still open, and why:
+
+```
+direct: 2 outcomes left open; what stops the nearest run (details in blocked.jsonl):
+direct:       2  an input: no value tried was the one
+```
+
+| The line says | Meaning | What to do |
+|---|---|---|
+| `an input: no value tried was the one` | a run comes to the decision; it tests something the program is given, and no value tried turned it | step 3 for the decision most of them wait for |
+| `N of them wait for decision D (line L) to go the other way` | one decision keeps N outcomes closed: all that is behind it | step 3 with that D. The line after it says what D compares |
+| `decision D has gone both ways; the runs that come to it end at: ...` | runs get past D, and end soon after | look at the decisions named: the next ones in the way |
+| `no run comes to a decision around it` | no run enters that part of the program at all | more time; check that something performs it |
+| `an item that other decisions set (a switch, a code, an item set by name)` | it tests something earlier checks set | more time: those checks are turned one at a time |
+| `a value worked out from inputs` | it tests a number the program works out (an age from two dates) | more time: the inputs that go into it are moved |
+| `an element of a table that is not traced to an input`, `an item of unknown origin` | the search does not know where the value comes from | step 4; see section 11 |
+| `the condition of a statement (AT END, INVALID KEY ...)` | it is what a file statement gave | more time: the statement is given the other result |
+
+`blocked.jsonl` has one line for each open outcome: `decision`, `outcome`,
+`blocked_by` (the kind, as above), `at_decision` and `line` (where the
+nearest run is stopped), `items` (what is tested there) and `like` (what
+the comparison is like and where the items have their values from).
+
+**3. Ask about one decision** (no search; a few seconds):
+
+```
+cobul/witgen.py --method direct --source PROG.cbl -I COPYBOOKS \
+    --out found-explain \
+    --explain 2,T --explain-from found/witnesses.jsonl
+```
+
+`2,T`: why decision 2 does not come out true (`F`: false). It prints the
+run of the first witness that comes to the decision (`--explain-id N` for
+witness N): what the program asked for and was given, what the decision
+compared, where each item has its value from, and then each change the
+search would make with what it does:
+
+```
+decision 2 (line 47) at 21: [{"op": ">", "result": false, "left": "0", "left_field": "TOTAL", "right": "5000"}]
+  TOTAL: 1 places it is had from
+    byname k=3 (79:DECK-FILE READ NEXT ...)
+changes: 7 (the first 7 run)
+  TOTAL = '5001' (a record that sets it) -> differs first at 11: decision 10 (line 82) went False instead of True; ...
+```
+
+| After `->` | Meaning |
+|---|---|
+| `TAKES IT` | that change is a witness for the outcome |
+| `changes nothing` | the run is the same decision for decision: the value did not arrive |
+| `same up to the decision, which still goes ...` | the run comes to the decision as before and it does not turn: what it tested there is printed. The value did not arrive, or is not the one |
+| `the run does not end` | with that change the program loops |
+| `differs first at N: decision X ...` | the change turned an earlier decision, so the run left its way before it came here. X is the one to look at |
+
+**4. Each record chosen as it is read** (off unless asked for):
+
+```
+COBUL_STEER=1 cobul/witgen.py --method direct ...
+```
+
+The search decides what a program is given before a run. With this set it
+first makes runs that stop at each READ, try records in short copies of
+the run and give the program the one that takes it furthest. Use it for a
+program that reads its input from files and stays low. It takes up to 15%
+of the time (four minutes at most), so a small program that the search
+covers anyway gets slower. It is for file programs only (not for one that
+uses `ACCEPT`). The log's `steer_runs` and `steer_kept` say how many such
+runs were made and how many became witnesses.
+
+**5. Values at the ends** (`ranges.jsonl`). For each decision the search
+worked out, the values of its inputs with which it goes the given way:
+
+```json
+{"decision": 5, "outcome": true, "line": 67,
+ "boxes": [{"IN-KIND": {"values": ["Q"]}, "IN-CLASS": {"values": ["7"]}}]}
+```
+
+Each box is one answer: every item in it has to have a value of its range
+at once. A number has `from` and `to`; `"all": true` means every value
+was tried and the range is exact, else its ends are as near as halving
+found them. Text has `values`. Use it to add tests at the ends of a range.
+The witnesses already hold one value of a box where its run took something
+new.
+
+**6. The numbers in the log.** The line `direct: {...}` near the end:
+
+| Number | Meaning |
+|---|---|
+| `runs`, `candidates`, `kept` | whole runs made, changes tried, runs that took something new |
+| `probe_copies`, `probe_trials` | decisions looked at in a stopped copy of a run, and the values tried there (no whole run each) |
+| `probe_none` | why a copy could not be stopped where it had to be, and how often. Should be absent |
+| `ranged`, `range_hits` | decisions whose inputs were worked out as ranges, and those for which values were found |
+| `range_seeds`, `range_descents`, `range_kept` | found by several inputs at once; by moving towards the limit of a comparison; kept from turning an earlier decision |
+| `probe_pairs` | decisions that two inputs together turned |
+| `rules` | READs that are given what the program is looking for (a program that reads until it finds a record) |
+| `inside` | pursuits started from a run that was already past what holds the others |
+| `steer_runs`, `steer_kept`, `steer_copies` | step 4 |
+| `later_deep`, `carried`, `unstuck` | runs that did not end: records put after a file's end, chains gone on with, runs brought to an end |
+| `stuck_s`, `probe_s`, `range_s`, `pair_s` | seconds spent on runs that do not end, probes, ranges, pairs |
+
+How each of these works is in `README.md` of this directory ("The
+whole-run search").
+
 ## 9. When something goes wrong
 
 | What you see | What it means | What to do |
@@ -816,7 +946,7 @@ thousands. `--threads` spreads them over processors.
 | `solver: its model has no path to N outcomes that were reached` | the model lacks something the program can do | coverage is not affected, but nothing is called impossible. Report it |
 | `N only with a subscript outside its table` in the report | the program uses a number as a subscript without checking it, and only what happens then could take the branch | look at the subscript: that is a defect of the program. Nothing to test otherwise |
 | A tape that takes another branch on a later day | the program compares something with `FUNCTION CURRENT-DATE` | replay it with `COB_CURRENT_DATE="2026/12/16 10:00:00"` set, the day it was made |
-| Coverage far below what the source suggests | inputs the search cannot see | read `not_reached.jsonl` and `paragraph_only.jsonl`; section 11 lists the usual causes. For CICS check `--bufsize` |
+| Coverage far below what the source suggests | inputs the search cannot see | read `not_reached.jsonl` and `paragraph_only.jsonl`; section 11 lists the usual causes. For CICS check `--bufsize`. Then try `--method both` and read what it says is in the way (section 8a) |
 | `the program did not connect; was it compiled with -fcobul?` | only with a COMMAND of your own: it was not compiled by the fork or not with `-fcobul` | compile with `cobc -fcobul -fcobul-decisions`, or use `--source` |
 
 **Ending it early.** An interrupt (Ctrl-C) or a terminate signal stops the

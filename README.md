@@ -84,6 +84,10 @@ cobul/witgen.py --method both \
 first way go on from the witnesses it found. `--method direct` runs the new
 search alone.
 
+How to read what it leaves open, ask why one decision does not turn, and
+let it choose each record as it is read (`COBUL_STEER=1`) is in
+[`cobul/WITGEN.md`, section 8a](cobul/WITGEN.md#8a-the-whole-run-search---method-direct-or-both).
+
 What it does, in order:
 
 1. **Run the program once with empty input.** Every decision it takes
