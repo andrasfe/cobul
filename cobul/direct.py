@@ -5798,6 +5798,32 @@ class Direct:
 
     # --------------------------------------------------------- loop
 
+    def steered(self, seconds):
+        """Runs that choose each record when it is read (steer.py), for
+        as long as they show something new: each is a witness as any
+        other, run whole and kept when it does."""
+        from steer import Steer
+        from witgen import Witness
+        g = self.g
+        st, until, idle = Steer(self), time.time() + seconds, 0
+        while time.time() < until and idle < 3:
+            results, ended = st.run(until)
+            self.stats["steer_runs"] = self.stats.get("steer_runs", 0) + 1
+            kept = None
+            if ended:
+                w = Witness(origin="each record chosen as it was read")
+                w.results = results
+                self.stats["runs"] += 1
+                dg = self.plays([w])[0]
+                if dg.get("end") and g.shows_new(dg):
+                    kept = g.consider(w, dg, w.origin, how="direct")
+            if kept is None:
+                idle += 1
+            else:
+                idle = 0
+                self.stats["steer_kept"] = self.stats.get("steer_kept", 0) + 1
+        self.stats["steer_copies"] = st.copies
+
     def run(self, seconds):
         g = self.g
         g.deadline = g.t0 + seconds
@@ -5821,6 +5847,9 @@ class Direct:
             if dg.get("end"):
                 g.consider(zero, dg, "nothing set, and what ends its loop",
                            how="direct")
+        if os.environ.get("COBUL_STEER") and g.files \
+                and "accept" not in g.ops:
+            self.steered(min(seconds * 0.15, 240.0))
         if not g.witnesses:
             g.log(f"direct: the run with nothing set does not end "
                   f"({r.error or 'too many events'}), and no other is known")

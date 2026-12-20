@@ -638,6 +638,35 @@ tape to an item may not take every value the same way.
 where every pair of values is 9,025), `programs/PROBEMOD.cbl` (a check digit:
 one number in every 97, each a class). What follows is for what this leaves.
 
+**Each record chosen as it is read (`steer.py`, `COBUL_STEER=1`; not on
+by default).** The search decides what a program is given before a run and
+pays a whole run for each try. With `COBUL_STEER=1` it first makes runs
+that are stopped where they READ; from a mark there, copies that live for
+a few thousand events try records, and what they do until the program asks
+again says which to give:
+
+- two records of markers (every byte another one) show which compared
+  items hold which bytes of the record, however the program gets them there
+  (READ INTO, a MOVE to an area, a part of an item): where an item's value
+  is those markers, there it is had from. Nothing about the program's MOVEs
+  is assumed;
+- the record the copies did best with is given the value an item of it was
+  compared with (what the program holds then, or a literal), and the
+  markers are asked again for what that record is compared with next, six
+  times at most;
+- the record whose copy took most outcomes that no run has taken is given
+  to the run itself; when none took any, the one that did what this run has
+  done least, so a loop that reads until a record says something gets one
+  that says it.
+
+What such a run was given is a witness as any other: it is run whole and
+kept when it shows something new. `programs/FINDCARD.cbl`: two such runs
+take 19 of its 22 outcomes in a tenth of a second. A program read through a
+mock file (Specter's harness on public CardDemo): one such run takes 166
+outcomes in under three seconds. Stats: `steer_runs`, `steer_kept`,
+`steer_copies`. Not yet: numbers that are worked out, CALLs, ACCEPT, the
+values a program is started with.
+
 **Runs that got furthest in.** A pursuit starts from the runs nearest to
 its outcome: those that took an arm around it the wrong way. Some runs may
 be past that arm already and end before they come to anything further in:

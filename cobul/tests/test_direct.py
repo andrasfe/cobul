@@ -276,6 +276,24 @@ def test_two_inputs_of_a_probe_at_once(tmp_path_factory):
         in [b for r in rows if r["line"] == 67 for b in r["boxes"]]
 
 
+def test_each_record_chosen_as_it_is_read(tmp_path_factory, monkeypatch):
+    """COBUL_STEER=1 (steer.py): runs that are stopped where they read
+    and given, each time, the record that short copies from a mark there
+    did best with.  programs/FINDCARD.cbl: such runs find the card each
+    step wants and what the cards have to say, with no rule for a
+    program that looks for a record; they are witnesses as any other."""
+    monkeypatch.setenv("COBUL_STEER", "1")
+    out, summary = search(tmp_path_factory, "findcardsteer",
+                          own_program("FINDCARD"), seconds=60)
+    assert summary["outcomes_covered"] == 21
+    log = "".join(p.read_text() for p in (out / "logs").glob("*.log"))
+    assert "'steer_kept': " in log, log[-2000:]
+    assert "differs from its copy" not in log
+    steered = [w for w in witnesses(out)
+               if w["origin"] == "each record chosen as it was read"]
+    assert steered and max(len(w["outcomes"]) for w in steered) >= 12
+
+
 def test_from_the_runs_that_got_furthest_in(tmp_path_factory, monkeypatch):
     """programs/ENDSOON.cbl: a check made after every step has gone both
     ways in runs a date test stopped; the runs that pass the date test
