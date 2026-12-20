@@ -199,6 +199,22 @@ def test_a_cics_program_from_its_source(tmp_path):
     assert r.rc == 0 and r.out.strip() in (b"MANY", b"FEW")
 
 
+def test_a_program_without_a_decision_has_its_one_run(tmp_path):
+    """NOPERIOD has no period after its name (IBM's compiler takes that),
+    no paragraph and no decision: it compiles, and its run is a witness
+    that is needed, with a tape."""
+    text = own_program("NOPERIOD").read_text()
+    closed = witgen.closed_program_id(text)
+    assert "PROGRAM-ID. NOPERIOD." in closed
+    assert len(closed.splitlines()) == len(text.splitlines())
+    assert witgen.closed_program_id(closed) == closed
+    out, rep = from_source(tmp_path, "NOPERIOD", "--seconds", "20")
+    assert rep["outcomes_possible"] == 0
+    assert rep["witnesses"] == 1 and rep["witnesses_needed"] == [0]
+    assert rep["stats"]["real_mismatch"] == 0
+    assert (out / "w0000.tape.jsonl").exists()
+
+
 def test_the_logs_go_where_they_are_told(tmp_path):
     """--logs names the directory for witgen.log and, for each witness,
     the events of its real run and what the program displayed.  Nothing
@@ -314,6 +330,25 @@ z3 = pytest.mark.skipif(
     importlib.util.find_spec("z3") is None
     and not (REPO / "_inst" / "python" / "z3").exists(),
     reason="needs z3-solver")
+
+
+@z3
+@pytest.mark.parametrize("method", ["paragraph", "both"])
+def test_a_communication_area_tested_where_it_is(tmp_path, method):
+    """AREAONLY tests the items of DFHCOMMAREA themselves and returns
+    before any paragraph is left, so no run with marks in the area gets
+    to where copies of it are looked for: the items of the area are
+    inputs all the same.  It also keeps the address of the area (SET ...
+    TO ADDRESS OF): the solver goes on past that, and shows the last
+    test to be out of reach."""
+    out, rep = from_source(tmp_path, "AREAONLY", "--method", method)
+    assert rep["outcomes_possible"] == 10
+    assert rep["outcomes_covered"] == 9
+    assert rep["outcomes_impossible"] == 1 and rep["model_strays"] == 0
+    assert rep["stats"]["real_mismatch"] == 0
+    wits = [json.loads(line) for line in (out / "witnesses.jsonl").open()]
+    assert any(w["entry"].get("CICS-COMMAREA", "").startswith("TIDE")
+               for w in wits)
 
 
 @z3

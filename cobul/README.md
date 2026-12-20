@@ -1698,6 +1698,58 @@ the same way on this machine: the same 89 tests fail in both, all of them
 because the macOS linker prints a deprecation warning for every module it
 builds.
 
+### Programs it was not made on (`sweep.py`)
+
+What witgen does with a program it has never seen is what it is worth.
+`cobul/sweep.py --out DIR SOURCES...` runs it on every `.cbl`, `.cob` and
+`.cobol` file under SOURCES with nothing set for any of them (every
+directory with a copybook is given as `-I`) and writes one table:
+outcomes taken, shown to be taken by no input, left open, and for a
+program that did not run its last line.
+
+Nothing goes into witgen for one program. A program that does badly
+shows something the language allows and witgen did not know; that is
+what gets fixed, said as the language says it, and it has to help
+programs other than the one that showed it. On two public sets that no
+part of witgen was written on (IBM's GENAPP sample application for CICS,
+DB2 and VSAM, 31 programs; the Open Mainframe Project's COBOL course, 32
+programs), `--method both`, 90 seconds a program:
+
+| | Programs that ran | Taken | Settled (taken or shown out of reach) |
+|---|---|---|---|
+| before | 31 of 63 | 330 of 416 (79.3%), search alone | 80.3% |
+| now | 50 of 63 | 501 of 528 (94.9%) | 99.6% |
+
+Of the 13 that do not run, five lack the copybooks of their maps, five
+are exercises with an error left in for the student, one loops for ever
+by design and one makes more events than `--max-events` in its one run
+(a million rounds of a loop that asks for nothing). What they showed:
+
+- **`PROGRAM-ID. NAME` without a period.** IBM's compiler takes it;
+  GnuCOBOL does not. witgen adds the period on the same line
+  (`closed_program_id`). Twenty programs did not compile for this.
+- **The items of the communication area are inputs as they are.** Which
+  items are copies of `DFHCOMMAREA` is found by a run with marks in it,
+  looked at where the first paragraph is left. A program that tests the
+  area's own items and returns before that had no input at all. The
+  area's items need no run to be known. `programs/AREAONLY.cbl`.
+- **An address** (`SET p TO ADDRESS OF item`). The solver stopped
+  following the program there. It is eight bytes nothing is known about,
+  and the program goes on. With it the solver shows the outcomes that are
+  left to be out of reach where a routine asks again what its caller
+  settled.
+- **A program without a decision has one run**, and that run is its
+  witness (there was none: nothing in it was "new").
+  `programs/NOPERIOD.cbl`.
+- **Intrinsic functions that are given a count of their arguments.** The
+  solver calls the runtime's functions; its list of those that take a
+  count had the ones programs had used so far, and on Apple's arm64 such
+  a call has to say which arguments come before the `...`. A program
+  with `FUNCTION RANDOM` ended the solver's process. The list is now all
+  of them, checked against `libcob/intrinsic.c` by a test.
+- When the solver's model and a witness differ, the log says at which
+  decision.
+
 ### Specter's witnesses
 
 The mock programs and the witnesses' input files are in

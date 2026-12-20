@@ -397,11 +397,28 @@ class Solving:
                          if k in r}}
                      for r in g.answers(w)],
                     buffer=self.buffer, bufsize=g.bufsize))
-            except Exception:       # noqa: BLE001
-                got = None
+            except Exception as e:  # noqa: BLE001
+                got, err = None, f"{type(e).__name__}: {e}"
+            else:
+                err = None
             if got != w.trail:
                 bad += 1
-                self.strayed = getattr(self, "strayed", None) or w.id
+                if getattr(self, "strayed", None) is None:
+                    # where: the first decision the model makes otherwise
+                    self.strayed = w.id
+                    k = next((i for i, (a, b) in enumerate(
+                        zip(got or (), w.trail)) if tuple(a) != tuple(b)),
+                        min(len(got or ()), len(w.trail)))
+                    there = w.trail[k] if k < len(w.trail) else None
+                    line = next((d["line"] for d in g.table.decisions
+                                 if there and d["id"] == there[0]), None)
+                    self.stray_at = err or (
+                        f"at decision {k} of its run"
+                        + (f": decision {there[0]} (line {line}) went "
+                           f"{there[1]}, the model "
+                           + (f"has decision {got[k][0]} go {got[k][1]}"
+                              if k < len(got) else "ends before it")
+                           if there else ": the model goes on, the run ends"))
         return bad
 
     def close(self):
@@ -1265,6 +1282,17 @@ class Gen:
         the fields of a record that were found all sit at the same
         distance from their place in the record, every other field of
         the record is taken to sit there too."""
+        # the items of the buffer itself hold its bytes: that is what the
+        # buffer is, and needs no run to be found (a program may test them
+        # where they are and end before its first boundary)
+        # (under CICS the buffer is the driver's; the program has it as
+        # DFHCOMMAREA, the name CICS gives it)
+        buf = self.table.field(self.buffer) or self.table.field("DFHCOMMAREA")
+        for f in (self.table.elementary(buf["id"]) if buf else ()):
+            off = f["offset"] - buf["offset"]
+            if f["type"] != "group" and not self.table.dims(f) \
+                    and 0 <= off and off + f["size"] <= self.bufsize:
+                self.bufmap[f["id"]] = (off, f["size"])
         got = []
         for which in (0, 1, 2):
             w = Witness({self.buffer: self.pattern(which)})
@@ -1272,7 +1300,9 @@ class Gen:
                 w.entry[self.buflen] = str(self.bufsize)
             c, run = self.play(w, until=(FIRST_BOUNDARY, (0, 0)))
             if c is None:
-                self.log("buffer discovery: no boundary reached", run.error)
+                self.log(f"entry buffer: {len(self.bufmap)} fields of "
+                         f"{self.program} are in {self.buffer}; no boundary "
+                         f"is reached to look for copies of it", run.error)
                 return
             fields = {f["id"]: f for f in c.get(all=True, raw=True,
                                                 prog=self.program)
@@ -1409,7 +1439,10 @@ class Gen:
         """A candidate that ran to its end in a copy.  It becomes a
         witness when the real run of its tape shows something new."""
         dg = run if isinstance(run, dict) else self.digest(run)
-        if not dg["end"] or not self.shows_new(dg):
+        # (the first run that ends is a witness whatever it shows: a
+        # program without a decision has one run, and that is its test)
+        first = not self.witnesses
+        if not dg["end"] or not (first or self.shows_new(dg)):
             return None
         cov = dg["cov"]
         wit.results = [{**x["result"], "_cmd": x["_cmd"], "_name": x["_name"],
@@ -1433,7 +1466,7 @@ class Gen:
                      f"status {rc}, {len(real)} against {len(cov)} outcomes")
         ctx = self.contexts(events)
         values = self.new_values(events)
-        if not (ctx - self.ctx_covered) and not values:
+        if not (ctx - self.ctx_covered) and not values and not first:
             (self.out / f"{name}.tape.jsonl").unlink()
             for f in self.log_files(name):
                 f.unlink(missing_ok=True)
@@ -1463,7 +1496,7 @@ class Gen:
         new_paras = set(wit.paras) - self.paras_covered
         self.paras_covered |= set(wit.paras)
         self.stats["by_" + how] += len(new)
-        if new:
+        if new or first:
             self.history.append((round(time.time() - self.t0, 1),
                                  len(self.witnesses), len(self.covered),
                                  len(self.paras_covered)))
@@ -2403,7 +2436,8 @@ class Gen:
         n = len(self.witnesses)
         self.log(f"solver: its model makes the decisions of "
                  f"{n - self.model_strays} of {n} witnesses exactly"
-                 + (f" (not w{self.solving.strayed:04d})"
+                 + (f" (not w{self.solving.strayed:04d}: "
+                    f"{getattr(self.solving, 'stray_at', '')})"
                     if self.model_strays else ""))
         wrong = [x for x, a in self.solving.answers.items()
                  if a == "impossible" and x in self.covered]
@@ -2509,7 +2543,8 @@ class Gen:
                 break
             chosen.append(best)
             left -= best.cov
-        return chosen
+        # (a program without a decision: its one run is the test)
+        return chosen or pool[:1]
 
 
 class WExplorer(Explorer):
@@ -2819,6 +2854,45 @@ def parameters(where, program):
             for f in (table["fields"][i] for i in using)]
 
 
+_ID_NEXT = re.compile(
+    r"\s*(AUTHOR|INSTALLATION|DATE-WRITTEN|DATE-COMPILED|SECURITY|REMARKS"
+    r"|ENVIRONMENT\s+DIVISION|DATA\s+DIVISION|PROCEDURE\s+DIVISION"
+    r"|(IDENTIFICATION|ID)\s+DIVISION)\b", re.I)
+
+
+def closed_program_id(text):
+    """The source with a period after the name in PROGRAM-ID where there is
+    none.  IBM's compiler takes `PROGRAM-ID. NAME` followed by the next
+    paragraph or division; GnuCOBOL wants the period.  The period goes on
+    the line the paragraph ends on, so no line moves."""
+    lines = text.split("\n")
+
+    def code(i):
+        x = lines[i].rstrip("\r")
+        return "" if len(x) < 8 or x[6] in "*/-dD" else x[7:72]
+
+    i = 0
+    while i < len(lines):
+        if not re.match(r"\s*PROGRAM-ID\b", code(i), re.I):
+            i += 1
+            continue
+        last, j = i, i + 1
+        while j < len(lines) and not _ID_NEXT.match(code(j)):
+            if code(j).strip():
+                last = j
+            j += 1
+        body = re.sub(r"^\s*PROGRAM-ID\s*\.?", "", " ".join(
+            code(k) for k in range(i, last + 1)), flags=re.I).strip()
+        if j < len(lines) and body and not body.endswith("."):
+            x = lines[last].rstrip("\r")
+            end = len(x[:72].rstrip())
+            if end < 72:
+                lines[last] = x[:end] + "." + x[end + 1:] \
+                    + ("\r" if lines[last].endswith("\r") else "")
+        i = j
+    return "\n".join(lines)
+
+
 def build(source, includes, where, *, cobc=None, flags=(), program=None):
     """Compile a program for witgen.  Returns (command, program, is_cics).
 
@@ -2833,7 +2907,7 @@ def build(source, includes, where, *, cobc=None, flags=(), program=None):
     source = Path(source).resolve()
     where = Path(where).resolve()
     where.mkdir(parents=True, exist_ok=True)
-    text = source.read_text(encoding="latin-1")
+    text = closed_program_id(source.read_text(encoding="latin-1"))
     code = "\n".join(line[7:72] for line in text.splitlines()
                      if len(line) > 7 and line[6] not in "*/")
     if not program:

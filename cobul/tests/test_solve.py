@@ -215,3 +215,20 @@ def test_module_names_with_a_dot_in_the_path(tmp_path):
     assert [f.suffix for f in (tmp_path / "run.1" / "build").iterdir()
             if f.stem == name and f.suffix not in (".cbl", ".json", ".log")] \
         in ([".dylib"], [".so"], [".dll"])
+
+
+def test_the_functions_given_a_count_are_those_of_the_runtime():
+    """calc.py calls the runtime's intrinsic functions; which of them
+    are given a count of arguments, or a reference modification, is read
+    off libcob/intrinsic.c: a call without what the function expects
+    reads what is not there and ends the process."""
+    import re
+    from calc import Calc
+    text = (REPO / "libcob" / "intrinsic.c").read_text(errors="replace")
+    sigs = re.findall(r"\ncob_intr_(\w+) \(([^)]*)\)\n\{", text)
+    assert len(sigs) > 100
+
+    def named(word):
+        return {n.upper().replace("_", "-") for n, a in sigs if word in a}
+    assert Calc.VARIADIC == named("params")
+    assert Calc.REFMOD == named("offset")

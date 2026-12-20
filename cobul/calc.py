@@ -137,10 +137,23 @@ class Calc:
         fa = self.field(*a)
         return bool(getattr(self.lib, name)(ctypes.byref(fa)))
 
-    REFMOD = {"UPPER-CASE", "LOWER-CASE", "REVERSE", "TRIM", "CURRENT-DATE",
-              "WHEN-COMPILED", "CONCATENATE", "SUBSTITUTE"}
-    VARIADIC = {"CONCATENATE", "MAX", "MIN", "SUM", "MEAN", "MEDIAN",
-                "ORD-MAX", "ORD-MIN", "RANGE", "MIDRANGE", "SUBSTITUTE"}
+    # As libcob/intrinsic.c has them: the functions that are given where
+    # a reference modification begins and how long it is, and those that
+    # are given how many arguments follow.  All of them, not the ones a
+    # program was seen to use: a call without the count reads what is
+    # not there (tests/test_solve.py compares these with the source).
+    REFMOD = {"CONCATENATE", "CONTENT-OF", "CURRENT-DATE", "DISPLAY-OF",
+              "FORMATTED-CURRENT-DATE", "FORMATTED-DATE",
+              "FORMATTED-DATETIME", "FORMATTED-TIME", "LCL-TIME-FROM-SECS",
+              "LOCALE-DATE", "LOCALE-TIME", "LOWER-CASE", "NATIONAL-OF",
+              "REVERSE", "SUBSTITUTE", "SUBSTITUTE-CASE", "TRIM",
+              "UPPER-CASE", "WHEN-COMPILED"}
+    VARIADIC = {"CONCATENATE", "CONTENT-OF", "DATE-TO-YYYYMMDD",
+                "DAY-TO-YYYYDDD", "DISPLAY-OF", "FORMATTED-DATETIME",
+                "FORMATTED-TIME", "LOCALE-COMPARE", "MAX", "MEAN", "MEDIAN",
+                "MIDRANGE", "MIN", "NATIONAL-OF", "ORD-MAX", "ORD-MIN",
+                "PRESENT-VALUE", "RANDOM", "RANGE", "STANDARD-COMPARE",
+                "SUBSTITUTE", "SUBSTITUTE-CASE", "SUM", "YEAR-TO-YYYY"}
 
     def function(self, name, args, off=0, length=0):
         """args: operands, ints or None.  An operand back."""
@@ -151,6 +164,10 @@ class Calc:
             cargs += [ctypes.c_int(off), ctypes.c_int(length)]
         if name in self.VARIADIC:
             cargs.append(ctypes.c_int(len(args)))
+            # the arguments before the "..." have to be said: where
+            # those after it are passed another way (Apple's arm64) they
+            # are otherwise put where the function does not look
+            fn.argtypes = [ctypes.c_int] * len(cargs)
         for a in args:
             if a is None or isinstance(a, int):
                 cargs.append(a)

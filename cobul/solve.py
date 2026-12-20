@@ -1076,6 +1076,14 @@ class Machine:
                 return self.numeral(self.place(x["v"], s)[2], 0)
             if x["cast"] < 4:
                 return self.operand(x["v"], s)
+            # an address (ADDRESS OF an item, a program pointer): eight
+            # bytes that nothing is known about.  No input says them, so
+            # what is tested of them may go either way; where a run is
+            # gone through again they are some address, not NULL.
+            return Operand([self.any_byte() for _ in range(8)]
+                           if self.any_byte is not None
+                           else b"\x00\x00\x00\x01\x00\x00\x00\x00",
+                           (GROUP, 8, 0, 0))
         raise Unsupported(f"operand {str(x)[:60]}")
 
     def up_to(self, x, s):
@@ -1253,6 +1261,9 @@ class Machine:
         if name == "LENGTH" and args and "f" in (args[0] or {}) \
                 or name == "BYTE-LENGTH" and "f" in (args[0] or {}):
             return self.numeral(self.place(args[0], s)[2], 0)
+        if name == "RANDOM" and not args:
+            # the next number of a sequence: no input says it
+            raise Unsupported("FUNCTION RANDOM without a seed")
         ops = []
         for a in args:
             if a is None or a.get("c") == "null":

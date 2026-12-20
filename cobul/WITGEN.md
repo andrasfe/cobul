@@ -99,6 +99,8 @@ on.
 | Program with `EXEC DLI` (IMS), with or without CICS | yes | detected by itself. Every command is a call whose result the witness gives: the status in `DIBSTAT` and the segment. Section 7c. IMS through `CALL 'CBLTDLI'` works too: it is a `CALL` |
 | Program that uses MQ (`CALL 'MQGET'` and others) | yes | they are `CALL`s. If IBM's copybooks (`CMQV` and so on) are in no `-I` directory, stand-ins are used |
 | Program that uses `ACCEPT` | yes | a parameter card, the date, the time are results too. Section 7d |
+| Program whose `PROGRAM-ID. NAME` has no period after the name | yes | IBM's compiler takes that; the period is added |
+| Program without any decision | yes | it has one run, and that is its witness |
 | Program that looks at z/OS control blocks (`SET ADDRESS OF ... TO` a system pointer) | no | there are none here |
 | Program that stock GnuCOBOL 3.2 cannot compile | no | the compile error is shown |
 
@@ -935,6 +937,7 @@ whole-run search").
 | `witgen: PROG does not compile` followed by `error: NAME: No such file or directory` | a copybook was not found | add its directory with `-I`. Map copybooks are often in a directory of their own |
 | `... does not compile` with other errors | GnuCOBOL does not accept the source | the whole compiler output is in `found/build/PROG.cobc.log`. `--cobc-flag` adds a flag (for example another `-std=`) |
 | `cicspp: line N: command needs 6 lines, has 5; later lines move` | an `EXEC` command was too dense to rewrite in place | harmless, but line numbers after line N are off by the difference |
+| `witgen: the run with nothing set does not end (more than 200000 events)` for a program that takes no input | its one run is longer than that: a loop of a million rounds | `--max-events` with a larger number. If it loops for ever there is no run to keep |
 | `witgen: PROG sorts whole files` | `SORT ... USING` or `GIVING`, or `MERGE` | not a program witgen can work on (section 2) |
 | The program fails opening a file when a tape is replayed | `COBUL_TAPE_OPS` was not set | set it as `replay` in `report.txt.json` says |
 | `the run with nothing set does not end: the solver is asked for one that does` | the program loops until a call returns something, and no call does | nothing. If it then stops with `... and no other was found`, the loop needs something the solver cannot work out, or more than 50,000 events |
