@@ -3126,6 +3126,15 @@ def main(argv=None) -> int:
     ap.add_argument("--scan-from", metavar="WITNESSES.jsonl",
                     help="the witnesses for --scan (an earlier run's "
                     "witnesses.jsonl; its blocked.jsonl is beside it)")
+    ap.add_argument("--follow", type=int, metavar="N",
+                    help="no search, an experiment: go through the runs "
+                    "of the N witnesses of --follow-from that take most "
+                    "of what is asked for, over the statement list, with "
+                    "their inputs known and unknown at once; ask Z3 to "
+                    "turn each decision with those before it kept, and "
+                    "run the answers (follow.py).  Needs z3")
+    ap.add_argument("--follow-from", metavar="WITNESSES.jsonl",
+                    help="the witnesses for --follow")
     ap.add_argument("--goal-lines", metavar="LINES",
                     help="the lines of the source whose decisions count "
                     "and are aimed at: 120-3400,3900-4100 or @FILE with "
@@ -3204,6 +3213,11 @@ def main(argv=None) -> int:
     if g.goals is not None:
         g.log(f"{len(g.goals)} of {len(g.table.decisions)} decisions are "
               f"asked for; the others are run and not counted")
+    if a.follow:
+        import follow
+        rc = follow.run(g, a.follow, a.follow_from, max(a.seconds, 60), g.log)
+        g.close()
+        return rc
     if a.scan:
         import scan
         rc = scan.run(g, a.scan, a.scan_from, max(a.seconds, 60), g.log)

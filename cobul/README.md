@@ -1804,6 +1804,38 @@ made at random for `programs/SCANNED.cbl` and three hundred changes of
 `CBACT04C`'s results: every trial says what the whole run does
 (`test_direct.py`). The search does not use it yet.
 
+### One run followed with its inputs known and unknown (`follow.py`, `--follow`; an experiment)
+
+`solve.py` goes through the whole program with its inputs unknown, every
+path at once, and does not fit a large program. `follow.py` goes through
+one witness's run with the same machine: at each decision it goes the way
+the witness's own inputs make it go, and nothing is forked. Every input
+byte is a variable with its value in this run beside it, so what comes
+out is the condition of each decision of the run in terms of the input
+bytes. Inputs that turn decision k and keep those before it satisfy
+`c1 and ... and c(k-1) and not ck`; Z3 is asked that with only the
+conditions that share input bytes with `ck`, first with every other byte
+left as it is. The size is that of the run. Both sides of a test over
+plain moves are run and joined, so an item set to a literal under such a
+test is "this if it held, else that", and a decision on the item is one
+on what the test read. Where a decision cannot go the other way on this
+path, the conditions Z3 names as in its way are turned (the earliest
+first).
+
+`--follow N --follow-from witnesses.jsonl` measures it on the N witnesses
+that take most of what is asked for: whether the model made the run's
+decisions, the time, what the decisions test, how many could be turned
+and how many answers did what they were for when run. CardDemo's
+`CBACT04C` under a mock harness, four runs of 465 to 708 decisions: each
+followed in about a tenth of a second with every decision as the run
+made it; 560 of 749 decisions asked had an answer (20 to 40 ms each);
+of 160 answers run, 156 turned their decision with those before it as
+they were, and all 152 outcomes those runs did not have were taken.
+Nothing of it is used by the search yet. It came out of a review of how
+to solve a decision for its inputs, as the rival of measuring in copies
+(`scan.py`, `trials`); a comparison of two prototypes on four programs
+had the solver ahead (24 of 34 open outcomes against 1).
+
 ### Programs it was not made on (`sweep.py`)
 
 What witgen does with a program it has never seen is what it is worth.

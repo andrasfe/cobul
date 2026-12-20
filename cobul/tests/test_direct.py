@@ -611,3 +611,37 @@ def test_trials_from_a_mark_say_what_whole_runs_say(tmp_path_factory):
         g.shut(c)
     finally:
         g.close()
+
+
+def test_a_run_followed_with_its_inputs_known_and_unknown(tmp_path_factory,
+                                                          capsys):
+    """--follow (follow.py, an experiment): a witness's run gone through
+    over the statement list, going at each decision the way its own
+    inputs make it go, with every input byte a variable beside its value.
+    On programs/SCANNED.cbl the model makes every decision as the runs
+    did, and the inputs Z3 gives for turning a decision, with those
+    before it kept, do that when they are run."""
+    pytest.importorskip("z3")
+    import re
+    out, _ = search(tmp_path_factory, "followed", own_program("SCANNED"),
+                    seconds=30)
+    there = tmp_path_factory.mktemp("follow") / "out"
+    capsys.readouterr()
+    assert witgen.main(["--source", str(own_program("SCANNED")), "--out",
+                        str(there), "--solvers", "0", "--follow", "4",
+                        "--follow-from", str(out / "witnesses.jsonl")]) == 0
+    said = capsys.readouterr().out
+    m = re.search(r"follow: (\d+) runs followed in [\d.]+ s: (\d+) with "
+                  r"every decision as the run made it; (\d+) decisions "
+                  r"asked, (\d+) with an answer; of (\d+) answers run, "
+                  r"(\d+) held; of (\d+) outcomes a run did not have, "
+                  r"(\d+) were taken", said)
+    assert m, said[-600:]
+    runs, agree, asked, sat, ran, held, lacked, took = map(int, m.groups())
+    assert runs == agree == 4
+    # every answer's run takes the outcome asked for.  (Where the item
+    # tested is a mark set under an earlier decision, the answer turns
+    # that decision: the decisions before are then not as they were, and
+    # the answer is not counted as one that held.)
+    assert sat > 0 and lacked > 0 and took == lacked
+    assert 0 < held < ran
