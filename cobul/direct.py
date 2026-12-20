@@ -3363,6 +3363,35 @@ class Direct:
                 return level, got[:most]
         return None, []
 
+    def inside(self, target, level):
+        """Runs that are further in than those near() gives: they took
+        an arm around the outcome the right way, nearer to it than any
+        arm a run took the wrong way, and came to no decision further
+        in.  Nothing around the outcome keeps them from it: they end
+        before they get there (a check that every step makes, and that
+        fails here; a routine that does not come back).  (how far in
+        the arm is, the arm, one run for each decision such runs end at:
+        three at most)"""
+        d, _ = target
+        for k, (a, o) in enumerate(self.static.above(d), 1):
+            # (as far in as the arm runs took the wrong way, too: those
+            # that took it the right way are past it)
+            if level is not None and k > level:
+                break
+            got = self.went.get((a, o))
+            if got:
+                ends = {}
+                for node in got[:400]:
+                    if node.trail:
+                        ends.setdefault(node.trail[-1], []).append(node)
+                # (the ends most runs have first, of each the run that
+                # got furthest)
+                return k, (a, o), [max(nodes, key=lambda n: len(n.trail))
+                                   for _, nodes in sorted(
+                                       ends.items(),
+                                       key=lambda x: -len(x[1]))[:3]]
+        return None, None, []
+
     def undoes(self, trail, j, keep):
         """Would turning the decision a run took at `j` undo something
         that is kept: a later time of a decision that is under the way
@@ -5201,7 +5230,17 @@ class Direct:
             if b is not None:
                 near.append((b[0], -(node.wit.id if node.wit.id is not None
                                      else len(near)), node))
-        if not near:
+        # (runs that are further in and end before they get there: see
+        # inside())
+        depth, arm, ends = self.inside(target, level)
+        # (not those that an arm still nearer keeps out: they are among
+        # the others.  One that last left a loop around all this is
+        # none of those: it was in.)
+        ends = [n for n in ends if (self.block(n.trail, target, n.last)
+                                    or (depth + 1,))[0] > depth]
+        if os.environ.get("COBUL_INSIDE_ONLY") and ends:
+            near = []               # (for the tests: from those alone)
+        if not near and not ends:
             return False
         self.stats["pursuits"] += 1
         self.aim = target
@@ -5235,6 +5274,11 @@ class Direct:
         began = self.began.setdefault(target, set())
         todo = [n for n in todo if n.wit.key() not in began] \
             + [n for n in todo if n.wit.key() in began]
+        if ends:
+            # (first: they are nearer than any of the others)
+            self.stats["inside"] = self.stats.get("inside", 0) + 1
+            todo = [n for n in ends if n.wit.key() not in began] + todo \
+                + [n for n in ends if n.wit.key() in began]
         done = 0
         while todo and done < 14 and target not in g.covered \
                 and self.left > 0 and time.time() < g.deadline:
@@ -5243,7 +5287,20 @@ class Direct:
             done += 1
             points = []
             own = [i for i, x in enumerate(node.trail) if x == (d, not want)]
-            if not own:
+            if any(node is n for n in ends):
+                # The run ends before it comes to anything around the
+                # outcome: the decisions it made on its way out, the
+                # other way.  (Each may have gone both ways in other
+                # runs: here is where it has to.)
+                # (those right after the arm it took, then its last: what
+                # takes it away comes after the arm, and what a program
+                # does last of all is often the same for every run)
+                i0 = max((i for i, x in enumerate(node.trail) if x == arm),
+                         default=-1)
+                rest = list(enumerate(node.trail))[i0 + 1:]
+                points = [((x, not o), i) for i, (x, o) in dict.fromkeys(
+                    [*rest[:6], *reversed(rest[-6:])])]
+            elif not own:
                 points.append((target, None))
             for i in reversed(own[-3:]):
                 points.append((target, i))

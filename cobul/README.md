@@ -638,6 +638,17 @@ tape to an item may not take every value the same way.
 where every pair of values is 9,025), `programs/PROBEMOD.cbl` (a check digit:
 one number in every 97, each a class). What follows is for what this leaves.
 
+**Runs that got furthest in.** A pursuit starts from the runs nearest to
+its outcome: those that took an arm around it the wrong way. Some runs may
+be past that arm already and end before they come to anything further in:
+at a check every step makes that fails here, in a routine that does not
+come back. Nothing around the outcome keeps those out, so they were not
+looked at, and the pursuit went on turning the arm that they had turned.
+Now they come first (`inside`): one run for each decision such runs end at,
+and the decisions it made on its way out are turned, those right after the
+arm first and then its last ones. `programs/ENDSOON.cbl`. `inside` in the
+stats.
+
 An item may be had from several places: a routine that looks at one date
 after another has each copied into its own items first, and a screen
 program has an item from what it was called with or from what the screen

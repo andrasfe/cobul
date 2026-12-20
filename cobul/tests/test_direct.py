@@ -276,6 +276,21 @@ def test_two_inputs_of_a_probe_at_once(tmp_path_factory):
         in [b for r in rows if r["line"] == 67 for b in r["boxes"]]
 
 
+def test_from_the_runs_that_got_furthest_in(tmp_path_factory, monkeypatch):
+    """programs/ENDSOON.cbl: a check made after every step has gone both
+    ways in runs a date test stopped; the runs that pass the date test
+    end at the same check after the next step.  What is behind it is
+    reached from those runs, by turning the decisions they made on their
+    way out (here from them alone: COBUL_INSIDE_ONLY)."""
+    monkeypatch.setenv("COBUL_INSIDE_ONLY", "1")
+    out, summary = search(tmp_path_factory, "endsoon",
+                          own_program("ENDSOON"), seconds=60)
+    assert summary["outcomes_possible"] == 10
+    assert summary["outcomes_covered"] == 10
+    log = "".join(p.read_text() for p in (out / "logs").glob("*.log"))
+    assert "'inside': " in log, log[-2000:]
+
+
 def test_a_condition_on_several_inputs_at_once(tmp_path_factory):
     """programs/PROBEGROUP.cbl: a date in three parts, each asked for by
     itself.  It has to be a number as a whole (no part makes it one:
