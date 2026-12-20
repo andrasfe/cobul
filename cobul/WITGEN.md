@@ -985,6 +985,14 @@ scan:   test 1 left [numeric(7) WORKING-STORAGE >]: tracks 5 input bytes of 1 th
 | `no byte tried changes it` | nothing this run was given reaches it: a constant, or something only another record or another path sets |
 | `input bytes that turn an earlier decision first: decision X ...` | those bytes are tested on the way: X stands between them and this decision |
 
+`--scan last` (or `last:12`) looks instead at the last decisions of the
+run that takes most of what is asked for, each where that run makes it
+last: what the furthest run ends on. A file at its end is something a run
+is given too: for each file statement before the decision the scan also
+tries the other answer (a record where the file was at its end, the end
+where it gave a record), and says when that changes what the decision
+compares or keeps the run from coming to it.
+
 `scan.jsonl` in `--out` has the same with the places (which thing asked,
 which byte). Printed are numbers, lines, sizes and counts only.
 

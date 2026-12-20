@@ -81,11 +81,12 @@ class Scan:
         return [e for e in events if e.get("ev") == "decision"
                 and e.get("prog") == self.g.program]
 
-    def base(self, wit, dec, way):
-        """The witness's run as far as the first time decision `dec` goes
-        `way`: (the copy, stopped; its decisions; for each thing asked:
-        the mark after it and how many decisions were made by then; the
-        bytes it gave), or None"""
+    def base(self, wit, dec, way, nth=0):
+        """The witness's run as far as the nth time (from 0) decision
+        `dec` goes `way`: (the copy, stopped; its decisions; for each
+        thing asked: the mark after it and how many decisions were made
+        by then; the bytes it gave), or None.  dec None: the whole run,
+        for its decisions only."""
         g = self.g
         ans = g.answers(wit)
         c = g.root.rerun(g.m0, max_events=g.max_events,
@@ -97,19 +98,29 @@ class Scan:
             while stop is not None:
                 trail += self.mine(stop.get("collected", ()))
                 e = stop["event"]
-                if any(x["id"] == dec and x["outcome"] == way for x in trail):
+                if dec is not None and sum(
+                        x["id"] == dec and x["outcome"] == way
+                        for x in trail) > nth:
                     break
                 if e["ev"] != "external":
                     break
                 if g.is_outbound(e) and len(asked) < len(ans):
                     k = len(asked)
-                    asked.append({"mark": c.mark(), "decisions": len(trail),
-                                  "slots": self.slots(c, e, ans[k])})
+                    asked.append({"mark": c.mark() if dec is not None
+                                  else None, "decisions": len(trail),
+                                  "slots": self.slots(c, e, ans[k])
+                                  if dec is not None else [],
+                                  "file": e.get("op") == "file"
+                                  and e.get("stmt") == "READ"})
                 stop = c.cont()
         except (CobulError, OSError):
             pass
-        at = next((i for i, x in enumerate(trail)
-                   if x["id"] == dec and x["outcome"] == way), None)
+        if dec is None:
+            g.shut(c)
+            return trail
+        at = ([i for i, x in enumerate(trail)
+               if x["id"] == dec and x["outcome"] == way] + [None] * (nth + 1)
+              )[nth]
         if at is None:
             g.shut(c)
             return None
@@ -197,10 +208,10 @@ class Scan:
                     out[(p.get("n"), side)] = p.get(side)
         return out
 
-    def decision(self, wit, dec, way, until):
+    def decision(self, wit, dec, way, until, nth=0):
         self.wit = wit
         t0, c0 = time.time(), self.copies
-        base = self.base(wit, dec, way)
+        base = self.base(wit, dec, way, nth)
         if base is None:
             return None
         c, trail, at, asked, ans = base
@@ -265,9 +276,39 @@ class Scan:
                 hidden += 1
 
         total = 0
+        ends = {s: set() for s in mine}     # side -> things whose end changes it
+        end_turns = {}
+
+        def status(k):
+            """The file at its end where it gave a record, a record
+            where it was at its end: that is given too"""
+            now = str(ans[k].get("status", "00"))
+            new = {a: v for a, v in ans[k].items() if a != "fields"}
+            new["status"] = "00" if now[:1] != "0" else "10"
+            got, seen = self.trial(base, k, new)
+            if got is None:
+                return
+            want = trail[seen:at + 1]
+            i = next((n for n, (a, b) in enumerate(zip(got, want))
+                      if (a["id"], a["outcome"]) != (b["id"], b["outcome"])),
+                     None)
+            if i is None and len(got) >= len(want):
+                return                      # nothing changed
+            if i is not None:
+                end_turns[want[i]["id"]] = end_turns.get(want[i]["id"], 0) + 1
+            later = next((x for x in got[(i or 0) + 1:] if x["id"] == dec),
+                         None)
+            now_ = self.sides(later) if later else {}
+            for s_, v in mine.items():
+                if later is None or now_.get(s_) != v:
+                    ends[s_].add(k)
+
         try:
             # (what was given last before the decision first)
             for k in reversed(range(len(asked))):
+                if asked[k].get("file") and self.copies - c0 < COPIES \
+                        and time.time() < until:
+                    status(k)
                 for name, data in asked[k]["slots"]:
                     total += len(data)
                     text = not isinstance((ans[k].get("fields") or {}).get(
@@ -293,7 +334,11 @@ class Scan:
                 "tracks": sorted([k, name, j, pos]
                                  for (k, name, j), pos in tracks[s].items()),
                 "after": sorted(map(list, after[s] - set(tracks[s]))),
+                "ends": sorted(ends[s]),
             } for s in sorted(mine)],
+            "end_turns": sorted(([gate, self.lines.get(gate), n]
+                                 for gate, n in end_turns.items()),
+                                key=lambda x: -x[2]),
             "turn_first": sorted(([gate, self.lines.get(gate), n]
                                   for gate, n in masks.items()),
                                  key=lambda x: -x[2]),
@@ -319,6 +364,11 @@ class Scan:
                        f"other way ({len(s['after'])} input bytes do that)")
             else:
                 how = "no byte tried changes it"
+            if s.get("ends"):
+                how += (f"; it is another, or not come to, when a file "
+                        f"that gave a record is at its end or one at its "
+                        f"end gives a record ({len(s['ends'])} of the "
+                        f"things asked)")
             self.log(f"scan:   test {s['test']} {s['side']} "
                      f"[{s['what']}]: {how}")
         if r["turn_first"]:
@@ -333,6 +383,8 @@ class Scan:
 def wanted(spec, where, rows):
     """The decisions asked for: numbers, or `blocked[:N]`: those that
     most open outcomes wait for (blocked.jsonl beside the witnesses)"""
+    if spec.startswith("last"):
+        return []
     if not spec.startswith("blocked"):
         return [int(x) for x in spec.replace(";", ",").split(",") if x.strip()]
     n = int(spec.partition(":")[2] or 12)
@@ -352,10 +404,12 @@ def run(g, spec, source, seconds, log=print):
     from witgen import Witness
     rows = [json.loads(x) for x in open(source)]
     decisions = wanted(spec, Path(source).parent, rows)
+    sc, out = Scan(g, log), []
+    if spec.startswith("last"):
+        return last(g, sc, spec, rows, seconds, log)
     if not decisions:
         log("scan: no decision to look at")
         return 1
-    sc, out = Scan(g, log), []
     each = max(seconds / (2 * len(decisions)), 10)
     for dec in decisions:
         found = False
@@ -388,4 +442,44 @@ def run(g, spec, source, seconds, log=print):
         f"only after an earlier decision went the other way, "
         f"{sum(not s['tracks'] and not s['after'] for s in sides)} are "
         f"changed by no byte tried")
+    return 0
+
+
+def last(g, sc, spec, rows, seconds, log):
+    """`last[:N]`: the last N decisions (8) of the run that takes most of
+    what is asked for, each where it is made last: what the run ends
+    on, and whether that is something it was given."""
+    from pathlib import Path
+    from witgen import Witness
+    n = int(spec.partition(":")[2] or 8)
+
+    def worth(row):
+        return (sum(g.is_goal(d) for d, _ in row.get("outcomes", ())),
+                -len(row.get("results") or ()))
+    out = []
+    for row in sorted(rows, key=worth, reverse=True)[:2]:
+        w = Witness(row.get("entry"), row.get("results"),
+                    row.get("origin", ""))
+        w.rules, w.id = row.get("rules") or [], row.get("id", 0)
+        sc.wit = w
+        trail = sc.base(w, None, None)
+        log(f"scan: w{w.id:04d} takes {worth(row)[0]} outcomes that are "
+            f"asked for, in {len(trail)} decisions, "
+            f"{len(row.get('results') or ())} things asked")
+        seen, each = [], max(seconds / (2 * n), 10)
+        for i in range(len(trail) - 1, -1, -1):
+            x = (trail[i]["id"], trail[i]["outcome"])
+            if x in seen:
+                continue
+            seen.append(x)
+            nth = sum((e["id"], e["outcome"]) == x for e in trail[:i])
+            r = sc.decision(w, x[0], x[1], time.time() + each, nth)
+            if r is not None:
+                sc.say(r)
+                out.append(r)
+            if len(seen) >= n:
+                break
+    with open(Path(g.out) / "scan.jsonl", "w") as f:
+        for r in out:
+            f.write(json.dumps(r) + "\n")
     return 0
