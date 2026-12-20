@@ -103,7 +103,10 @@ def node_value(n, g):
 
 
 class Follow(solve.Machine):
-    def __init__(self, program, start, results):
+    def __init__(self, program, start, results, entry=()):
+        """entry: the items a run may be started with, as inputs:
+        (name, item, offset in it, size, given as a text); their bytes
+        are in `start`"""
         super().__init__(program, start, outside=self.given,
                          deadline=time.time() + 120)
         self.results = iter(results)
@@ -119,6 +122,17 @@ class Follow(solve.Machine):
         self.merge = not os.environ.get("FOLLOW_NO_MERGE")
         self._simple = {}
         self.lim = {}           # input byte -> what it can be
+        self.entry_at = {}      # name set at the start -> its first byte
+        self.texts = set()      # ... those given as a text of their bytes
+        first = {}              # (two of them may be the same bytes)
+        for name, base, off, size, text in entry:
+            had = first.setdefault(base, list(self.s0.read(
+                base, 0, len(self.s0.mem[base]))))
+            d = [b if isinstance(b, int) else 0 for b in had[off:off + size]]
+            self.entry_at[name] = len(self.what)
+            self.s0.write(base, off, self.fresh((-1, name), d))
+            if text:
+                self.texts.add(name)
 
     # concrete beside symbolic
     def ev(self, root):
@@ -615,8 +629,12 @@ def child_of(p, m, w, new):
     w2 = w.clone(origin="follow")
     w2.results = [{a: v for a, v in r.items() if a != "_cmd"}
                   for r in w2.results]
+    started = {}
     for i, b in new.items():
         r, fid, j = m.what[i]
+        if r < 0:
+            started.setdefault(fid, {})[j] = b
+            continue
         while len(w2.results) <= r:
             w2.results.append({})
         res = w2.results[r]
@@ -639,13 +657,28 @@ def child_of(p, m, w, new):
             d = bytearray(solve.bytes_of(p, p.fields[fid], old))
         d[j] = b
         fs[key] = {"hex": bytes(d).hex()}
+    for name, changed in started.items():
+        at = m.entry_at[name]
+        n = sum(1 for q in m.what if q[0] < 0 and q[1] == name)
+        d = bytearray(m.conc[q] for q in range(at, at + n))
+        for j, b in changed.items():
+            d[j] = b
+        if name in m.texts:
+            # (a buffer: a text of its bytes, and it may be longer than
+            # the item the program has it as)
+            old = w2.entry.get(name)
+            w2.entry[name] = bytes(d).decode("latin-1") + (
+                old[n:] if isinstance(old, str) else "")
+        else:
+            w2.entry[name] = {"hex": bytes(d).hex()}
     return w2
 
 
-def start_storage(g, p):
-    """The program's storage as it is when it is entered, or None"""
+def start_storage(g, p, w=None):
+    """The program's storage as it is when it is entered, or None.  w: a
+    witness that starts with items set, as it is then"""
     from witgen import ENTRY, Witness
-    c, _ = g.play(Witness(), until=(ENTRY, (0, 0)))
+    c, _ = g.play(w or Witness(), until=(ENTRY, (0, 0)))
     if c is None:
         return None
     try:
@@ -653,6 +686,31 @@ def start_storage(g, p):
             c.get(f"#{fid}", raw=True, prog=g.program)[0].get("hex") or ""))
     finally:
         g.shut(c)
+
+
+def started_with(g, p, w):
+    """The items a run may be started with, as the program has them:
+    [(name, item, offset in it, size, whether it is given as a text)].
+    Those the witness sets and those it leaves as they are: the buffer
+    (the program's item of that name; under CICS, DFHCOMMAREA), its
+    length and the other items named for the start."""
+    out, seen = [], set()
+    for name in (*w.entry, g.buffer, g.buflen, *g.entry_scalars):
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        f = p.by_name.get(name)
+        size, text = None, False
+        if name == g.buffer:
+            f, text = f or p.by_name.get("DFHCOMMAREA"), True
+            v = w.entry.get(name)
+            size = len(v) if isinstance(v, str) else g.bufsize
+        if f is None or f["id"] not in p.root:
+            continue
+        size = min(f["size"], size or f["size"])
+        if size > 0:
+            out.append((name, p.root[f["id"]], f["offset"], size, text))
+    return out
 
 
 def as_given(dg):
@@ -720,9 +778,19 @@ class Search:
                     "return_code": r.get("return_code", 0),
                     **{k: r[k] for k in ("status", "value", "hex") if k in r}}
                    for r in g.answers(f)]
+        # (what it was started with is input as what it read is)
+        start, entry = self.start, started_with(g, p, f)
+        if w.entry:
+            start = start_storage(g, p, f)
+            if start is None:
+                return None
         T.reset()
         t0 = time.time()
-        m = Follow(p, {k: list(v) for k, v in self.start.items()}, results)
+        try:
+            m = Follow(p, {k: list(v) for k, v in start.items()}, results,
+                       entry)
+        except Unsupported:
+            return None
         try:
             solve.deep(m.run)
         except Exception as e:      # noqa: BLE001
@@ -731,7 +799,22 @@ class Search:
         self.stats["t_follow"] += time.time() - t0
         self.stats["followed"] += 1
         real = [tuple(x) for x in dg.get("trail", ())]
-        self.stats["strayed"] += [(n, v) for n, _, v in m.trail] != real
+        got = [(n, v) for n, _, v in m.trail]
+        if got != real:
+            # (the model is another reading of the program: its answers
+            # past this are for a run that is not this one)
+            self.stats["strayed"] += 1
+            k = next((i for i, (a, b) in enumerate(zip(got, real))
+                      if a != b), min(len(got), len(real)))
+            at = real[k][0] if k < len(real) else None
+            if self.stats["strayed"] <= 20:
+                g.log(f"follow: w{w.id or 0:04d}: the model made {len(got)} "
+                      f"decisions, the run {len(real)}; other from {k}"
+                      + (f" (decision {at}, line {self.line.get(at)})"
+                         if at is not None else "")
+                      + "".join(f"; not followed: {why} ({n})" for why, n in
+                                sorted(m.unknown.items(),
+                                       key=lambda x: -x[1])[:2]))
         return m, f, real
 
     def ask(self, w, f, m, answers):
@@ -901,9 +984,6 @@ class Search:
             if w is None:
                 break
             queue.remove(w)
-            if w.entry:
-                self.stats["not_followed"] += 1
-                continue
             got = self.followed(w)
             if got is None:
                 self.stats["not_followed"] += 1

@@ -915,8 +915,9 @@ takes decisions that need a value worked out from several inputs, or a
 record more than the run had. Give it the same `--skip-paragraphs` or
 `--goal-lines` as the first search. The log's last `follow:` line says
 how many runs were followed, how many answers were run and kept, and
-where the time went (following, asking, running). Runs that start with
-items set (a program called with a record) are passed over.
+where the time went (following, asking, running); a line `the model
+made N decisions, the run M` names a run the solver's reading of the
+program departed from, and where.
 
 **5. Values at the ends** (`ranges.jsonl`). For each decision the search
 worked out, the values of its inputs with which it goes the given way:

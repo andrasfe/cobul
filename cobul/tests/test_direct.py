@@ -663,3 +663,21 @@ def test_a_search_that_follows_runs_and_turns_their_decisions(
     assert summary["stats"]["real_mismatch"] == 0
     assert summary["stats"]["by_follow"] >= 7
     assert all("made to go" in w["origin"] for w in witnesses(out)[1:])
+
+
+def test_runs_that_start_with_a_record_are_followed(tmp_path_factory):
+    """--method follow on programs/AREAONLY.cbl, which is called with a
+    communication area and tests its items where they are.  What a run
+    is started with is input as what it reads is: the area, its length,
+    and the other items named for the start, also where the witness
+    leaves them as they are (the run with nothing set has none of
+    them) and where two of them are the same bytes.  9 of 10 outcomes
+    (no input takes the tenth), by tapes that replay."""
+    pytest.importorskip("z3")
+    out, summary = search(tmp_path_factory, "startrec",
+                          own_program("AREAONLY"), method="follow",
+                          seconds=30)
+    assert summary["outcomes_possible"] == 10
+    assert summary["outcomes_covered"] == 9
+    assert summary["stats"]["real_mismatch"] == 0
+    assert any(w["entry"] for w in witnesses(out))

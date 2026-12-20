@@ -1850,8 +1850,10 @@ such decisions on it, those asked for (`--goal-lines`,
 
 It starts from the run with nothing set, or from the witnesses of an
 earlier search (`--follow-from found/witnesses.jsonl`): then it is the
-second half of that search. Runs that start with items set (a program
-that is called with a record) are not followed yet.
+second half of that search. What a run is started with (a program that
+is called with a record: the record, its length, the other items named
+for the start) is input as what it reads is. What a CALL or a command
+would have set, where the tape gives nothing for it, is not yet.
 
 CardDemo's `CBACT04C` and `CBTRN03C` under a mock harness, 62 decisions
 of their own each, from the witnesses an earlier 60-second
