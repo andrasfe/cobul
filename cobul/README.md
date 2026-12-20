@@ -1804,7 +1804,7 @@ made at random for `programs/SCANNED.cbl` and three hundred changes of
 `CBACT04C`'s results: every trial says what the whole run does
 (`test_direct.py`). The search does not use it yet.
 
-### One run followed with its inputs known and unknown (`follow.py`, `--follow`; an experiment)
+### Runs followed with their inputs known and unknown (`follow.py`, `--method follow`)
 
 `solve.py` goes through the whole program with its inputs unknown, every
 path at once, and does not fit a large program. `follow.py` goes through
@@ -1812,29 +1812,62 @@ one witness's run with the same machine: at each decision it goes the way
 the witness's own inputs make it go, and nothing is forked. Every input
 byte is a variable with its value in this run beside it, so what comes
 out is the condition of each decision of the run in terms of the input
-bytes. Inputs that turn decision k and keep those before it satisfy
-`c1 and ... and c(k-1) and not ck`; Z3 is asked that with only the
-conditions that share input bytes with `ck`, first with every other byte
-left as it is. The size is that of the run. Both sides of a test over
-plain moves are run and joined, so an item set to a literal under such a
-test is "this if it held, else that", and a decision on the item is one
-on what the test read. Where a decision cannot go the other way on this
-path, the conditions Z3 names as in its way are turned (the earliest
-first).
+bytes. The size is that of the run. Both sides of a test over plain moves
+are run and joined, so an item set to a literal under such a test is
+"this if it held, else that", and a decision on the item is one on what
+the test read.
 
-`--follow N --follow-from witnesses.jsonl` measures it on the N witnesses
-that take most of what is asked for: whether the model made the run's
-decisions, the time, what the decisions test, how many could be turned
-and how many answers did what they were for when run. CardDemo's
-`CBACT04C` under a mock harness, four runs of 465 to 708 decisions: each
-followed in about a tenth of a second with every decision as the run
-made it; 560 of 749 decisions asked had an answer (20 to 40 ms each);
-of 160 answers run, 156 turned their decision with those before it as
-they were, and all 152 outcomes those runs did not have were taken.
-Nothing of it is used by the search yet. It came out of a review of how
-to solve a decision for its inputs, as the rival of measuring in copies
-(`scan.py`, `trials`); a comparison of two prototypes on four programs
-had the solver ahead (24 of 34 open outcomes against 1).
+For a decision on the run, two questions (`Asker`):
+
+- `quick`: the decision by itself. Only the bytes its value comes from in
+  this run change (of "this if c, else that": those of c and of the side
+  taken), the others stay. The earlier conditions are not looked at. It
+  is a small question and a run is cheap, so this is asked first and the
+  answer is run.
+- `exact`: where that run did not take the outcome, with the path kept:
+  `c1 and ... and c(k-1) and not ck`, of which only the conditions that
+  read a byte that may change are asked. Where that has no answer, Z3
+  names the earlier conditions in its way, and the path is kept only up
+  to the first of them: a flag that is tested again and again is turned
+  by the same input at every one of its tests, so the run of such an
+  answer is another from there on.
+
+`--method follow` is a search made of this (`Search`). A run that ended
+is followed; for every decision on it with a way no run has gone, the
+inputs are asked for and run; a run that shows something new is a witness
+and is followed in its turn. The run followed next is the one with most
+such decisions on it, those asked for (`--goal-lines`,
+`--skip-paragraphs`) before the others. Three more things it does:
+
+- a READ that gave no record is given one (the first and the last such
+  READ of each statement): no decision need test that, and what a
+  program does with a record it does only when there is one;
+- a run that came to a decision and went as before, on another path, is
+  gone on from for a number of steps though it shows nothing new: what
+  a decision waits for may be several records away;
+- an outcome that had no answer on run after run is asked on fewer and
+  fewer of them.
+
+It starts from the run with nothing set, or from the witnesses of an
+earlier search (`--follow-from found/witnesses.jsonl`): then it is the
+second half of that search. Runs that start with items set (a program
+that is called with a record) are not followed yet.
+
+CardDemo's `CBACT04C` and `CBTRN03C` under a mock harness, 62 decisions
+of their own each, from the witnesses an earlier 60-second
+`--method direct` had left (105 and 120 of 124 own outcomes), 60 seconds:
+121 and 122 of 124. From nothing, `CBACT04C` in 60 seconds: 98 of 124
+(`direct`: 123 in 90): it is the second half, not the first.
+
+`--follow N --follow-from witnesses.jsonl` is the measurement it began
+as, with `exact` only: on the N witnesses that take most of what is
+asked for, whether the model made the run's decisions, the time, what
+the decisions test, how many could be turned and how many answers did
+what they were for when run. It adds nothing to the witnesses. It came
+out of a review of how to solve a decision for its inputs, as the rival
+of measuring in copies (`scan.py`, `trials`); a comparison of two
+prototypes on four programs had the solver ahead (24 of 34 open outcomes
+against 1).
 
 ### Programs it was not made on (`sweep.py`)
 

@@ -3134,7 +3134,8 @@ def main(argv=None) -> int:
                     "turn each decision with those before it kept, and "
                     "run the answers (follow.py).  Needs z3")
     ap.add_argument("--follow-from", metavar="WITNESSES.jsonl",
-                    help="the witnesses for --follow")
+                    help="the witnesses for --follow, or those --method follow "
+                    "starts from")
     ap.add_argument("--goal-lines", metavar="LINES",
                     help="the lines of the source whose decisions count "
                     "and are aimed at: 120-3400,3900-4100 or @FILE with "
@@ -3144,14 +3145,19 @@ def main(argv=None) -> int:
     ap.add_argument("--skip-paragraphs", metavar="REGEX",
                     help="the decisions of paragraphs whose name matches "
                     "do not count and are not aimed at")
-    ap.add_argument("--method", choices=("paragraph", "direct", "both"),
+    ap.add_argument("--method", choices=("paragraph", "direct", "both",
+                                         "follow"),
                     default="paragraph",
                     help="how to search: paragraph (fuzz a paragraph, then "
                     "find the inputs that give it those values), direct "
                     "(change the inputs of whole runs where a decision "
                     "turned them away; direct.py), or both (direct first, "
                     "then paragraph for what is left, from the witnesses "
-                    "direct found)")
+                    "direct found), or follow (a run that ended is gone "
+                    "through again with its inputs as unknowns, and for "
+                    "each decision on it the inputs that turn it there "
+                    "are worked out and run; follow.py.  Starts from the "
+                    "witnesses of --follow-from when given.  Needs z3)")
     ap.add_argument("--ends", action="append", default=[], metavar="NAME",
                     help="a program whose CALL does not return, like an "
                     "abend routine (may be repeated; CEE3ABD and ILBOABN0 "
@@ -3261,6 +3267,10 @@ def main(argv=None) -> int:
                           f"search goes on from its {len(g.witnesses)} "
                           f"witnesses")
                     g.run(a.seconds)
+            elif a.method == "follow":
+                import follow
+                g.find_unreachable(a.seconds)
+                follow.Search(g).run(a.seconds, a.follow_from)
             else:
                 g.run(a.seconds)
                 if a.unreachable:

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""One run followed over the statement list, its inputs known and unknown
-at once: an experiment.
+"""Runs followed over the statement list, their inputs known and unknown
+at once; and a search made of that.
 
+    witgen.py --source PROG.cbl ... --method follow
+    witgen.py --source PROG.cbl ... --method follow --follow-from found/witnesses.jsonl
     witgen.py --source PROG.cbl ... --follow 20 --follow-from found/witnesses.jsonl
 
 solve.py goes through the whole program with the inputs unknown, every
@@ -15,21 +17,23 @@ decisions before it as they went and turn it are what satisfies
 
     c1 and c2 and ... and c(k-1) and not ck
 
-of which only the conditions that share input bytes with ck are asked
-of Z3.  The size is that of the run, not of the program.  An item set
-to a literal under a simple test is "this if the test held, else that"
-(both sides of such a test are run and joined), so a decision on such an
-item is one on what the test read.
+The size is that of the run, not of the program.  An item set to a
+literal under a simple test is "this if the test held, else that" (both
+sides of such a test are run and joined), so a decision on such an item
+is one on what the test read.
 
---follow N goes through the N witnesses that take most of what is asked
-for and says, for each: whether the model made the run's decisions (it
-is another reading of the program, and may differ from it), how long
-that took, how many decisions depend on inputs and on what kind, how
-many could be turned, and how many of the answers, run for real, turned
-their decision with the decisions before it as they were.  Numbers and
-lines only.  Nothing is added to the witnesses: it is a measurement.
+Asker has the questions of one followed run (the decision by itself;
+the decision with the path kept).  Search is --method follow: every
+decision of a run with a way no run has gone is asked and its answer
+run, and a run that shows something new is followed in its turn.
 
-From a prototype of a review of how to solve a decision for its inputs.
+--follow N is the measurement this began as: the N witnesses that take
+most of what is asked for, and for each whether the model made the
+run's decisions (it is another reading of the program, and may differ
+from it), how long that took, how many decisions depend on inputs and on
+what kind, how many could be turned, and how many of the answers, run
+for real, turned their decision with those before it as they were.
+Numbers and lines only; nothing is added to the witnesses.
 """
 from __future__ import annotations
 
@@ -372,6 +376,39 @@ class Follow(solve.Machine):
             return None
         return s
 
+    def live(self, root):
+        """The input bytes the value of a term comes from in this run:
+        of "this if c, else that" those of c and of the side taken, of
+        two that must both hold and of which one does not, those of
+        that one"""
+        if known(root):
+            return set()
+        self.ev(root)
+        val = self.val
+
+        def g(x):
+            return val[x.id] if type(x) is N else x
+        out, seen, stack = set(), set(), [root]
+        while stack:
+            n = stack.pop()
+            if type(n) is not N or n.id in seen:
+                continue
+            seen.add(n.id)
+            op, a = n.op, n.a
+            if op == "var":
+                out.add(a[0])
+            elif op == "pick":
+                stack += [a[0], a[1] if g(a[0]) else a[2]]
+            elif op in ("and", "or"):
+                x, y = bool(g(a[0])), bool(g(a[1]))
+                if x != y:
+                    stack.append(a[0] if x == (op == "or") else a[1])
+                else:
+                    stack += [a[0], a[1]]
+            else:
+                stack.extend(T._args(n))
+        return out
+
     # which input bytes a term depends on
     def inputs_of(self, c):
         got = self.vars_of.get(c.id)
@@ -382,151 +419,195 @@ class Follow(solve.Machine):
 
 
 HIST = {}
+LET_GO = 3          # times the earlier conditions in the way are let go
+STALE = 4           # an outcome that had no answer so often comes last
+DEPTH = 24          # runs gone on from in a row that showed nothing new
+PURSUE = 4          # ... and of the runs made from one run
 
 
-def flips(m, z3, seconds=5.0, log=print, wanted=None, tries=6, blockers=0,
-          until=None):
-    """For every decision of the run that depends on an input: inputs
-    with which the path is the same up to it and it goes the other way.
-    Only the earlier conditions that share input bytes with it are
-    asked for; first with every byte the decision does not read itself
-    left as it is.  blockers: where a decision cannot go the other way
-    on this path, the solver says which earlier conditions are in its
-    way (the unsatisfiable core); that many of those, the ones in the
-    way most often, are turned instead."""
-    conv = T.ToZ3(z3, z3.Context())
-    ctx = conv.ctx
-    stats = {"sat": 0, "unsat": 0, "unknown": 0, "pinned": 0, "alone_ok": 0,
-             "alone_breaks": 0, "turned_blockers": 0}
-    times, sizes, out = [], [], []
-    seen, asked = set(), {}
-    prefix = [(d if w else T.inv(d)) for d, w, _, _ in m.pc]
-    pvars = [m.inputs_of(d) for d in prefix]
-    blocked = {}
+class Asker:
+    """The questions of one followed run: for a decision on it, inputs
+    with which it goes the other way.
 
-    def ask(k, goal, core=False, count=True):
+    quick(): the decision by itself.  Only the bytes its value comes
+    from in this run change (live()), or all it reads; the earlier
+    conditions are not looked at, so the run of the answer may be
+    another before it comes there.  It is a small question, and a run
+    is cheap: this first, and exact() where the run did not take the
+    outcome.
+
+    exact(): with the path kept.
+    1. Only the live bytes change: the others are as they were, so only
+       the earlier conditions that read one of those can come out
+       another way, and only they are asked for.
+    2. All the bytes it reads change.  Where that has no answer, the
+       solver says which earlier conditions are in its way (the
+       unsatisfiable core), and the path is kept only up to the first
+       of them: an input that turns the decision turns that one too
+       (a flag tested again and again), so the run of such an answer is
+       another from there on, and may or may not come to the decision.
+    """
+
+    def __init__(self, m, z3, seconds=2.0):
+        self.m, self.z3, self.seconds = m, z3, seconds
+        self.conv = T.ToZ3(z3, z3.Context())
+        self.ctx = self.conv.ctx
+        self.stats = {"sat": 0, "unsat": 0, "unknown": 0, "quick": 0,
+                      "live": 0, "pinned": 0, "let_go": 0}
+        self.times, self.sizes = [], []
+        self.prefix = [(d if w else T.inv(d)) for d, w, _, _ in m.pc]
+        self.pvars = [m.inputs_of(d) for d in self.prefix]
+        self.reads = {}         # input byte -> the conditions that read it
+        for i, vs in enumerate(self.pvars):
+            for v in vs:
+                self.reads.setdefault(v, []).append(i)
+
+    def z(self, c):
+        self.conv.add([c])
+        return self.conv.one(c, "t")
+
+    def zvar(self, i):
+        if i not in self.conv.vars:
+            self.conv.add([T.var(i)])
+        return self.conv.vars[i]
+
+    def answer(self, s, free):
+        m, model, new = self.m, s.model(), {}
+        for i in free:
+            v = model.eval(self.zvar(i), model_completion=True).as_long()
+            if v != m.conc[i]:
+                new[i] = v
+        return new
+
+    def solver(self):
+        s = self.z3.Solver(ctx=self.ctx)
+        s.set("timeout", int(self.seconds * 1000))
+        return s
+
+    def around(self, k, own, free):
+        """(the earlier conditions that read a byte that may change,
+        what those bytes can be, the bytes that stay)"""
+        m = self.m
+        idx = sorted({i for v in free for i in self.reads.get(v, ())
+                      if i < k})
+        lims = {}
+        for i in free:
+            x = m.lim.get(i)
+            if x is not None:
+                lims[id(x)] = x
+        there = set(own)
+        for i in idx:
+            there |= self.pvars[i]
+        for x in lims.values():
+            there |= m.inputs_of(x)
+        self.sizes.append((len(idx), len(there)))
+        return idx, [self.z(x) for x in lims.values()], \
+            [self.zvar(i) == m.conc[i] for i in there - free]
+
+    def quick(self, goal):
+        """(sat or not, {input byte: value})"""
+        m, z3 = self.m, self.z3
+        t0 = time.time()
         own = set(m.inputs_of(goal))
-        need, lims = set(own), {}
-        take = [False] * k
-        todo = True
-        while todo:
-            todo = False
-            for i in range(k):
-                if not take[i] and pvars[i] & need:
-                    take[i] = todo = True
-                    need |= pvars[i]
-            for i in list(need):
-                x = m.lim.get(i)
-                if x is not None and id(x) not in lims:
-                    lims[id(x)] = x
-                    if not m.inputs_of(x) <= need:
-                        need |= m.inputs_of(x)
-                        todo = True
-        idx = [i for i in range(k) if take[i]]
-        roots = [prefix[i] for i in idx]
-        zs = conv.add([*roots, goal, *lims.values(),
-                       *[T.var(i) for i in need]])
-        zroots, zgoal, zlims = zs[:len(roots)], zs[len(roots)], \
-            zs[len(roots) + 1:len(roots) + 1 + len(lims)]
-        s = z3.Solver(ctx=ctx)
-        s.set("timeout", int(seconds * 1000))
-        s.add(zgoal, *zlims)
-        # the decision by itself: does what turns it keep the way to it?
-        if roots and core and str(s.check()) == "sat":
-            mo = s.model()
-            inputs = dict(m.conc)
-            for i in need:
-                z = conv.vars.get(i)
-                if z is not None:
-                    inputs[i] = mo.eval(z, model_completion=True).as_long()
-            vals = T.value(roots, inputs)
-            alone = all((vals[r.id] if type(r) is N else r) for r in roots)
-            stats["alone_ok" if alone else "alone_breaks"] += 1
-        s.push()
-        s.add(*zroots)
-        s.push()
-        s.add(*[conv.vars[i] == m.conc[i] for i in need - own
-                if i in conv.vars])
-        r = str(s.check())
-        if r == "sat":
-            stats["pinned"] += 1
-        else:
-            s.pop()
+        live = m.live(goal)
+        r, new = "unsat", None
+        for free in ([live, own] if live and live != own else [own]):
+            _, lims, pins = self.around(0, own, free)
+            s = self.solver()
+            s.add(z3.And(self.z(goal), *lims, *pins))
             r = str(s.check())
-        sizes.append((len(roots), len(need)))
-        if r == "sat":
-            model = s.model()
-            new = {}
-            for i in need:
-                z = conv.vars.get(i)
-                if z is not None:
-                    b = model.eval(z, model_completion=True).as_long()
-                    if b != m.conc[i]:
-                        new[i] = b
-            return r, new
-        if r == "unsat" and core and blockers:
-            s = z3.Solver(ctx=ctx)
-            s.set("timeout", int(seconds * 1000))
-            s.set("unsat_core", True)
-            s.add(zgoal, *zlims)
-            names = {}
-            for i, z in zip(idx, zroots):
-                b = z3.Bool(f"p{i}", ctx)
-                names[str(b)] = i
-                s.assert_and_track(z, b)
-            if str(s.check()) == "unsat":
-                last = min((names[str(b)] for b in s.unsat_core()),
-                           default=None)
-                if os.environ.get("FOLLOW_TRACE"):
-                    log(f"trace: goal blocked; core "
-                        f"{sorted((names[str(b)], m.pc[names[str(b)]][2], m.pc[names[str(b)]][1]) for b in s.unsat_core())}"
-                        f" of {len(idx)} conditions, k={k}")
-                if last is not None:
-                    last = next(j for j in range(last + 1)
-                                if prefix[j] is prefix[last])
-                    if count:
-                        blocked[last] = blocked.get(last, 0) + 1
-                    return r, last
-        return r, None
+            if r == "sat":
+                new = self.answer(s, free)
+                self.stats["quick"] += 1
+                break
+        self.times.append(time.time() - t0)
+        return r, new
 
-    for k, goal, n, want, ti in m.goals:
+    def exact(self, k, goal):
+        """(sat or not, {input byte: value}, whether earlier conditions
+        were let go)"""
+        t0 = time.time()
+        got = self.exact_(k, goal)
+        self.times.append(time.time() - t0)
+        self.stats[got[0]] += 1
+        return got
+
+    def exact_(self, k, goal):
+        m, z3 = self.m, self.z3
+        z, prefix = self.z, self.prefix
+        own = set(m.inputs_of(goal))
+        live = m.live(goal)
+        if live and live != own:
+            idx, lims, pins = self.around(k, own, live)
+            s = self.solver()
+            s.add(z3.And(z(goal), *lims, *pins, *[z(prefix[i]) for i in idx]))
+            if str(s.check()) == "sat":
+                self.stats["live"] += 1
+                return "sat", self.answer(s, live), False
+        idx, lims, pins = self.around(k, own, own)
+        s = self.solver()
+        s.add(z3.And(z(goal), *lims, *pins))
+        on = {}
+        for i in idx:
+            b = z3.Bool(f"p{i}", self.ctx)
+            s.add(z3.Implies(b, z(prefix[i])))
+            on[i] = b
+        r = "unsat"
+        for n_ in range(LET_GO + 1):
+            r = str(s.check(*on.values()))
+            if r == "sat":
+                self.stats["let_go" if n_ else "pinned"] += 1
+                return r, self.answer(s, own), n_ > 0
+            core = [int(str(b)[1:]) for b in s.unsat_core()] \
+                if r == "unsat" else []
+            if not core:
+                break               # (not by its own bytes, or not known)
+            # the path is kept up to the first decision that has to go
+            # another way: what comes after it is another run's
+            cut = min(core)
+            on = {i: b for i, b in on.items() if i < cut}
+        return r, None, False
+
+    def goals(self, wanted=None, tries=6, first=None):
+        """The decisions to ask: (conditions before it, what to make
+        true, decision, way, place in the trail or None).  wanted: only
+        these (decision, way), each up to `tries` times in the run;
+        first: the decisions for which this is true come before the
+        others."""
+        goals, asked, out = self.m.goals, {}, []
+        if first is not None:
+            goals = sorted(goals, key=lambda x: not first(x[2]))
+        for g in goals:
+            key = (g[2], g[3])
+            if wanted is not None:
+                if key not in wanted or asked.get(key, 0) >= tries:
+                    continue
+                asked[key] = asked.get(key, 0) + 1
+            out.append(g)
+        return out
+
+
+def flips(m, z3, seconds=2.0, log=print, wanted=None, tries=6, until=None,
+          first=None):
+    """Every decision of the run that depends on an input, asked with
+    the path kept (Asker.exact).  Gives (counts, the time of each
+    question, its size, [(place in the trail or None, decision, way,
+    {input byte: value}, whether earlier conditions were let go)])."""
+    ak = Asker(m, z3, seconds)
+    seen, out = set(), []
+    for k, goal, n, want, ti in ak.goals(wanted, tries, first):
         if until is not None and time.time() > until:
             break               # (the time for this run is up)
         key = (n, want)
         if key in seen and not os.environ.get("FOLLOW_ALL"):
             continue
-        if wanted is not None:
-            if key not in wanted or asked.get(key, 0) >= tries:
-                continue
-            asked[key] = asked.get(key, 0) + 1
-        t0 = time.time()
-        r, new = ask(k, goal, True)
-        times.append(time.time() - t0)
-        stats[r] += 1
+        r, new, loose = ak.exact(k, goal)
         if r != "sat":
             HIST[key] = HIST.get(key, 0) + 1
         else:
             seen.add(key)
-            out.append((ti, n, want, new, False))
-    turned = set()
-    for i in sorted(blocked, key=lambda i: -blocked[i])[:blockers]:
-        # what is in the way may itself be kept by an earlier condition
-        for _ in range(12):
-            r, new = ask(i, T.inv(prefix[i]), True, False)
-            if os.environ.get("FOLLOW_TRACE"):
-                log(f"trace: blocker {i} {m.pc[i][1:]}: turning it is {r} "
-                    f"{new}")
-            if r != "unsat" or new is None:
-                break
-            i = new
-        if i in turned:
-            continue
-        turned.add(i)
-        if r == "sat":
-            stats["turned_blockers"] += 1
-            out.append((m.pc[i][3] if m.pc[i][2] is not None else None,
-                        m.pc[i][2], not m.pc[i][1], new, True))
-    return stats, times, sizes, out
+            out.append((ti, n, want, new, loose))
+    return ak.stats, ak.times, ak.sizes, out
 
 
 def child_of(p, m, w, new):
@@ -561,16 +642,347 @@ def child_of(p, m, w, new):
     return w2
 
 
-def run(g, count, source, seconds, log=print):
-    """--follow: see the module"""
-    import json
+def start_storage(g, p):
+    """The program's storage as it is when it is entered, or None"""
     from witgen import ENTRY, Witness
+    c, _ = g.play(Witness(), until=(ENTRY, (0, 0)))
+    if c is None:
+        return None
+    try:
+        return solve.start_of(p, lambda fid: bytes.fromhex(
+            c.get(f"#{fid}", raw=True, prog=g.program)[0].get("hex") or ""))
+    finally:
+        g.shut(c)
+
+
+def as_given(dg):
+    """What a run was given, as the run itself says it: where a rule
+    gave a record, the record it gave"""
+    return [{**x["result"], "_cmd": x["_cmd"], "_name": x["_name"],
+             **({"_op": x["_op"]} if x["_op"] != "call" else {})}
+            for x in dg["externals"]]
+
+
+def the_solver():
     try:
         import z3
     except ImportError:
         import sys
         sys.path.append(str(solve.Z3_HERE))
         import z3
+    return z3
+
+
+class Search:
+    """--method follow: a search made of the above.
+
+    A run that ended is followed; for every decision on it whose other
+    way no run has gone yet, the inputs that turn it there are asked
+    for (flips()), and the run with those inputs is made.  A run that
+    shows something new is a witness, and is followed in its turn: so
+    one decision at a time, each from a run that came to it.  The run
+    followed next is the one with most such decisions on it, those that
+    are asked for (--goal-lines, --skip-paragraphs) before the others.
+    """
+
+    def __init__(self, g):
+        self.g = g
+        self.p = solve.Program(g.cwd, g.program, g.ends)
+        self.stats = dict(followed=0, strayed=0, not_followed=0, asked=0,
+                          answers=0, runs=0, kept=0, pursued=0, t_follow=0.0,
+                          t_ask=0.0,
+                          t_run=0.0)
+        g.stats.setdefault("by_follow", 0)
+        HIST.clear()
+        self.passed = {}            # outcome -> runs it was not asked on
+        self.done = set()           # the tapes that were run
+        self.paths = set()          # the paths gone on from without a gain
+        self.every = {(d["id"], o) for d in self.p.decisions
+                      for o in (True, False)}
+        self.line = {d["id"]: d.get("line") for d in self.p.decisions}
+
+    def open(self):
+        g = self.g
+        return self.every - g.covered - g.impossible()
+
+    def followed(self, w):
+        """(the machine after the run of w, w as its run was given it,
+        its decisions), or None"""
+        g, p = self.g, self.p
+        t0 = time.time()
+        dg = self.plays([w])[0]
+        self.stats["t_run"] += time.time() - t0
+        if not dg.get("end"):
+            return None
+        f = w.clone()
+        f.id, f.results, f.rules = w.id, as_given(dg), []
+        results = [{**r.get("fields", {}),
+                    "return_code": r.get("return_code", 0),
+                    **{k: r[k] for k in ("status", "value", "hex") if k in r}}
+                   for r in g.answers(f)]
+        T.reset()
+        t0 = time.time()
+        m = Follow(p, {k: list(v) for k, v in self.start.items()}, results)
+        try:
+            solve.deep(m.run)
+        except Exception as e:      # noqa: BLE001
+            g.log(f"follow: w{w.id or 0:04d} not followed to its end: "
+                  f"{type(e).__name__}: {e}")
+        self.stats["t_follow"] += time.time() - t0
+        self.stats["followed"] += 1
+        real = [tuple(x) for x in dg.get("trail", ())]
+        self.stats["strayed"] += [(n, v) for n, _, v in m.trail] != real
+        return m, f, real
+
+    def ask(self, w, f, m, answers):
+        """The answers for the run of w (f: as it was given) are run:
+        those that show something new are witnesses.  Gives the
+        (decision, way) that a run of them took."""
+        g, p = self.g, self.p
+        kids, taken = [], set()
+        for (k, goal, n, want, ti), (r, new, loose) in answers:
+            if r != "sat":
+                HIST[n, want] = HIST.get((n, want), 0) + 1
+                continue
+            self.stats["answers"] += 1
+            w2 = child_of(p, m, f, new)
+            key = w2.key()
+            if key not in self.done:
+                self.done.add(key)
+                kids.append((w2, n, want, loose))
+        t0 = time.time()
+        digests = self.plays([k[0] for k in kids])
+        self.stats["t_run"] += time.time() - t0
+        self.stats["runs"] += len(kids)
+        more = 0
+        for (w2, n, want, loose), dg in zip(kids, digests):
+            trail = [tuple(x) for x in dg.get("trail", ())]
+            taken |= set(trail)
+            kept = None
+            if dg.get("end") and g.shows_new(dg):
+                kept = g.consider(
+                    w2, dg, f"decision {n} (line {self.line.get(n)}) "
+                    f"made to go {'true' if want else 'false'} in the "
+                    f"run of w{w.id or 0:04d}", how="follow")
+            if kept is not None:
+                self.stats["kept"] += 1
+                w2.depth = 0
+            elif dg.get("end") and (n, not want) in trail \
+                    and (n, want) not in trail and g.is_goal(n) \
+                    and w.depth < DEPTH and more < PURSUE \
+                    and hash(tuple(trail)) not in self.paths:
+                # It came to the decision and went as before, on another
+                # path: what the decision waits for may be several steps
+                # away (one more record each time), and no step need
+                # show anything new.  Gone on from, so many times.
+                self.paths.add(hash(tuple(trail)))
+                self.stats["pursued"] += 1
+                more += 1
+                w2.trail, w2.depth = trail, w.depth + 1
+            else:
+                if (n, want) not in trail:
+                    HIST[n, want] = HIST.get((n, want), 0) + 1
+                continue
+            w2.flipset = self.flipped(w2)
+            self.new.append(w2)
+        return taken
+
+    def longer(self, w, f, m):
+        """The runs of w with a record where a READ gave none (the file
+        at its end, or another status): no decision need test that, so
+        no decision's answer gives it, and what a program does with a
+        record it does only when there is one.  The first such READ of
+        each statement, and the last."""
+        g, p = self.g, self.p
+        at = {}
+        for i, (r, fid, j) in enumerate(m.what):
+            if fid == "status" and j == 0 and m.conc[i] != 48 \
+                    and r < len(f.results) \
+                    and " READ" in f.results[r].get("_cmd", ""):
+                at.setdefault(f.results[r]["_cmd"], []).append(i)
+        kids = []
+        for cmd, where in at.items():
+            for i in {where[0], where[-1]}:
+                w2 = child_of(p, m, f, {i: 48, i + 1: 48})
+                key = w2.key()
+                if key not in self.done:
+                    self.done.add(key)
+                    kids.append(w2)
+        t0 = time.time()
+        digests = self.plays(kids)
+        self.stats["t_run"] += time.time() - t0
+        self.stats["runs"] += len(kids)
+        for w2, dg in zip(kids, digests):
+            if not dg.get("end"):
+                continue
+            if g.shows_new(dg) and g.consider(
+                    w2, dg, f"a record where a READ gave none in the run of "
+                    f"w{w.id or 0:04d}", how="follow") is not None:
+                self.stats["kept"] += 1
+                w2.depth = 0
+            elif w.depth < DEPTH:
+                # (the same decisions, now on what the record holds)
+                self.stats["pursued"] += 1
+                w2.trail = [tuple(x) for x in dg.get("trail", ())]
+                w2.depth = w.depth + 1
+            else:
+                continue
+            w2.flipset = self.flipped(w2)
+            self.new.append(w2)
+
+    def flipped(self, w):
+        return {(n, not v) for n, v in w.trail}
+
+    def pick(self, queue, open_):
+        """The run to follow next: the one with most decisions on it
+        that have a way no run went, those asked for first, those that
+        had no answer on other runs last (a decision that cannot be
+        turned on one run may well be on another: none is left out)"""
+        g = self.g
+        stale = {k for k, n in HIST.items() if n >= STALE}
+        goal = {x for x in open_ if g.is_goal(x[0])}
+        fresh, best, top = open_ - stale, None, (0, 0, 0)
+        for w in queue:
+            fl = w.flipset
+            score = (len(fl & goal & fresh), len(fl & fresh), len(fl & open_))
+            if score >= top and score > (0, 0, 0):
+                best, top = w, score
+        return best
+
+    def run(self, seconds, source=None):
+        import json
+        from direct import Direct
+        from witgen import Witness
+        g, p, log = self.g, self.p, self.g.log
+        z3 = the_solver()
+        until = g.t0 + seconds
+        g.deadline = until
+        self.start = start_storage(g, p)
+        if self.start is None:
+            log("follow: the program does not start")
+            return
+        # (runs are made as direct.py makes them: one that does not end
+        # is given what ends the loop it is in)
+        dr = Direct(g)
+        dr.seconds = max(float(seconds), 1.0)
+        self.plays = dr.plays
+        if source:
+            rows = [json.loads(x) for x in open(source)]
+            rows.sort(key=lambda r: -len(r.get("outcomes", ())))
+            wits = [Witness(r.get("entry"), r.get("results"),
+                            r.get("origin", ""), r.get("rules"))
+                    for r in rows]
+            for i in range(0, len(wits), 64):
+                part = wits[i:i + 64]
+                for w, dg in zip(part, self.plays(part)):
+                    if dg.get("end"):
+                        g.consider(w, dg, w.origin or "given", how="follow")
+            log(f"follow: {len(rows)} witnesses given, {len(g.witnesses)} "
+                f"kept: {len(g.covered)} outcomes")
+        if not g.witnesses:
+            zero = Witness(origin="nothing set")
+            dg = self.plays([zero])[0]
+            if dg.get("end"):
+                g.consider(zero, dg, "nothing set", how="follow")
+        if not g.witnesses:
+            log("follow: the run with nothing set does not end, and no "
+                "other is known")
+            return
+        queue = self.queue = list(g.witnesses)
+        self.new = []
+        for w in queue:
+            w.flipset, w.depth = self.flipped(w), 0
+        share = max(seconds / 20, 5.0)
+        while time.time() < until:
+            open_ = self.open()
+            if not any(g.is_goal(d) for d, _ in open_):
+                break
+            w = self.pick(queue, open_)
+            if w is None:
+                break
+            queue.remove(w)
+            if w.entry:
+                self.stats["not_followed"] += 1
+                continue
+            got = self.followed(w)
+            if got is None:
+                self.stats["not_followed"] += 1
+                continue
+            m, f, real = got
+            was = dict(self.stats)
+            self.longer(w, f, m)
+            ak = Asker(m, z3)
+            # (an outcome that had no answer on run after run is asked
+            # on fewer and fewer of them)
+            due = set()
+            for key in {(x[2], x[3]) for x in m.goals} & open_:
+                n = HIST.get(key, 0)
+                c = self.passed[key] = self.passed.get(key, 0) + 1
+                if n < STALE or c % (1 << min(n // STALE, 6)) == 0:
+                    due.add(key)
+                    self.passed[key] = 0
+            goals = ak.goals(due, 3, g.is_goal)
+            stop = min(until, time.time() + share)
+            # the decision by itself first; with the path kept where the
+            # run of that answer did not take the outcome
+            quick = []
+            for x in goals:
+                if time.time() > stop:
+                    break
+                quick.append((x, ak.quick(x[1]) + (False,)))
+            taken = self.ask(w, f, m, quick)
+            exact, got_ = [], set()
+            for x in goals:
+                key = (x[2], x[3])
+                if key in taken or key in got_ or time.time() > stop:
+                    continue
+                ans = ak.exact(x[0], x[1])
+                if ans[0] == "sat":
+                    got_.add(key)
+                exact.append((x, ans))
+            self.ask(w, f, m, exact)
+            self.stats["asked"] += len(ak.times)
+            self.stats["t_ask"] += sum(ak.times)
+            log(f"follow: {'w%04d' % w.id if w.id is not None else 'a run'}"
+                f"{' (%d on from a witness)' % w.depth if w.depth else ''}: "
+                f"{len(real)} decisions, {len(m.what)} input bytes; "
+                f"{len(goals)} to turn, {len(ak.times)} questions in "
+                f"{sum(ak.times):.1f} s"
+                + (", its time was up" if time.time() > stop else "") + "; "
+                f"{self.stats['runs'] - was['runs']} runs made, "
+                f"{self.stats['kept'] - was['kept']} kept, "
+                f"{len(self.new)} to go on from; {len(g.covered)} outcomes")
+            self.queue.extend(self.new)
+            self.new = []
+        left = self.open()
+        if os.environ.get("FOLLOW_TRACE"):
+            on = {}
+            for w in g.witnesses:
+                for n, v in set(w.trail):
+                    on[n] = on.get(n, 0) + 1
+            for n, o in sorted(left):
+                if g.is_goal(n):
+                    log(f"trace: open {n} {o} line {self.line.get(n)}: on "
+                        f"{on.get(n, 0)} runs, no answer {HIST.get((n, o), 0)}"
+                        f" times")
+        log(f"follow: {self.stats['followed']} runs followed "
+            f"({self.stats['strayed']} not as the run went, "
+            f"{self.stats['not_followed']} not followed), "
+            f"{self.stats['asked']} decisions asked, {self.stats['answers']} "
+            f"answers, {self.stats['runs']} of them run, "
+            f"{self.stats['kept']} kept, {self.stats['pursued']} gone on "
+            f"from with nothing new; following "
+            f"{self.stats['t_follow']:.1f} s, asking "
+            f"{self.stats['t_ask']:.1f} s, running "
+            f"{self.stats['t_run']:.1f} s; {len(left)} outcomes open, "
+            f"{sum(g.is_goal(d) for d, _ in left)} of those asked for")
+
+
+def run(g, count, source, seconds, log=print):
+    """--follow: see the module"""
+    import json
+    from witgen import Witness
+    z3 = the_solver()
     rows = [json.loads(x) for x in open(source)]
 
     def worth(row):
@@ -578,15 +990,10 @@ def run(g, count, source, seconds, log=print):
                 len(row.get("outcomes", ())))
     rows.sort(key=worth, reverse=True)
     p = solve.Program(g.cwd, g.program, g.ends)
-    c, _ = g.play(Witness(), until=(ENTRY, (0, 0)))
-    if c is None:
+    start = start_storage(g, p)
+    if start is None:
         log("follow: the program does not start")
         return 1
-    try:
-        start = solve.start_of(p, lambda fid: bytes.fromhex(
-            c.get(f"#{fid}", raw=True, prog=g.program)[0].get("hex") or ""))
-    finally:
-        g.shut(c)
     COPY = {"var", "eq", "lt", "within", "and", "or", "not", "upper",
             "lower", "swap"}
     agree = asked = sat = ok = bad = took = lacked = 0
@@ -604,10 +1011,7 @@ def run(g, count, source, seconds, log=print):
         real = [tuple(x) for x in dg.get("trail", ())]
         # what the run was given, as the run itself says it: where a rule
         # gave a record, the record it gave
-        w.results = [{**x["result"], "_cmd": x["_cmd"], "_name": x["_name"],
-                      **({"_op": x["_op"]} if x["_op"] != "call" else {})}
-                     for x in dg["externals"]]
-        w.rules = []
+        w.results, w.rules = as_given(dg), []
         results = [{**r.get("fields", {}),
                     "return_code": r.get("return_code", 0),
                     **{k: r[k] for k in ("status", "value", "hex") if k in r}}
@@ -653,7 +1057,6 @@ def run(g, count, source, seconds, log=print):
         share = min((until - time.time()) / max(count - done + 1, 1) * 2,
                     seconds / 10)
         stats, times, sizes, out = flips(m, z3, seconds=2.0, log=log,
-                                         blockers=4,
                                          until=time.time() + max(share, 5))
         asked += len(times)
         sat += stats["sat"]

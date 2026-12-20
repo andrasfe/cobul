@@ -685,12 +685,13 @@ def _args(n):
                     yield y
 
 
-def cone(roots) -> list:
-    """Every node the roots are made of, each after its own arguments"""
+def cone(roots, done=()) -> list:
+    """Every node the roots are made of, each after its own arguments.
+    done: ids of nodes that are not gone into (theirs are known)"""
     seen, stack = {}, [r for r in roots if type(r) is N]
     while stack:
         n = stack.pop()
-        if n.id in seen:
+        if n.id in seen or n.id in done:
             continue
         seen[n.id] = n
         stack.extend(x for x in _args(n) if x.id not in seen)
@@ -796,7 +797,7 @@ class ToZ3:
         def wide(x):
             return z3.ZeroExt(WIDTH - 8, b(x))
 
-        for n in cone(roots):
+        for n in cone(roots, z):
             if n.id in z:
                 continue
             op, a = n.op, n.a

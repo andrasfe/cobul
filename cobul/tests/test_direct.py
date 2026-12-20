@@ -645,3 +645,21 @@ def test_a_run_followed_with_its_inputs_known_and_unknown(tmp_path_factory,
     # the answer is not counted as one that held.)
     assert sat > 0 and lacked > 0 and took == lacked
     assert 0 < held < ran
+
+
+def test_a_search_that_follows_runs_and_turns_their_decisions(
+        tmp_path_factory):
+    """--method follow (follow.Search): from the run with nothing set,
+    each run that ended is followed and the inputs that turn a decision
+    on it are worked out and run; what shows something new is a witness
+    and is followed in its turn.  programs/SCANNED.cbl has a date that
+    is a copy of the record, a total worked out from it and a mark set
+    under an earlier decision: every outcome is taken, by witnesses
+    whose tapes replay."""
+    pytest.importorskip("z3")
+    out, summary = search(tmp_path_factory, "follows", own_program("SCANNED"),
+                          method="follow", seconds=30)
+    assert summary["outcomes_covered"] == summary["outcomes_possible"] == 8
+    assert summary["stats"]["real_mismatch"] == 0
+    assert summary["stats"]["by_follow"] >= 7
+    assert all("made to go" in w["origin"] for w in witnesses(out)[1:])
