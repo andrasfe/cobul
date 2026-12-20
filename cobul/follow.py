@@ -384,7 +384,8 @@ class Follow(solve.Machine):
 HIST = {}
 
 
-def flips(m, z3, seconds=5.0, log=print, wanted=None, tries=6, blockers=0):
+def flips(m, z3, seconds=5.0, log=print, wanted=None, tries=6, blockers=0,
+          until=None):
     """For every decision of the run that depends on an input: inputs
     with which the path is the same up to it and it goes the other way.
     Only the earlier conditions that share input bytes with it are
@@ -489,6 +490,8 @@ def flips(m, z3, seconds=5.0, log=print, wanted=None, tries=6, blockers=0):
         return r, None
 
     for k, goal, n, want, ti in m.goals:
+        if until is not None and time.time() > until:
+            break               # (the time for this run is up)
         key = (n, want)
         if key in seen and not os.environ.get("FOLLOW_ALL"):
             continue
@@ -646,7 +649,12 @@ def run(g, count, source, seconds, log=print):
         for why, n in sorted(m.unknown.items(), key=lambda x: -x[1])[:6]:
             log(f"follow:    not followed: {why} ({n})")
         t0 = time.time()
-        stats, times, sizes, out = flips(m, z3, log=log, blockers=4)
+        # (a run may have its share of what is left, and a tenth of all)
+        share = min((until - time.time()) / max(count - done + 1, 1) * 2,
+                    seconds / 10)
+        stats, times, sizes, out = flips(m, z3, seconds=2.0, log=log,
+                                         blockers=4,
+                                         until=time.time() + max(share, 5))
         asked += len(times)
         sat += stats["sat"]
         if times:
