@@ -3808,9 +3808,9 @@ class Direct:
                                   node, raw=True,
                                   prefer=self.named_in(node.events[at]))
                 self.range_secs += time.time() - t1
-                allowed = {}
-                for again in range(3):
-                    found = self.range_cands(res, node, allowed) \
+                allowed, turn = {}, 0
+                for again in range(5):
+                    found = self.range_cands(res, node, allowed, turn) \
                         if res else []
                     if not found:
                         break
@@ -3826,7 +3826,7 @@ class Direct:
                             self.stats["range_refined"] = \
                                 self.stats.get("range_refined", 0) + 1
                         return hit
-                    if again == 2 or time.time() >= g.deadline:
+                    if again == 4 or time.time() >= g.deadline:
                         break
                     # The run left the way before this decision: an
                     # earlier one that the same inputs go into went the
@@ -3841,7 +3841,14 @@ class Direct:
                               f"{sorted(more) if more else more}; places "
                               f"{[(nm, [self.place(x) for x in res['places'][nm]][:3]) for nm in res['deps']]}")
                     if not more:
-                        break
+                        # (no earlier decision is in the way: the run
+                        # came to this one and it did not turn, so the
+                        # items did not get what was put.  Other values
+                        # of the same classes.)
+                        turn += 1
+                        if turn > 2:
+                            break
+                        continue
                     for where_, test in more.items():
                         allowed.setdefault(where_, []).append(test)
             if not cands and len({x.f["name"] for x in pool}) >= 2:
@@ -3940,15 +3947,21 @@ class Direct:
             return x
 
         def sig(r):
-            """what a trial gives: None when the way is another"""
+            """what a trial gives: which way the decision goes, which of
+            its comparisons hold, and which way the tests before it in
+            the probe went.  None when the probe does not come to the
+            decision.  (A test before it that goes another way and
+            still lets the probe come to the decision is no obstacle:
+            what is asked of a date may be that it passes one check
+            differently and the next one too.)"""
             ds = r.get("decisions") or []
-            if [(x["id"], x["outcome"]) for x in ds if x["id"] != d] != way:
-                return None
             e = next((x for x in ds if x["id"] == d), None)
             if e is None:
                 return None
             return (e["outcome"], tuple((p_.get("n"), p_.get("result"))
-                                        for p_ in e.get("parts", ())))
+                                        for p_ in e.get("parts", ())),
+                    tuple((x["id"], x["outcome"]) for x in ds
+                          if x["id"] != d))
 
         shift = {}                  # values the others have, see below
 
@@ -4268,11 +4281,15 @@ class Direct:
                     src.pieces[0][3])
         return None
 
-    def range_cands(self, res, node, allowed=None):
+    def range_cands(self, res, node, allowed=None, turn=0):
         """ranged(): witnesses for some of the boxes found, each input
         put where it is had from.  allowed: {place: [what a value there
         has to be for decisions before this one to go as they went]}
-        (kept_by): the value of a class that is one of those."""
+        (kept_by): the value of a class that is one of those.  turn: 0,
+        the value of each class that is nearest to what the input has;
+        1 and 2, another one (from the middle of the class, its last):
+        what brings a value from the tape to the item may not take every
+        value the same way."""
         deps, places, fs, now, hits = (res[k] for k in (
             "deps", "places", "fs", "now", "hits"))
 
@@ -4295,13 +4312,17 @@ class Direct:
                     src = places[nm][min(i, len(places[nm]) - 1)]
                     tests = (allowed or {}).get(self.place(src), ())
                     v = r
-                    if any(not t(v) for t in tests):
+                    if any(not t(v) for t in tests) or turn and v != now[nm]:
                         ok = [x for x in cl[3] if all(t(x) for t in tests)]
                         if not ok:
                             w2 = None
                             break
-                        v = min(ok, key=lambda x: abs(x - res["near"][nm])) \
-                            if fs[nm].get("type") == "numeric" else ok[0]
+                        if turn:
+                            v = ok[len(ok) // 2] if turn == 1 else ok[-1]
+                        else:
+                            v = min(ok, key=lambda x: abs(
+                                x - res["near"][nm])) \
+                                if fs[nm].get("type") == "numeric" else ok[0]
                     if v == now[nm]:
                         continue
                     changed.append((nm, v))

@@ -618,13 +618,22 @@ turn is given the value with which they are nearest, the others as they are
 then, until the decision turns (`range_descents`); the classes are then
 worked out around that point. `programs/PROBEGROUP.cbl`: 6 of 6.
 
+A trial counts when the probe comes to the decision, whichever way the
+tests before it in the probe went: what is asked of an input may be that it
+passes one check differently and the next one too. Which way they went is
+part of what a value gives, so such values are a class of their own.
+
 A value from a box may still not be the run: an earlier decision that the
 same input goes into went the other way with it (a date that has to be
 after a first day before it is looked at any further). The whole run says
 where it left the way; that decision's ranges with which it goes as it went
 are worked out the same way (`kept_by`), and the next values are taken from
-both (`range_cands`), three times at most: the conditions of a path, added
-one at a time as they get in the way. `range_kept` in the stats.
+both (`range_cands`): the conditions of a path, added one at a time as they
+get in the way. `range_kept` in the stats. When no earlier decision is in
+the way (the run came to this one and it did not turn), the items did not
+get what was put on the tape; other values of the same classes are tried,
+from the middle of each class and its end: what brings a value from the
+tape to an item may not take every value the same way.
 `programs/PROBEPAIR.cbl` (a kind and a class that go together: 580 trials,
 where every pair of values is 9,025), `programs/PROBEMOD.cbl` (a check digit:
 one number in every 97, each a class). What follows is for what this leaves.
