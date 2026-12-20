@@ -44,6 +44,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/select.h>
 #define COBUL_HAVE_SOCKET	1
 #endif
 
@@ -2293,6 +2294,98 @@ static struct sb	dec_parts = { NULL, 0, 0 };
 static int		dec_nparts = 0;
 /* a probe is running (cmd_probe): its decisions go here, not out */
 static int		probing = 0;
+
+/* A trial: a copy of the run that is asked nothing and says nothing but
+   one line.  It goes on from a mark with some of what the run is given
+   changed, and is over when it has made the decisions the run made and
+   comes to the one after them (the gate), or has made another and then
+   comes to the gate again, or has made enough of them, or ends.  The
+   line says which, and what the decision it stopped at compared. */
+static struct {
+	int		on;
+	int		fd;		/* where its line goes */
+	int		n;		/* decisions to make as the run made them */
+	int		i;		/* ... made so far */
+	int		*want;		/* each: number * 2 + outcome */
+	int		gate;		/* the decision after them, -1: none */
+	int		later;		/* decisions it may make once it left that way */
+	int		left;		/* it has */
+	char		*prog;		/* only this program's decisions count */
+	struct sb	line;
+} trial;
+
+static void	fd_write_all (const int, const char *, size_t);
+
+static void
+trial_say (void)
+{
+	fd_write_all (trial.fd, trial.line.s, trial.line.n);
+	_exit (0);
+}
+
+/* The trial's run is over before it came to anything that ends it. */
+static void
+trial_end (void)
+{
+	if (!trial.left) {
+		sb_printf (&trial.line, "{\"reached\":false,\"at\":%d", trial.i);
+	}
+	sb_put (&trial.line, ",\"ended\":true}\n");
+	trial_say ();
+}
+
+static void
+trial_parts (struct sb *b)
+{
+	if (dec_nparts) {
+		sb_put (b, ",\"parts\":[");
+		sb_put (b, dec_parts.s);
+		sb_putc (b, ']');
+	}
+}
+
+static void
+trial_decision (const int id, const int outcome)
+{
+	struct sb	*b = &trial.line;
+	const int	o = outcome != 0;
+
+	if (!trial.left) {
+		if (trial.i < trial.n && trial.want[trial.i] == id * 2 + o) {
+			trial.i++;
+			return;
+		}
+		if (trial.i == trial.n && (trial.gate < 0 || trial.gate == id)) {
+			sb_printf (b, "{\"reached\":true,\"at\":%d,\"id\":%d,"
+				   "\"outcome\":%s", trial.i, id,
+				   o ? "true" : "false");
+			trial_parts (b);
+			sb_put (b, "}\n");
+			trial_say ();
+		}
+		/* another decision, or another way: where, and what it
+		   compared */
+		trial.left = 1;
+		sb_printf (b, "{\"reached\":false,\"at\":%d,\"id\":%d,"
+			   "\"outcome\":%s", trial.i, id, o ? "true" : "false");
+		trial_parts (b);
+		if (trial.gate < 0 || trial.later <= 0) {
+			sb_put (b, "}\n");
+			trial_say ();
+		}
+		return;
+	}
+	if (id == trial.gate) {
+		sb_printf (b, ",\"again\":{\"outcome\":%s", o ? "true" : "false");
+		trial_parts (b);
+		sb_put (b, "}}\n");
+		trial_say ();
+	}
+	if (--trial.later <= 0) {
+		sb_put (b, "}\n");
+		trial_say ();
+	}
+}
 static int		probe_brief = 0;	/* outcomes only, no parts */
 static struct sb	probe_out = { NULL, 0, 0 };
 static int		probe_nout = 0;
@@ -2771,6 +2864,9 @@ should_stop (const unsigned int type, const int kind, const char *to_para,
 static void
 copy_exit (const int status)
 {
+	if (trial.on) {
+		trial_end ();
+	}
 	fflush (stdout);
 	fflush (stderr);
 	marks_release (0);
@@ -2967,6 +3063,238 @@ copy_begin (const struct jv *opts, const int mark_id, const long original)
 	sb_free (&b);
 }
 
+/* One result of the answers put in place of another (insert: before
+   it), by its place in the list the run was started with. */
+static void
+tape_put (const int at, const struct jv *result, const int insert)
+{
+	struct sb	text = { NULL, 0, 0 };
+	struct jv	*e;
+	int		i;
+
+	if (at < 0 || !result || result->t != J_OBJ) {
+		return;
+	}
+	sb_jv (&text, result);
+	e = j_parse (text.s);
+	sb_free (&text);
+	if (at >= tape.n || insert) {
+		const int	was = tape.n;
+		const int	n = (at >= was ? at : was) + 1;
+
+		tape.items = xrealloc (tape.items, sizeof (struct jv *) * n);
+		for (i = was; i < n; i++) {
+			tape.items[i] = NULL;
+		}
+		if (at < was) {
+			memmove (&tape.items[at + 1], &tape.items[at],
+				 sizeof (struct jv *) * (size_t)(was - at));
+		}
+		tape.n = n;
+	} else {
+		jv_free (tape.items[at]);
+	}
+	tape.items[at] = e;
+}
+
+/* This process has just been forked from a mark and is a trial (see
+   there): cmd is the "trials" command, v the variant it is to try. */
+static void
+trial_begin (const struct jv *cmd, const struct jv *v, const int fd)
+{
+	const struct jv	*x;
+	const char	*err = NULL;
+	int		i;
+
+	(void)signal (SIGCHLD, SIG_DFL);
+	(void)signal (SIGPIPE, SIG_IGN);
+	g.is_copy = 1;
+	g.edited = 1;
+	g.allow_io = 0;
+	g.max_events = 0;
+	x = j_get (cmd, "max_events");
+	if (x && x->t == J_NUM && atol (x->s) > 0) {
+		g.max_events = g.seq + (unsigned long)atol (x->s);
+	}
+	/* (what it writes goes nowhere, and it records nothing: the mark
+	   saw to that once, in trials_run) */
+	tape.inside = 0;
+	g.trace_state = 0;
+	g.nstops = 0;
+	g.rlen = 0;
+	g.fin_on = 0;
+	g.ncollected = 0;
+	g.collect_dropped = 0;
+	collected.n = 0;
+	if (collected.s) {
+		collected.s[0] = 0;
+	}
+	free (g.run_to);
+	g.run_to = NULL;
+	/* it goes on by itself */
+	jv_free (g.script);
+	g.script = j_parse ("[{\"cmd\":\"continue\"}]");
+	g.script_pos = 0;
+	script_errors.n = 0;
+
+	memset (&trial, 0, sizeof (trial));
+	trial.on = 1;
+	trial.fd = fd;
+	trial.gate = -1;
+	x = j_get (cmd, "expect");
+	if (x && x->t == J_ARR) {
+		trial.n = x->n;
+		trial.want = xmalloc (sizeof (int) * (size_t)(x->n + 1));
+		for (i = 0; i < x->n; i++) {
+			trial.want[i] = x->items[i]->t == J_NUM
+				? atoi (x->items[i]->s) : -1;
+		}
+	}
+	x = j_get (cmd, "gate");
+	if (x && x->t == J_NUM) {
+		trial.gate = atoi (x->s);
+	}
+	x = j_get (cmd, "later");
+	if (x && x->t == J_NUM) {
+		trial.later = atoi (x->s);
+	}
+	if (j_str (cmd, "prog")) {
+		trial.prog = xstrdup (j_str (cmd, "prog"));
+	}
+	/* what it is given that the run was not */
+	x = j_get (v, "set");
+	for (i = 0; x && x->t == J_ARR && i < x->n && !err; i++) {
+		err = cmd_set (x->items[i]);
+	}
+	if (err) {
+		sb_put (&trial.line, "{\"error\":");
+		sb_json_str (&trial.line, err);
+		sb_put (&trial.line, "}\n");
+		trial_say ();
+	}
+	x = j_get (v, "patch");
+	for (i = 0; x && x->t == J_ARR && i < x->n; i++) {
+		const struct jv	*at = j_get (x->items[i], "at");
+		if (at && at->t == J_NUM) {
+			tape_put (atoi (at->s), j_get (x->items[i], "result"), 0);
+		}
+	}
+	x = j_get (v, "insert");
+	for (i = 0; x && x->t == J_ARR && i < x->n; i++) {
+		const struct jv	*at = j_get (x->items[i], "at");
+		if (at && at->t == J_NUM) {
+			tape_put (atoi (at->s), j_get (x->items[i], "result"), 1);
+		}
+	}
+}
+
+/* In the mark: one trial for each variant of the command, one after the
+   other, and their lines as one list on the socket to who asked.
+   Returns 1 in a trial that is to go on, 0 in the mark. */
+static int
+trials_run (const struct jv *cmd, const int to)
+{
+	const struct jv	*vs = j_get (cmd, "variants");
+	const struct jv	*x = j_get (cmd, "ms");
+	const long	ms = x && x->t == J_NUM && atol (x->s) > 0
+				? atol (x->s) : 2000;
+	struct sb	out = { NULL, 0, 0 };
+	struct sb	line = { NULL, 0, 0 };
+	static int	quiet = 0;
+	int		i;
+
+	if (!quiet) {
+		/* the trials of this mark write nowhere and record nothing:
+		   set once here, each of them has it from the mark.  (A copy
+		   started from the mark later sets its own.) */
+		quiet = 1;
+		redirect (0, NULL, O_RDONLY);
+		redirect (1, NULL, O_WRONLY);
+		redirect (2, NULL, O_WRONLY);
+		if (g.trace) {
+			close (fileno (g.trace));
+			g.trace = NULL;
+		}
+		if (tape.out) {
+			close (fileno (tape.out));
+			tape.out = NULL;
+		}
+	}
+	sb_putc (&out, '[');
+	for (i = 0; vs && vs->t == J_ARR && i < vs->n; i++) {
+		int		pp[2];
+		pid_t		pid;
+		char		buf[4096];
+
+		if (i) {
+			sb_putc (&out, ',');
+		}
+		if (pipe (pp) < 0) {
+			sb_put (&out, "{\"error\":\"no pipe\"}");
+			continue;
+		}
+		pid = fork ();
+		if (pid == 0) {
+			close (pp[0]);
+			close (to);
+			trial_begin (cmd, vs->items[i], pp[1]);
+			sb_free (&out);
+			return 1;
+		}
+		close (pp[1]);
+		line.n = 0;
+		while (pid > 0) {
+			fd_set		fds;
+			struct timeval	tv;
+			ssize_t		n;
+
+			FD_ZERO (&fds);
+			FD_SET (pp[0], &fds);
+			tv.tv_sec = ms / 1000;
+			tv.tv_usec = (ms % 1000) * 1000;
+			n = select (pp[0] + 1, &fds, NULL, NULL, &tv);
+			if (n < 0 && errno == EINTR) {
+				continue;
+			}
+			if (n <= 0) {
+				/* it does not come to an end */
+				(void)kill (pid, SIGKILL);
+				line.n = 0;
+				sb_put (&line, "{\"reached\":false,\"time\":true}");
+				break;
+			}
+			n = read (pp[0], buf, sizeof (buf) - 1);
+			if (n < 0 && errno == EINTR) {
+				continue;
+			}
+			if (n <= 0) {
+				break;
+			}
+			buf[n] = 0;
+			sb_put (&line, buf);
+		}
+		close (pp[0]);
+		while (line.n && (line.s[line.n - 1] == '\n'
+				  || line.s[line.n - 1] == '\r')) {
+			line.s[--line.n] = 0;
+		}
+		if (pid < 0) {
+			sb_put (&out, "{\"error\":\"no process\"}");
+		} else if (!line.n) {
+			/* gone without a word: a signal */
+			sb_put (&out, "{\"reached\":false,\"ended\":true,"
+				      "\"signal\":true}");
+		} else {
+			sb_put (&out, line.s);
+		}
+	}
+	sb_put (&out, "]\n");
+	fd_write_all (to, out.s, out.n);
+	sb_free (&out);
+	sb_free (&line);
+	return 0;
+}
+
 /* "mark": fork a process that stays paused at this stop.  Returns 0 in
    the run that asked, with the mark's id appended to the reply; returns
    1 in a copy later started from the mark, and -1 on failure. */
@@ -3018,6 +3346,19 @@ cmd_mark (struct sb *reply)
 
 			if (!fd_read_line_buffered (sv[1], &line)) {
 				_exit (0);	/* dropped, or the run ended */
+			}
+			if (strstr (line.s, "\"cmd\":\"trials\"")
+			 || strstr (line.s, "\"cmd\": \"trials\"")) {
+				struct jv *opts = j_parse (line.s);
+				const int r = trials_run (opts, sv[1]);
+				jv_free (opts);
+				if (r) {
+					/* a trial: it goes on from here */
+					close (sv[1]);
+					sb_free (&line);
+					return 1;
+				}
+				continue;
 			}
 			cpid = fork ();
 			if (cpid == 0) {
@@ -3084,6 +3425,32 @@ cmd_rerun (const struct jv *cmd, const char *line, struct sb *reply)
 		return "the copy could not be started";
 	}
 	sb_printf (reply, ",\"pid\":%ld", pid);
+	return NULL;
+}
+
+/* "trials": the mark runs them; their lines come back as one list */
+static const char *
+cmd_trials (const struct jv *cmd, const char *line, struct sb *reply)
+{
+	struct mark	*m = mark_find (cmd);
+	const struct jv	*vs = j_get (cmd, "variants");
+	struct sb	ans = { NULL, 0, 0 };
+
+	if (!m) {
+		return "trials needs the id of a mark made in this session";
+	}
+	if (!vs || vs->t != J_ARR) {
+		return "trials needs variants: a list";
+	}
+	fd_write_all (m->fd, line, strlen (line));
+	fd_write_all (m->fd, "\n", 1);
+	if (!fd_read_line (m->fd, &ans)) {
+		sb_free (&ans);
+		return "the mark is gone";
+	}
+	sb_put (reply, ",\"trials\":");
+	sb_put (reply, ans.s);
+	sb_free (&ans);
 	return NULL;
 }
 
@@ -3379,6 +3746,9 @@ do_stop (const struct sb *ev, const int pending)
 {
 	struct sb	b = { NULL, 0, 0 };
 
+	if (trial.on) {
+		trial_end ();		/* there is nobody to ask */
+	}
 	if (!pending) {
 		free (g.run_to);
 		g.run_to = NULL;
@@ -3455,7 +3825,7 @@ commands:
 		reply_ok (&b, cmd);
 		if (own && (!strcmp (name, "supply") || !strcmp (name, "mark")
 			 || !strcmp (name, "rerun") || !strcmp (name, "drop")
-			 || !strcmp (name, "kill"))) {
+			 || !strcmp (name, "trials") || !strcmp (name, "kill"))) {
 			err = "not a command a copy can be started with";
 		} else if (!strcmp (name, "continue")) {
 			resume = 1;
@@ -3503,6 +3873,8 @@ commands:
 			}
 		} else if (!strcmp (name, "rerun")) {
 			err = cmd_rerun (cmd, line, &b);
+		} else if (!strcmp (name, "trials")) {
+			err = cmd_trials (cmd, line, &b);
 		} else if (!strcmp (name, "drop")) {
 			if (j_get (cmd, "mark")) {
 				err = cmd_drop_mark (cmd);
@@ -3589,6 +3961,9 @@ ev_emit (struct sb *b, const unsigned int type, const int kind,
 		cobul_end_run (COBUL_EXIT_LIMIT, "event_limit");
 	}
 	g.seq++;
+	if (trial.on) {
+		return;			/* a trial tells nobody */
+	}
 	if (g.trace_state && type == EV_BOUNDARY && g.trace) {
 		int count = 0;
 		sb_put (b, ",\"changes\":[");
@@ -5606,6 +5981,18 @@ cob_cobul_decision (cob_cobul_prog *p, const int id, const unsigned int stmt,
 	struct sb	b = { NULL, 0, 0 };
 
 	if (!p->on || g.dead) {
+		return outcome;
+	}
+	if (trial.on) {
+		/* (no event: the trial's line has what is asked for) */
+		if (!trial.prog || !strcmp (trial.prog, p->prog_id)) {
+			trial_decision (id, outcome);
+		}
+		dec_parts.n = 0;
+		if (dec_parts.s) {
+			dec_parts.s[0] = 0;
+		}
+		dec_nparts = 0;
 		return outcome;
 	}
 	if (probing) {

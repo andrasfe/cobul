@@ -29,6 +29,8 @@ import threading
 import tempfile
 
 
+TRIALS = 32         # trials asked of a mark in one command
+
 class CobulError(Exception):
     """A command the program refused; the message is the program's."""
 
@@ -229,6 +231,42 @@ class Session:
         has ended."""
         self.cmd("finish")
         return self._next_stop()
+
+    def trials(self, mark: int, variants: list[dict], *, expect=(),
+               gate: int | None = None, later: int = 0,
+               prog: str | None = None, max_events: int | None = None,
+               ms: int = 2000) -> list[dict]:
+        """Short runs from a mark, each with some of what the run is given
+        changed, as one command with one reply: no copy connects, no
+        event is sent.  The run must be taking its results by itself
+        ("answers").
+
+        variants: each {"patch": [{"at": k, "result": {...}}], "insert":
+        [...], "set": [{"name": ..., "value": ...}]}: the k-th result of
+        the answers (counted from the first) replaced, one put in before
+        it, items set at the mark.
+        expect: the decisions from the mark on as the run made them,
+        each as number * 2 + outcome; gate: the decision after them.
+        later: decisions a trial may still make after it left that way,
+        to see whether it comes to the gate again.  prog: the program
+        whose decisions these are.  ms: the time one trial may take.
+
+        One dict a variant: {"reached": True, "at": i, "id": d, "outcome":
+        o, "parts": [...]} when it made the decisions and came to the
+        gate; else {"reached": False, "at": i, "id": d, "outcome": o,
+        "parts": [...]}: the first decision that was another or went
+        another way, with "again": {...} when it came to the gate after
+        that, "ended": True when the run was over first, "time": True
+        when it was stopped."""
+        # (a few at a time: the mark holds the command while it makes
+        # them, and making a process of one that holds much takes longer.
+        # 2,600 a second in thirties, 700 in one command of two thousand)
+        out, expect = [], list(expect)
+        for i in range(0, len(variants), TRIALS):
+            out += self.cmd("trials", mark=mark, variants=variants[i:i + TRIALS],
+                            expect=expect, gate=gate, later=later or None,
+                            prog=prog, max_events=max_events, ms=ms)["trials"]
+        return out
 
     def drop(self, mark: int | None = None, wait: bool = True) -> None:
         """End this copy, or (with a mark id) release a mark.  wait=False:

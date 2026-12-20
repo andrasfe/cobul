@@ -532,3 +532,82 @@ def test_what_a_decision_tests_is_traced_by_changing_the_input(tmp_path_factory)
     side, = got[mark, True]["sides"]
     assert side["tracks"] == [] and [a[2] for a in side["after"]] == [9]
     assert got[mark, True]["turn_first"][0][0] == kind
+
+
+def test_trials_from_a_mark_say_what_whole_runs_say(tmp_path_factory):
+    """The "trials" command (cobulctl.Session.trials): short runs from a
+    mark, each with a result of the answers replaced, in one command with
+    one reply; each says whether it made the run's decisions and came to
+    the gate, and what the gate compared, or which decision went another
+    way first.  On programs/SCANNED.cbl: a record with a larger amount
+    turns the gate, one with letters for a date leaves the way at the
+    date's test, one of another kind leaves it at the kind's test and
+    comes to the gate again.  Sixty records made at random: every trial
+    says what the whole run with that record does."""
+    import os
+    import random
+    import scan
+    out, _ = search(tmp_path_factory, "trials", own_program("SCANNED"),
+                    seconds=30)
+    build = out / "build"
+    table = json.loads((build / "SCANNED.cobul.json").read_text())
+    kind, date, total, mark = [d["id"] for d in sorted(
+        table["decisions"], key=lambda d: d["line"])]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("COBUL_")}
+    env["COB_LIBRARY_PATH"] = str(build)
+    g = witgen.Gen([str(build / "SCANNED")], str(build), env, "SCANNED",
+                   tmp_path_factory.mktemp("trials-out"), threads=1, solvers=0)
+    g.open()
+    try:
+        row = next(json.loads(x) for x in (out / "witnesses.jsonl").open()
+                   if [date, False] in json.loads(x)["outcomes"]
+                   and [total, False] in json.loads(x)["outcomes"])
+        w = witgen.Witness(row["entry"], row["results"], "")
+        w.rules, w.id = [], row["id"]
+        sc = scan.Scan(g)
+        sc.wit = w
+        c, trail, at, asked, ans = sc.base(w, total, False)
+        name, data = asked[1]["slots"][0]
+        assert len(data) == 10
+        expect = [e["id"] * 2 + int(e["outcome"]) for e in trail[:at]]
+
+        def rec(b):
+            return {"status": "00", "fields": {name: {"hex": b.hex()}}}
+
+        def ask(records):
+            return c.trials(asked[0]["mark"],
+                            [{"patch": [{"at": 1, "result": rec(b)}]}
+                             for b in records],
+                            expect=expect, gate=total, later=20,
+                            prog="SCANNED", max_events=20000)
+        same, more, letters, other = ask([
+            data, data[:4] + b"00900" + data[9:], b"AB" + data[2:],
+            data[:9] + b"X"])
+        assert same["reached"] and same["outcome"] is False
+        assert more["reached"] and more["outcome"] is True
+        assert more["parts"][0]["left"] == "900"
+        assert not letters["reached"] and letters["id"] == date
+        assert letters["at"] == 1 and letters.get("ended")
+        assert not other["reached"] and (other["id"], other["at"]) == (kind, 0)
+        assert other["again"]["outcome"] is False
+        # at random, against whole runs
+        rnd = random.Random(7)
+        records = [bytes(rnd.choice(b"0123456789 AX") for _ in range(10))
+                   for _ in range(60)]
+        for b, t in zip(records, ask(records)):
+            w2 = w.clone()
+            w2.results = [dict(r) for r in w.results]
+            w2.results[1] = {**w.results[1], **rec(b)}
+            _, run = g.play(w2)
+            real = [(e["id"], e["outcome"]) for e in run.events
+                    if e.get("ev") == "decision" and e.get("prog") == "SCANNED"]
+            want = [(e["id"], e["outcome"]) for e in trail[:at]]
+            if t["reached"]:
+                assert real[:at] == want and real[at] == (total, t["outcome"])
+            else:
+                i = t["at"]
+                assert real[:i] == want[:i]
+                assert real[i:i + 1] == [(t["id"], t["outcome"])]
+        g.shut(c)
+    finally:
+        g.close()

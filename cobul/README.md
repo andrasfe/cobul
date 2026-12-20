@@ -1765,6 +1765,45 @@ that decision. No search and no model; some hundred copies a second.
 `programs/SCANNED.cbl` has one of each kind. It is a measurement for now:
 the search does not use it yet.
 
+### Many short runs from a mark in one command (`trials`)
+
+A whole run of a witness is a process that is started, loaded and
+connected, with every event sent to the controller: 4 to 7 ms. A copy
+from a mark (`rerun`) saves the start; it still connects and sends its
+events. What a search asks most often needs neither: "with this record
+in place of that one, does the run still make the decisions it made as
+far as this decision, and what does that decision compare then?"
+
+`trials` (cobulctl `Session.trials`) asks that of a mark for a list of
+variants in one command with one reply. The run has to be taking its
+results by itself ("answers"). For each variant the mark makes a process
+that connects to nobody: it replaces or inserts results of the answers
+by their place in the list (`patch`, `insert`), sets items (`set`), goes
+on, and is told the decisions the run made from the mark on (`expect`,
+each as number * 2 + outcome) and the decision after them (`gate`).
+Every decision it makes is compared in the runtime (`trial_decision`);
+no event is built or sent. It ends with one line:
+
+- `{"reached": true, "outcome": ..., "parts": [...]}`: it made those
+  decisions and came to the gate: which way that went and what it
+  compared;
+- `{"reached": false, "at": i, "id": d, "outcome": o, "parts": [...]}`:
+  its i-th decision was another one or went another way, and what that
+  one compared; with `later: n` it may make n more decisions, and
+  `"again": {...}` says what the gate compared when it came to it after
+  all;
+- `"ended": true` when the run was over first, `"time": true` when it was
+  stopped (`ms`).
+
+Measured on this machine: 2,600 a second for a short run (a process is
+made in 0.37 ms; the commands are sent thirty variants at a time, since
+making a process of a mark that holds a long command takes longer), 1,300
+a second for trials that make 437 decisions each in CardDemo's `CBACT04C`
+under a mock harness, where whole runs are 270 a second. Sixty records
+made at random for `programs/SCANNED.cbl` and three hundred changes of
+`CBACT04C`'s results: every trial says what the whole run does
+(`test_direct.py`). The search does not use it yet.
+
 ### Programs it was not made on (`sweep.py`)
 
 What witgen does with a program it has never seen is what it is worth.
