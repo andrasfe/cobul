@@ -1129,6 +1129,7 @@ class Search:
         #                             lacked (unroll.py), the last first
         self.utried = {}            # outcome -> times a run was unrolled for it
         self.udone = set()          # (tape, outcome) that were
+        self.uwhy = {}              # how a pass ended -> times
         self.asked_at = {}          # tape -> where among its decisions the
         #                             run asked for each thing it was given
         self.done = set()           # the tapes that were run
@@ -2036,6 +2037,9 @@ class Search:
                 f"the outcome, {u['kept']} kept; {u['puts']} times with a "
                 f"record put in before one the run had, {u['put_kept']} "
                 f"kept; {u['t_pass']:.1f} s")
+            log("unroll: the passes ended: " + "; ".join(
+                f"{n} {why}" for why, n in sorted(
+                    self.uwhy.items(), key=lambda x: -x[1])[:10]))
         log(f"follow: {self.stats['followed']} runs followed "
             f"({self.stats['strayed']} not as the run went, "
             f"{self.stats['not_followed']} not followed), "

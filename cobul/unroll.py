@@ -888,6 +888,16 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None):
         # seen to go round a loop without end after it)
         got = m.had and not m.loops
         st["passes"] += 1
+        # (how the pass ended, without its numbers: counted for the log)
+        kind = "an answer" if got else "".join(
+            "N" if c.isdigit() else c for c in m.why.split(":")[0])
+        while "NN" in kind:
+            kind = kind.replace("NN", "N")
+        search.uwhy[kind] = search.uwhy.get(kind, 0) + 1
+        if m.free0 is None:
+            search.uwhy["(no record that does not exist was come to)"] = \
+                search.uwhy.get(
+                    "(no record that does not exist was come to)", 0) + 1
         st["questions"] += m.nq
         st["t_pass"] += time.time() - t0
         st["t_ask"] += m.t_ask
