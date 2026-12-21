@@ -102,17 +102,46 @@ def node_value(n, g):
     raise ValueError(op)
 
 
+class Concrete(State):
+    """The storage of a followed run with every byte as the run has it.
+    A statement done on it is done as the runtime does it (solve.py
+    asks the runtime where all it needs is known); what it writes is
+    kept here and not in the run's storage."""
+    __slots__ = ("m", "s", "put")
+
+    def __init__(self, m, s):
+        super().__init__(True, s.mem, {}, s.jumped)
+        self.m, self.s, self.put = m, s, {}
+
+    def read(self, base, off, size):
+        ev, put = self.m.ev, self.put.get(base, {})
+        return [put[i] if i in put else ev(b) & 255
+                for i, b in enumerate(self.s.read(base, off, size), off)]
+
+    def write(self, base, off, data):
+        self.s.read(base, off, len(data))
+        put = self.put.setdefault(base, {})
+        for i, b in enumerate(data, off):
+            if not isinstance(b, int):
+                raise Unsupported("not a byte")
+            put[i] = b
+
+
 class Follow(solve.Machine):
     # (a run is followed for as many rounds of a loop as it makes: what
     # ends the following is its time)
     rounds = 10_000_000
 
-    def __init__(self, program, start, results, entry=()):
+    def __init__(self, program, start, results, entry=(), real=None):
         """entry: the items a run may be started with, as inputs:
         (name, item, offset in it, size, given as a text); their bytes
-        are in `start`"""
+        are in `start`.  real: the decisions of the run itself, in
+        order, (decision, way)."""
         super().__init__(program, start, outside=self.given,
                          deadline=time.time() + 120)
+        self.real = real
+        self.righted = 0        # statements done as the runtime does them
+        self.turned = 0         # decisions that went as the run, not the model
         self.results = iter(results)
         self.conc = {}          # input byte -> its value in this run
         self.val = {}           # node id -> value in this run
@@ -289,6 +318,7 @@ class Follow(solve.Machine):
             reached = bool(self.ev(s.guard))
             v = bool(self.ev(c))
             if ok and reached:
+                v = v != self.other(n, v)
                 self.trail.append((n, c, v))
             if ok:
                 for want in (True, False):
@@ -307,12 +337,31 @@ class Follow(solve.Machine):
             return s.fork(yes), s.fork(no)
         v = bool(self.ev(c))
         if ok:
+            if self.other(n, v):
+                # (nothing is asked of a condition the model has wrong)
+                self.trail.append((n, c, not v))
+                return (None, s) if v else (s, None)
             self.trail.append((n, c, v))
             if not known(c):
                 self.goals.append((len(self.pc), T.inv(c) if v else c, n,
                                    not v, len(self.trail) - 1))
         self.must(c, v, n)
         return (s, None) if v else (None, s)
+
+    def other(self, n, v):
+        """Did the run itself go the other way at this decision?  The
+        model is another reading of the program than the runtime's, and
+        where the two differ the run is right: it is followed, not the
+        model."""
+        k = len(self.trail)
+        if self.real is None or k >= len(self.real) \
+                or self.real[k] != (n, not v):
+            return False
+        self.turned += 1
+        why = f"line {self.line}: a decision that went as the run, not as " \
+            "the model"
+        self.unknown[why] = self.unknown.get(why, 0) + 1
+        return True
 
     def act(self, fn, x, s):
         try:
@@ -335,6 +384,45 @@ class Follow(solve.Machine):
 
     def learn(self, x, s, held):
         pass
+
+    def simple(self, x, s, jumps):
+        """A statement that only moves or works out: done by the model,
+        which gives what it writes in terms of the inputs, and done by
+        the runtime on the bytes the run has.  Where the two do not
+        write the same (a number that is no number: every routine of
+        the runtime has its own reading of one), the runtime is right
+        and its bytes are what the items hold; what is written then
+        does not depend on the inputs any more."""
+        if x.get("op") not in ("move", "arith", "compute", "assign") \
+                or not self.ev(s.guard):
+            return super().simple(x, s, jumps)
+        it = Concrete(self, s)
+        try:
+            if x.get("arith") and not any(
+                    (o or {}).get("i", 0) for o in x["opts"] or ()) \
+                    and self.fits_int(x["from"], it):
+                # (a whole number added: the compiled program does not
+                # do that as the runtime's arithmetic would)
+                it = None
+            else:
+                solve.Machine.simple(self, x, it, jumps)
+        except (Unsupported, Split):
+            it = None
+        s = super().simple(x, s, jumps)
+        if it is None or s is None:
+            return s
+        for base, put in it.put.items():
+            at = sorted(put)
+            had = s.read(base, at[0], at[-1] - at[0] + 1)
+            if any(self.ev(had[i - at[0]]) & 255 != put[i] for i in at):
+                for i in at:
+                    had[i - at[0]] = put[i]
+                s.write(base, at[0], had)
+                self.righted += 1
+                why = f"line {self.line}: a statement the runtime does " \
+                    "another way"
+                self.unknown[why] = self.unknown.get(why, 0) + 1
+        return s
 
     def file(self, x, s, jumps):
         f, b = self.p.files[x["file"]], x["body"]
@@ -814,9 +902,10 @@ class Search:
                 return None
         T.reset()
         t0 = time.time()
+        real = [tuple(x) for x in dg.get("trail", ())]
         try:
             m = Follow(p, {k: list(v) for k, v in start.items()}, results,
-                       entry)
+                       entry, real)
         except Unsupported:
             return None
         try:
@@ -826,7 +915,6 @@ class Search:
                   f"{type(e).__name__}: {e}")
         self.stats["t_follow"] += time.time() - t0
         self.stats["followed"] += 1
-        real = [tuple(x) for x in dg.get("trail", ())]
         got = [(n, v) for n, _, v in m.trail]
         if got != real:
             # (the model is another reading of the program: its answers
@@ -1144,7 +1232,8 @@ def run(g, count, source, seconds, log=print):
                    for r in g.answers(w)]
         T.reset()
         t0 = time.time()
-        m = Follow(p, {k: list(v) for k, v in start.items()}, results)
+        m = Follow(p, {k: list(v) for k, v in start.items()}, results,
+                   real=None if os.environ.get("FOLLOW_ALONE") else real)
         try:
             solve.deep(m.run)
             err = None

@@ -665,6 +665,48 @@ def test_a_search_that_follows_runs_and_turns_their_decisions(
     assert all("made to go" in w["origin"] for w in witnesses(out)[1:])
 
 
+def test_numbers_that_are_no_numbers_are_followed(tmp_path_factory, capsys):
+    """programs/TIMEDIFF.cbl works out the difference of two times from
+    a record.  With records of bytes that are no digits, the model
+    still goes as the runs do, decision for decision, and by itself
+    (no decision is made to go as the run): arithmetic takes an item
+    that begins with HIGH-VALUE or LOW-VALUE as more, or less, than any
+    number of its size, and the model does too."""
+    pytest.importorskip("z3")
+    import random
+    out, summary = search(tmp_path_factory, "timediff",
+                          own_program("TIMEDIFF"), method="follow",
+                          seconds=30)
+    assert summary["outcomes_covered"] == summary["outcomes_possible"] == 6
+    table = json.loads((out / "build" / "TIMEDIFF.cobul.json").read_text())
+    rec = next(f for f in table["fields"] if f["name"] == "IN-REC")
+    row = next(w for w in witnesses(out)
+               if any(r.get("fields") for r in w["results"]))
+    rnd, rows = random.Random(7), []
+    for i in range(60):
+        w = json.loads(json.dumps(row))
+        for r in w["results"]:
+            if r.get("fields"):
+                r["fields"] = {f"#{rec['id']}": {"hex": bytes(
+                    rnd.choice(b"\x00 019@A{}py\xff-JP")
+                    for _ in range(rec["size"])).hex()}}
+        w["id"], w["outcomes"] = i, [[0, True]]
+        rows.append(w)
+    given = out / "given.jsonl"
+    given.write_text("".join(json.dumps(w) + "\n" for w in rows))
+    there = tmp_path_factory.mktemp("timediff2") / "out"
+    capsys.readouterr()
+    assert witgen.main(["--source", str(own_program("TIMEDIFF")), "--out",
+                        str(there), "--solvers", "0", "--follow", "60",
+                        "--follow-from", str(given), "--seconds", "300"]) == 0
+    said = capsys.readouterr().out
+    m = re.search(r"follow: (\d+) runs followed in [\d.]+ s: (\d+) with "
+                  r"every decision as the run made it", said)
+    assert m and m.group(1) == m.group(2) == "60", said[-600:]
+    assert "not as the model" not in said
+    assert "the runtime does another way" not in said
+
+
 def test_runs_that_start_with_a_record_are_followed(tmp_path_factory):
     """--method follow on programs/AREAONLY.cbl, which is called with a
     communication area and tests its items where they are.  What a run

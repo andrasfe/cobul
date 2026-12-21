@@ -1128,25 +1128,37 @@ class Machine:
 
     # -- numbers
 
-    def value(self, o, s=None):
-        """(number, scale) of a numeric operand"""
+    def value(self, o, s=None, arith=False):
+        """(number, scale) of a numeric operand.  arith: as arithmetic
+        takes it (cob_decimal_set_display), which is not in every case
+        as a comparison does."""
         t, digits, scale, flags = o.attr[:4]
         b = o.bytes
         if o.all and len(b) == 1 and b[0] == 48:
             return 0, 0
         if t == DISPLAY:
-            neg = False
+            neg, punched = False, None
             if flags & SIGNED:
                 if flags & SEPARATE:
                     c = b[0] if flags & LEADING else b[-1]
                     b = b[1:] if flags & LEADING else b[:-1]
                     neg = T.eq(c, 45)
                 elif flags & LEADING:
-                    neg = T.is_negative(b[0])
+                    neg, punched = T.is_negative(b[0]), 0
                 else:
-                    neg = T.is_negative(b[-1])
+                    neg, punched = T.is_negative(b[-1]), len(b) - 1
             n = T.number(tuple(T.digit(x) for x in b))
-            return T.pick_i(neg, T.minus(n), n), scale
+            v = T.pick_i(neg, T.minus(n), n)
+            if arith and b and punched != 0 and not (
+                    known(b[0]) and b[0] not in (0, 255)):
+                # an item that begins with HIGH-VALUE or LOW-VALUE is
+                # more than any number of its size, or less: an item
+                # nothing was moved to yet, or a record of zero bytes,
+                # is such a one
+                most = 10 ** len(b)
+                v = T.pick_i(T.eq(b[0], 255), most,
+                             T.pick_i(T.eq(b[0], 0), -most, v))
+            return v, scale
         if t == PACKED:
             half = []
             for x in b:
@@ -1182,7 +1194,27 @@ class Machine:
                           T.math("*", b, 10 ** (m - q))), m
         if "b" in x:
             raise Unsupported(f"operation {x['b']}")
-        return self.value(self.operand(x, s), s)
+        return self.value(self.operand(x, s), s, not self.as_int)
+
+    as_int = False              # (compute(): the statement adds a whole number)
+
+    def fits_int(self, x, s):
+        """Is this what the compiler adds as a whole number (cb_fits_int:
+        ADD and SUBTRACT of such a one, without GIVING or ROUNDED, read
+        its digits by themselves, not as arithmetic does)?"""
+        if "b" in x:
+            return False
+        o = self.operand(x, s)
+        if o is None or not o.numeric and not o.attr[3] & CONSTANT:
+            return False
+        t, digits, scale = o.attr[:3]
+        if scale > 0:
+            return False
+        if t in (BINARY, COMP5):
+            return len(o.bytes) <= 4
+        if t == PACKED:
+            return digits < 10
+        return len(o.bytes) < 10
 
     def exact(self, x, s):
         """Are all the operands of an expression known?"""
@@ -1243,7 +1275,12 @@ class Machine:
                 d = self.decimal(src, s)
                 new = self.c.store(d, bytes(old), attr, opt)
             else:
-                v, scale = self.value_of(src, s)
+                self.as_int = bool(op) and not opt \
+                    and self.fits_int(x["from"], s)
+                try:
+                    v, scale = self.value_of(src, s)
+                finally:
+                    self.as_int = False
                 if opt & 1 and scale > attr[2]:     # ROUNDED
                     half = 5 * 10 ** (scale - attr[2] - 1)
                     v = T.math("+", v, T.pick_i(T.less(v, 0), -half, half))

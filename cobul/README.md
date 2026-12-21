@@ -1818,6 +1818,22 @@ are run and joined, so an item set to a literal under such a test is
 the test read. After the join it is one path again, and a loop is
 followed for as many rounds as the run makes.
 
+The model is another reading of the program than the runtime's, and the
+two differ most where a number is no number (zero bytes, blanks,
+HIGH-VALUES: what an empty record holds), which every routine of the
+runtime reads in its own way. Two things keep a followed run the run it
+is. A statement that only moves or works out is also done by the runtime
+on the bytes the run has, and where the two do not write the same the
+runtime's bytes are what the items hold. And at a decision where the run
+itself went the other way than the model, the run is followed and
+nothing is asked of that condition. Both are counted in the log
+(`not followed: line N: a statement the runtime does another way`,
+`... a decision that went as the run, not as the model`). One such
+difference is in the model itself now: arithmetic (not a comparison, and
+not ADD or SUBTRACT of a whole number without GIVING) takes an item that
+begins with HIGH-VALUE or LOW-VALUE as more, or less, than any number of
+its size.
+
 For a decision on the run, two questions (`Asker`):
 
 - `quick`: the decision by itself. Only the bytes its value comes from in
