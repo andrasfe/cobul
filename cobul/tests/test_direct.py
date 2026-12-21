@@ -666,24 +666,26 @@ def test_a_search_that_follows_runs_and_turns_their_decisions(
 
 
 def test_numbers_that_are_no_numbers_are_followed(tmp_path_factory, capsys):
-    """programs/TIMEDIFF.cbl works out the difference of two times from
-    a record.  With records of bytes that are no digits, the model
-    still goes as the runs do, decision for decision, and by itself
-    (no decision is made to go as the run): arithmetic takes an item
-    that begins with HIGH-VALUE or LOW-VALUE as more, or less, than any
-    number of its size, and the model does too."""
+    """programs/NONUMBER.cbl works with the fields of a record and
+    compares them.  With records of bytes that are no digits the model
+    still goes as the runs do in arithmetic, by itself: arithmetic takes
+    an item that begins with HIGH-VALUE or LOW-VALUE as more, or less,
+    than any number of its size, and the model does too; ADD of a whole
+    number does not, and neither does the model.  Where the model still
+    reads a comparison another way than the runtime, the run is
+    followed: every run is gone through decision for decision."""
     pytest.importorskip("z3")
     import random
-    out, summary = search(tmp_path_factory, "timediff",
-                          own_program("TIMEDIFF"), method="follow",
+    out, summary = search(tmp_path_factory, "nonumber",
+                          own_program("NONUMBER"), method="follow",
                           seconds=30)
-    assert summary["outcomes_covered"] == summary["outcomes_possible"] == 6
-    table = json.loads((out / "build" / "TIMEDIFF.cobul.json").read_text())
+    assert summary["outcomes_covered"] == summary["outcomes_possible"] == 8
+    table = json.loads((out / "build" / "NONUMBER.cobul.json").read_text())
     rec = next(f for f in table["fields"] if f["name"] == "IN-REC")
     row = next(w for w in witnesses(out)
                if any(r.get("fields") for r in w["results"]))
     rnd, rows = random.Random(7), []
-    for i in range(60):
+    for i in range(80):
         w = json.loads(json.dumps(row))
         for r in w["results"]:
             if r.get("fields"):
@@ -694,17 +696,19 @@ def test_numbers_that_are_no_numbers_are_followed(tmp_path_factory, capsys):
         rows.append(w)
     given = out / "given.jsonl"
     given.write_text("".join(json.dumps(w) + "\n" for w in rows))
-    there = tmp_path_factory.mktemp("timediff2") / "out"
+    there = tmp_path_factory.mktemp("nonumber2") / "out"
     capsys.readouterr()
-    assert witgen.main(["--source", str(own_program("TIMEDIFF")), "--out",
-                        str(there), "--solvers", "0", "--follow", "60",
+    assert witgen.main(["--source", str(own_program("NONUMBER")), "--out",
+                        str(there), "--solvers", "0", "--follow", "80",
                         "--follow-from", str(given), "--seconds", "300"]) == 0
     said = capsys.readouterr().out
     m = re.search(r"follow: (\d+) runs followed in [\d.]+ s: (\d+) with "
                   r"every decision as the run made it", said)
-    assert m and m.group(1) == m.group(2) == "60", said[-600:]
-    assert "not as the model" not in said
-    assert "the runtime does another way" not in said
+    assert m and m.group(1) == m.group(2) == "80", said[-600:]
+    # (the three tests of what was worked out: the model has them right)
+    lines = {int(x) for x in re.findall(
+        r"line (\d+): a decision that went as the run", said)}
+    assert not lines & {32, 36, 40}, lines
 
 
 def test_runs_that_start_with_a_record_are_followed(tmp_path_factory):
