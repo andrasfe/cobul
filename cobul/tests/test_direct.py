@@ -751,3 +751,38 @@ def test_runs_that_start_with_a_record_are_followed(tmp_path_factory):
     assert summary["outcomes_covered"] == 9
     assert summary["stats"]["real_mismatch"] == 0
     assert any(w["entry"] for w in witnesses(out))
+
+
+def test_records_a_read_lacked_hold_numbers_and_what_is_open_is_said(
+        tmp_path_factory):
+    """programs/TWOFILES.cbl matches two files by a number, each in its
+    order.  A record where a READ gave none is given with digits in its
+    numbers (zeros where the record area held none), and an answer
+    keeps digits in the numbers it changes where there is one that
+    does: so the runs go as the model says, and the two numbers can be
+    made the same.  What stays open is
+    a test of what was counted over the rounds of the loop, and the
+    report says so: its condition read no input on any run."""
+    pytest.importorskip("z3")
+    out, summary = search(tmp_path_factory, "twofiles",
+                          own_program("TWOFILES"), method="follow",
+                          seconds=30)
+    assert summary["outcomes_possible"] == 26
+    assert summary["outcomes_covered"] >= 25
+    assert summary["stats"]["real_mismatch"] == 0
+    table = json.loads((out / "build" / "TWOFILES.cobul.json").read_text())
+    recs = {f"#{f['id']}": f for f in table["fields"]
+            if f["name"] in ("SHELF-REC", "BOOK-REC")}
+    given = [(recs[k], bytes.fromhex(v["hex"]))
+             for w in witnesses(out) for r in w["results"]
+             for k, v in r.get("fields", {}).items() if k in recs]
+    assert len(given) > 20
+    # (the shelf number of the records that were given: digits, but for
+    # an answer that had none with digits)
+    assert sum(d[:4].isdigit() for _, d in given) >= 0.9 * len(given)
+    report = (out / "report.txt").read_text()
+    at = report.index("open outcomes")
+    said = report[at:report.index("witnesses needed")]
+    if summary["outcomes_covered"] == 25:
+        assert "1 asked for: 1 on decisions that runs come to" in said
+        assert "its condition read no input" in said

@@ -147,6 +147,7 @@ class Follow(solve.Machine):
         self.real = real
         self.righted = 0        # statements done as the runtime does them
         self.turned = 0         # decisions that went as the run, not the model
+        self.by = None          # the time by which the run is to be followed
         self.results = iter(results)
         self.conc = {}          # input byte -> its value in this run
         self.val = {}           # node id -> value in this run
@@ -159,8 +160,16 @@ class Follow(solve.Machine):
         self.merging = 0        # inside a decision both sides of which are run
         self.wrong = set()      # decisions that went as the run, not the model
         self.merge = not os.environ.get("FOLLOW_NO_MERGE")
+        self.joined = {}        # statement -> times both its sides were run
+        #                          and joined, on a condition not known
+        self.split = False
         self._simple = {}
         self.lim = {}           # input byte -> what it can be
+        self.soft = {}          # ... -> what it is, as long as that is
+        #                          enough (a digit, in a number: numerals())
+        self._digits = {}
+        self.absent = {}        # first status byte of a READ without a
+        #                          record -> first byte of the record
         self.entry_at = {}      # name set at the start -> its first byte
         self.texts = set()      # ... those given as a text of their bytes
         first = {}              # (two of them may be the same bytes)
@@ -208,6 +217,32 @@ class Follow(solve.Machine):
         if not known(c):
             self.pc.append((c, bool(v), n, len(self.trail) - 1))
 
+    def digit_places(self, f):
+        """Where the numbers of the item f are that hold digits and
+        nothing else, the unsigned ones in DISPLAY: (from, size),
+        counted from the first byte of f.  (Not those of a table: it
+        is one item for all its elements.)"""
+        got = self._digits.get(f["id"])
+        if got is None:
+            p, got = self.p, []
+            for g in (f, *p.below(f)):
+                a = p.attrs[g["id"]]
+                if a[0] == solve.DISPLAY and not a[3] & solve.SIGNED \
+                        and not p.tables.get(g["id"]):
+                    got.append((g["offset"] - f["offset"], g["size"]))
+            self._digits[f["id"]] = got
+        return got
+
+    def numerals(self, f, bs):
+        """What was given for the item f: the bytes of its numbers are
+        digits in an answer, as long as there is an answer with that
+        (Asker).  A file's records are written by programs that put
+        numbers there, and an answer with other bytes in a number is one
+        the program's arithmetic and the model's may not agree on."""
+        for at, n in self.digit_places(f):
+            for b in bs[max(at, 0):at + n]:
+                self.soft[b.a[0]] = T.within(b, ((48, 57),))
+
     # what the run was given
     def given(self, m, s, x):
         p = self.p
@@ -224,7 +259,9 @@ class Follow(solve.Machine):
                 v = A.now(x["accept"])
             if v is not None:
                 d = solve.bytes_of(p, {**f, "size": size}, v)
-                s.write(at, off, self.fresh((k, f["id"]), d))
+                bs = self.fresh((k, f["id"]), d)
+                s.write(at, off, bs)
+                self.numerals(f, bs)
         rc = given.pop("return_code", 0)
         if file:
             st = given.pop("status", F.usual(x["stmt"], x["next"]))
@@ -246,8 +283,9 @@ class Follow(solve.Machine):
                 else p.by_name.get(name)
             if f:
                 d = solve.bytes_of(p, f, v)
-                s.write(p.root[f["id"]], f["offset"],
-                        self.fresh((k, f["id"]), d))
+                bs = self.fresh((k, f["id"]), d)
+                s.write(p.root[f["id"]], f["offset"], bs)
+                self.numerals(f, bs)
                 had.add(f["id"])
         if not file and "accept" not in x:
             # What the CALL or command could have set and the run was
@@ -270,6 +308,7 @@ class Follow(solve.Machine):
                     continue
                 bs = self.fresh((k, f["id"]), d)
                 s.write(base, off, bs)
+                self.numerals(f, bs)
                 if opt == "RESP" and f["size"] == 4:
                     ok = T.both(T.every(T.eq(b, 0) for b in bs[:3]),
                                 T.inv(T.lt(128, bs[3])))
@@ -281,7 +320,37 @@ class Follow(solve.Machine):
             base = file["area"]
             size = min(file["max"], p.sizes[base]) or p.sizes[base]
             d = [self.ev(b) & 255 for b in s.read(base, 0, size)]
-            s.write(base, 0, self.fresh((k, base), d))
+            bs = self.fresh((k, base), d)
+            s.write(base, 0, bs)
+            for rid in file["records"]:
+                self.numerals(p.fields[rid], bs)
+        elif file and x["stmt"] == "READ" and file["area"] is not None \
+                and self.conc[m.status[0].a[0]] != 48 \
+                and f"#{file['area']}" not in given:
+            # The record it did not get is input too: there if the
+            # status says so (Search.longer gives it).  It is what the
+            # record area held, but its numbers hold digits, as those
+            # of a record that was written do: zeros where they did not.
+            base = file["area"]
+            size = min(file["max"], p.sizes[base]) or p.sizes[base]
+            old = s.read(base, 0, size)
+            try:
+                d = [self.ev(b) & 255 for b in old]
+            except Unsupported:
+                d = None
+            if d is not None:
+                for rid in file["records"]:
+                    for at, n in self.digit_places(p.fields[rid]):
+                        for i in range(max(at, 0), min(at + n, size)):
+                            if not 48 <= d[i] <= 57:
+                                d[i] = 48
+                bs = self.fresh((k, base), d)
+                for rid in file["records"]:
+                    self.numerals(p.fields[rid], bs)
+                there = T.eq(m.status[0], 48)
+                s.write(base, 0, [T.pick(there, b, o)
+                                  for b, o in zip(bs, old)])
+                self.absent[m.status[0].a[0]] = bs[0].a[0]
         if file and file["status"] is not None:
             at, off, size, _ = m.place(file["status"], s)
             s.write(at, off, m.status[:size])
@@ -320,13 +389,21 @@ class Follow(solve.Machine):
 
     def decide(self, x, s, jumps):
         if self.merge and (self.merging or (
-                self.plain(x["then"]) and self.plain(x["else"]))):
+                self.plain(x["then"]) and self.plain(x["else"])
+                and self.joined.get(id(x), 0) < MERGES)):
             guard = s.guard
             self.merging += 1
+            if self.merging == 1:
+                self.split = False
             try:
                 out = super().decide(x, s, jumps)
             finally:
                 self.merging -= 1
+            if not self.merging and self.split:
+                # (what it writes is "this if the condition held, else
+                # that" of what was there: in a loop, one inside the
+                # other, round after round)
+                self.joined[id(x)] = self.joined.get(id(x), 0) + 1
             return self.one(out, guard)
         return super().decide(x, s, jumps)
 
@@ -349,6 +426,7 @@ class Follow(solve.Machine):
         ok = n is not None and n >= 0
         if self.merging:
             # both ways, as the machine of solve.py does
+            self.split = self.split or not known(c)
             reached = bool(self.ev(s.guard))
             v = bool(self.ev(c))
             if ok and reached:
@@ -398,6 +476,11 @@ class Follow(solve.Machine):
         k = len(self.trail)
         if self.real is not None and (
                 k >= len(self.real) or self.real[k][0] != n):
+            raise Departed
+        if self.by is not None and not k & 255 \
+                and time.time() > self.by:
+            # (what it has by now is asked; the rest of the run is not)
+            self.unknown["its time was up"] = 1
             raise Departed
 
     def other(self, n, v):
@@ -599,6 +682,11 @@ DEPTH = 12          # runs gone on from in a row that showed nothing new
 SHARE = 0.25        # ... and of the time, for all of them
 GROWN = 2           # ... none with more than so many times what it was given
 PURSUE = 4          # ... and of the runs made from one run
+# times both sides of one statement are run and joined in a run; after
+# that it is gone through as the run went
+MERGES = int(os.environ.get("FOLLOW_MERGES", 32))
+BATCH = 32          # answers of one run that are run at a time
+ONE = 10.0          # seconds one run is followed for, at least
 
 
 class Asker:
@@ -633,6 +721,8 @@ class Asker:
         self.times, self.sizes = [], []
         self.prefix = [(d if w else T.inv(d)) for d, w, _, _ in m.pc]
         self._reads = None
+        self.digits = True          # numbers hold digits (Follow.numerals)
+        self.softened = False       # ... and a question said so
 
     @property
     def reads(self):
@@ -680,6 +770,10 @@ class Asker:
             x = m.lim.get(i)
             if x is not None:
                 lims[id(x)] = x
+            x = m.soft.get(i) if self.digits else None
+            if x is not None:
+                lims[id(x)] = x
+                self.softened = True
         there = set(own)
         for i in idx:
             there |= self.pvars[i]
@@ -696,15 +790,22 @@ class Asker:
         own = set(m.inputs_of(goal))
         live = m.live(goal)
         r, new = "unsat", None
-        for free in ([live, own] if live and live != own else [own]):
-            _, lims, pins = self.around(0, own, free)
-            s = self.solver()
-            s.add(z3.And(self.z(goal), *lims, *pins))
-            r = str(s.check())
-            if r == "sat":
-                new = self.answer(s, free)
-                self.stats["quick"] += 1
+        # (with digits in the numbers; with any bytes where that has no
+        # answer: a test of what a number holds wants them)
+        for self.digits in (True, False):
+            self.softened = False
+            for free in ([live, own] if live and live != own else [own]):
+                _, lims, pins = self.around(0, own, free)
+                s = self.solver()
+                s.add(z3.And(self.z(goal), *lims, *pins))
+                r = str(s.check())
+                if r == "sat":
+                    new = self.answer(s, free)
+                    self.stats["quick"] += 1
+                    break
+            if r == "sat" or not self.softened:
                 break
+        self.digits = True
         self.times.append(time.time() - t0)
         return r, new
 
@@ -712,7 +813,12 @@ class Asker:
         """(sat or not, {input byte: value}, whether earlier conditions
         were let go)"""
         t0 = time.time()
-        got = self.exact_(k, goal)
+        for self.digits in (True, False):
+            self.softened = False
+            got = self.exact_(k, goal)
+            if got[0] == "sat" or not self.softened:
+                break
+        self.digits = True
         self.times.append(time.time() - t0)
         self.stats[got[0]] += 1
         return got
@@ -1049,6 +1155,7 @@ class Search:
                        entry, real)
         except Unsupported:
             return None
+        m.by = t0 + max(self.seconds / 20, ONE)
         try:
             solve.deep(m.run)
         except Departed:
@@ -1076,7 +1183,7 @@ class Search:
                                        key=lambda x: -x[1])[:2]))
         return m, f, real
 
-    def ask(self, w, f, m, answers):
+    def ask(self, w, f, m, answers, until=None):
         """The answers for the run of w (f: as it was given) are run:
         those that show something new are witnesses.  Gives the
         (decision, way) that a run of them took."""
@@ -1096,11 +1203,26 @@ class Search:
                 kids.append((w2, n, want, loose))
             else:
                 self.tell((n, want), "same")
-        t0 = time.time()
-        digests = self.plays([k[0] for k in kids])
-        self.stats["t_run"] += time.time() - t0
-        self.stats["runs"] += len(kids)
-        more = 0
+        # (a run may have thousands of answers, and a run that shows
+        # something new takes its time to be kept: so many at a time,
+        # as long as there is time)
+        digests, more = [], 0
+        for i in range(0, len(kids), BATCH):
+            if until is not None and time.time() > until:
+                for k in kids[i:]:
+                    self.done.discard(k[0].key())
+                break
+            t0 = time.time()
+            digests += self.plays([k[0] for k in kids[i:i + BATCH]])
+            self.stats["t_run"] += time.time() - t0
+            more = self.answered(w, f, kids[i:len(digests)],
+                                 digests[i:], taken, more)
+        self.stats["runs"] += len(digests)
+        return taken
+
+    def answered(self, w, f, kids, digests, taken, more):
+        """(ask(): what the runs of these answers showed)"""
+        g = self.g
         for (w2, n, want, loose), dg in zip(kids, digests):
             trail = [tuple(x) for x in dg.get("trail", ())]
             taken |= set(trail)
@@ -1135,7 +1257,7 @@ class Search:
                 continue
             w2.flipset = self.flipped(w2)
             self.new.append(w2)
-        return taken
+        return more
 
     def longer(self, w, f, m):
         """The runs of w with a record where a READ gave none (the file
@@ -1153,7 +1275,9 @@ class Search:
         kids = []
         for cmd, where in at.items():
             for i in {where[0], where[-1]}:
-                w2 = child_of(p, m, f, {i: 48, i + 1: 48})
+                rec = m.absent.get(i)
+                w2 = child_of(p, m, f, {i: 48, i + 1: 48, **(
+                    {rec: m.conc[rec]} if rec is not None else {})})
                 key = w2.key()
                 if key not in self.done:
                     self.done.add(key)
@@ -1315,7 +1439,7 @@ class Search:
                 if time.time() > stop:
                     break
                 quick.append((x, ak.quick(x[1]) + (False,)))
-            taken = self.ask(w, f, m, quick)
+            taken = self.ask(w, f, m, quick, until)
             exact, got_ = [], set()
             for x in goals:
                 key = (x[2], x[3])
@@ -1325,7 +1449,7 @@ class Search:
                 if ans[0] == "sat":
                     got_.add(key)
                 exact.append((x, ans))
-            self.ask(w, f, m, exact)
+            self.ask(w, f, m, exact, until)
             self.stats["asked"] += len(ak.times)
             self.stats["t_ask"] += sum(ak.times)
             log(f"follow: {'w%04d' % w.id if w.id is not None else 'a run'}"
