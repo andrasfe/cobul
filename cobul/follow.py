@@ -327,34 +327,46 @@ class Follow(solve.Machine):
         elif file and x["stmt"] == "READ" and file["area"] is not None \
                 and self.conc[m.status[0].a[0]] != 48 \
                 and f"#{file['area']}" not in given:
-            # The record it did not get is input too: there if the
-            # status says so (Search.longer gives it).  It is what the
-            # record area held, but its numbers hold digits, as those
-            # of a record that was written do: zeros where they did not.
-            base = file["area"]
-            size = min(file["max"], p.sizes[base]) or p.sizes[base]
-            old = s.read(base, 0, size)
-            try:
-                d = [self.ev(b) & 255 for b in old]
-            except Unsupported:
-                d = None
-            if d is not None:
-                for rid in file["records"]:
-                    for at, n in self.digit_places(p.fields[rid]):
-                        for i in range(max(at, 0), min(at + n, size)):
-                            if not 48 <= d[i] <= 57:
-                                d[i] = 48
-                bs = self.fresh((k, base), d)
-                for rid in file["records"]:
-                    self.numerals(p.fields[rid], bs)
-                there = T.eq(m.status[0], 48)
-                s.write(base, 0, [T.pick(there, b, o)
-                                  for b, o in zip(bs, old)])
-                self.absent[m.status[0].a[0]] = bs[0].a[0]
+            self.no_record(m, s, file, k)
         if file and file["status"] is not None:
             at, off, size, _ = m.place(file["status"], s)
             s.write(at, off, m.status[:size])
         return s
+
+    def no_record(self, m, s, file, k):
+        """A READ that gave the run no record.  The record it did not
+        get is input too: there if the status says so (Search.longer
+        gives it; unroll.py goes on with it).  It is what the record
+        area held, but its numbers hold digits, as those of a record
+        that was written do: zeros where they did not.  Gives (its
+        first byte, its size) or None."""
+        p = self.p
+        base = file["area"]
+        size = min(file["max"], p.sizes[base]) or p.sizes[base]
+        old = s.read(base, 0, size)
+        try:
+            d = [self.ev(b) & 255 for b in old]
+        except Unsupported:
+            return None
+        for rid in file["records"]:
+            for at, n in self.digit_places(p.fields[rid]):
+                for i in range(max(at, 0), min(at + n, size)):
+                    if not 48 <= d[i] <= 57:
+                        d[i] = 48
+        bs = self.fresh((k, base), d)
+        for rid in file["records"]:
+            self.numerals(p.fields[rid], bs)
+        there = T.eq(m.status[0], 48)
+        s.write(base, 0, [T.pick(there, b, o) for b, o in zip(bs, old)])
+        self.absent[m.status[0].a[0]] = bs[0].a[0]
+        return bs[0].a[0], size
+
+    def steer(self, n, c, s):
+        """(unroll.py: the way to go at a decision that depends on
+        inputs that do not exist yet)"""
+
+    def steer_file(self, x, good, exc, s):
+        """(unroll.py: the same, at a file statement)"""
 
     def plain(self, items, depth=0):
         """Only moves, arithmetic and tests of them: both sides of a
@@ -424,6 +436,7 @@ class Follow(solve.Machine):
             self.give_up(s, f"line {self.line}: {e}")
             return None, None
         ok = n is not None and n >= 0
+        self.steer(n, c, s)
         if self.merging:
             # both ways, as the machine of solve.py does
             self.split = self.split or not known(c)
@@ -578,6 +591,7 @@ class Follow(solve.Machine):
         good = T.eq(st[0], 48)
         here = {5: 49, 7: 50}.get(x.get("handler"))
         exc = T.eq(st[0], here) if here else False
+        self.steer_file(x, good, exc, s)
         if x.get("id", -1) >= 0:
             v = bool(self.ev(exc))
             self.along(x["id"])
@@ -682,6 +696,15 @@ DEPTH = 12          # runs gone on from in a row that showed nothing new
 SHARE = 0.25        # ... and of the time, for all of them
 GROWN = 2           # ... none with more than so many times what it was given
 PURSUE = 4          # ... and of the runs made from one run
+# outcomes a run is followed past its records for, each time it is
+# followed (0: not at all), and the share of the time for that
+U_EACH = int(os.environ.get("FOLLOW_PAST", 3))
+U_SHARE = 0.3
+U_SHORT = 3         # runs gone on from for an outcome, before the one
+#                     that was just followed (Search.from_which)
+U_ASKED = 3         # runs an outcome was asked on
+U_LATE = 0.3        # part of the time after
+#                                     which those not asked so often are too
 # times both sides of one statement are run and joined in a run; after
 # that it is gone through as the run went
 MERGES = int(os.environ.get("FOLLOW_MERGES", 32))
@@ -1063,7 +1086,23 @@ class Search:
         self.unset = {}             # outcome -> runs on which what sets what
         #                             it tests was asked, and gave nothing
         self.told = {}              # outcome -> what became of it (tell())
+        self.behind = {}            # decision no run comes to -> the way
+        #                             it waits behind (above_open()), or None
+        self.behind_at = -1         # ... worked out with so many outcomes
+        self.ways, self.ways_at = (), -1    # see led_through()
         self.static = None          # direct.py's Static
+        # runs followed past their records (unroll.py)
+        self.graph = None
+        self.ustats = dict(passes=0, questions=0, answers=0, runs=0, kept=0,
+                           took=0, choices=0, t_pass=0.0, t_ask=0.0,
+                           t_run=0.0, gates=0)
+        self.asked_on = {}          # outcome -> runs it was asked on
+        self.ugiven = {}            # tape -> (the run as it was given, its trail)
+        self.umode = {}             # records there or not -> answers
+        self.uways = {}             # decision -> the ways that gave what it
+        #                             lacked (unroll.py), the last first
+        self.utried = {}            # outcome -> times a run was unrolled for it
+        self.udone = set()          # (tape, outcome) that were
         self.done = set()           # the tapes that were run
         self.paths = set()          # the paths gone on from without a gain
         self.every = {(d["id"], o) for d in self.p.decisions
@@ -1172,16 +1211,9 @@ class Search:
             return None
         f = w.clone()
         f.id, f.results, f.rules = w.id, as_given(dg), []
-        results = [{**r.get("fields", {}),
-                    "return_code": r.get("return_code", 0),
-                    **{k: r[k] for k in ("status", "value", "hex") if k in r}}
-                   for r in g.answers(f)]
-        # (what it was started with is input as what it read is)
-        start, entry = self.start, started_with(g, p, f)
-        if w.entry:
-            start = start_storage(g, p, f)
-            if start is None:
-                return None
+        results, start, entry = self.given_to(w, f)
+        if start is None:
+            return None
         T.reset()
         t0 = time.time()
         real = [tuple(x) for x in dg.get("trail", ())]
@@ -1217,6 +1249,171 @@ class Search:
                                 sorted(m.unknown.items(),
                                        key=lambda x: -x[1])[:2]))
         return m, f, real
+
+    def given_to(self, w, f):
+        """(the results of the run as the machine takes them, the
+        storage it starts with or None, the items it is started with)"""
+        g, p = self.g, self.p
+        results = [{**r.get("fields", {}),
+                    "return_code": r.get("return_code", 0),
+                    **{k: r[k] for k in ("status", "value", "hex") if k in r}}
+                   for r in g.answers(f)]
+        # (what it was started with is input as what it read is)
+        start, entry = self.start, started_with(g, p, f)
+        if w.entry:
+            start = start_storage(g, p, f)
+        return results, start, entry
+
+    def above_open(self, d, come=None):
+        """The nearest way above a decision no run comes to that no run
+        has gone, on a decision that runs do come to (waits()); None
+        where there is none."""
+        g = self.g
+        if self.behind_at != len(g.covered):
+            self.behind, self.behind_at = {}, len(g.covered)
+        if d not in self.behind:
+            if come is None:
+                come = {a for a, _ in g.covered}
+            self.behind[d] = next(
+                (a for a in self.static.above(d)
+                 if a[0] in come and a not in g.covered), None) \
+                if self.static is not None else None
+        return self.behind[d]
+
+    def from_which(self, x):
+        """The runs to follow past their records toward the outcome x.
+
+        Those that come to the decision it waits at: its own, or that
+        of the nearest way above it that no run has gone (waits()).
+        Of them the ones that come to it last before they end: what
+        such a run still asks for after its records is then asked for
+        near that decision.  Of two alike the one that was given less;
+        not two that end at the same decision.  Where no run comes to
+        it, the runs that were given least: with them most of what the
+        outcome needs is still to come."""
+        g = self.g
+        d = x[0]
+        if (d, True) not in g.covered and (d, False) not in g.covered:
+            arm = self.above_open(d)
+            d = arm[0] if arm is not None else None
+        rows = []
+        for v in g.witnesses:
+            if getattr(v, "lastat", None) is None:
+                # (where each decision is last come to in the run, and
+                # whether a READ of it gave no record)
+                v.lastat = {n: i for i, (n, _) in enumerate(v.trail)}
+                v.no_record = any(
+                    " READ" in r.get("_cmd", " READ")
+                    and str(r.get("status", "10"))[:1] != "0"
+                    for r in v.results)
+            if v.no_record and v.trail:
+                at = v.lastat.get(d) if d is not None else None
+                rows.append((at is None,
+                             len(v.trail) - at if at is not None else 0,
+                             len(v.results), len(rows), v))
+        rows.sort(key=lambda r: r[:4])
+        out, ends = [], set()
+        for r in rows:
+            v = r[4]
+            if v.trail[-1][0] not in ends or r[0]:
+                ends.add(v.trail[-1][0])
+                out.append(v)
+                if len(out) >= U_SHORT:
+                    break
+        return out
+
+    def unrolls(self, w, f, real, until):
+        """The run of w followed past its records toward the outcomes
+        no run has taken (unroll.py): those it was followed for least
+        often first, a few of them each time."""
+        import unroll as U
+        g, st = self.g, self.ustats
+        if self.graph is None:
+            self.graph = U.Graph(self.p, g.ends)
+        idle = w is None            # (nothing else to do: see turns())
+        spent = time.time() - self.began
+        if not idle and (st["t_pass"] + st["t_run"] > U_SHARE * spent + 1.0
+                         or not any(" READ" in r.get("_cmd", "") and
+                                    r.get("status", "10")[:1] != "0"
+                                    for r in f.results)):
+            return False
+        # (the outcomes that run after run was asked for and did not
+        # give; all that are open, once a part of the time is gone)
+        late = idle or spent > U_LATE * self.seconds
+        goals = [x for x in self.open() if g.is_goal(x[0])
+                 and x[0] in self.graph.test
+                 and (late or self.asked_on.get(x, 0) >= U_ASKED)]
+        # An outcome on a decision no run comes to waits behind a way
+        # that no run has gone (waits()), and many may wait behind one:
+        # that way is gone toward, so many more times the more wait
+        # behind it, and what waits behind it after that.
+        come = {d for d, _ in g.covered}
+        wait = {}
+        for x in goals:
+            if x[0] not in come:
+                arm = self.above_open(x[0], come)
+                if arm is not None:
+                    wait[arm] = wait.get(arm, 0) + 1
+        goals += [a for a in wait if a not in goals
+                  and a[0] in self.graph.test]
+        goals.sort(key=lambda x: (
+            self.utried.get(x, 0) - wait.get(x, 0).bit_length()
+            if x[0] in come else self.utried.get(x, 0) + 2,
+            -self.asked_on.get(x, 0), x))
+        log = g.log if os.environ.get("FOLLOW_TRACE") else None
+        n = 0
+        for x in goals:
+            if time.time() > until - 1 or not idle and (
+                    n >= U_EACH or st["t_pass"] + st["t_run"]
+                    > U_SHARE * (time.time() - self.began) + 1):
+                break
+            if idle and self.new:
+                break
+            if x in g.covered:
+                continue
+            w1 = next((v for v in (*self.from_which(x),
+                                   *([] if idle else [w]))
+                       if (v.key(), x) not in self.udone), None)
+            if w1 is None:
+                continue
+            n += 1
+            self.udone.add((w1.key(), x))
+            self.utried[x] = self.utried.get(x, 0) + 1
+            st["gates"] += 1
+            if w1 is w:
+                f1, real1 = f, real
+            else:
+                if w1.key() not in self.ugiven:
+                    dg1 = self.plays([w1])[0]
+                    f1 = w1.clone()
+                    f1.id, f1.results, f1.rules = w1.id, as_given(dg1), []
+                    self.ugiven[w1.key()] = (
+                        f1, [tuple(y) for y in dg1.get("trail", ())])
+                f1, real1 = self.ugiven[w1.key()]
+            w2 = U.unroll(self, w1, f1, real1, x, log, until)
+            if w2 is None or w2.key() in self.done:
+                continue
+            self.done.add(w2.key())
+            t0 = time.time()
+            dg = self.plays([w2])[0]
+            st["t_run"] += time.time() - t0
+            st["runs"] += 1
+            trail = [tuple(y) for y in dg.get("trail", ())]
+            st["took"] += x in trail
+            if log:
+                log(f"unroll: the answer's run: {len(trail)} decisions, "
+                    f"{len(dg.get('externals', ()))} results; the outcome "
+                    f"{'taken' if x in trail else 'not taken'}")
+            if dg.get("end") and g.shows_new(dg) and g.consider(
+                    w2, dg, f"followed past its records toward decision "
+                    f"{x[0]} (line {self.line.get(x[0])}) "
+                    f"{'true' if x[1] else 'false'} from the run of "
+                    f"w{w1.id or 0:04d}", how="follow") is not None:
+                st["kept"] += 1
+                w2.depth = 0
+                w2.flipset = self.flipped(w2)
+                self.new.append(w2)
+        return bool(self.new)
 
     def ask(self, w, f, m, answers, until=None):
         """The answers for the run of w (f: as it was given) are run:
@@ -1296,7 +1493,7 @@ class Search:
             self.new.append(w2)
         return more
 
-    def written(self, w, f, m, real, open_, until):
+    def written(self, w, f, m, real, open_, until, ways=()):
         """The outcomes this run came to and had nothing to ask for:
         what the decision tests read no input on the run, the program
         had set it.  It is set under other decisions (Static.set_under:
@@ -1321,9 +1518,11 @@ class Search:
         for x in m.goals:
             if x[4] is not None:
                 by.setdefault(x[2], []).append(x)
+        # (those asked for, and the ways such outcomes wait behind)
         dull = [(n, not v) for n, v in at
                 if (n, not v) in open_ and (n, not v) not in at
-                and (n, not v) not in can]
+                and (n, not v) not in can
+                and (g.is_goal(n) or (n, not v) in ways)]
         dull.sort(key=lambda k: (not g.is_goal(k[0]),
                                  self.told.get(k, {}).get("set", 0), k))
         ak, kids, done = Asker(m, self.z3, 0.5), [], set()
@@ -1340,7 +1539,14 @@ class Search:
             self.passed["set", key] = 0
             tried.append(key)
             t = at[key[0], not key[1]]
-            cands = sorted((x for d in sx.set_under(key[0])
+            # (what such a decision tests may have been set in its turn:
+            # where nothing can be asked of it on this run either, the
+            # ones before it)
+            under = set(sx.set_under(key[0]))
+            for d in list(under):
+                if d not in by and ((d, True) in at or (d, False) in at):
+                    under |= sx.set_under(d)
+            cands = sorted((x for d in under
                             for x in by.get(d, ()) if x[4] < t),
                            key=lambda x: -x[4])
             asked = set()
@@ -1411,6 +1617,41 @@ class Search:
         for key in tried:
             if key not in gave:
                 self.unset[key] = self.unset.get(key, 0) + 1
+
+    def asks(self, w, f, m, ak, goals, stop, until):
+        """These decisions of the run of w are asked to go the other
+        way, until `stop`: each by itself first; with the path kept
+        where the run of that answer did not take the outcome."""
+        quick = []
+        for x in goals:
+            if time.time() > stop:
+                break
+            quick.append((x, ak.quick(x[1]) + (False,)))
+        taken = self.ask(w, f, m, quick, until)
+        exact, got_ = [], set()
+        for x in goals:
+            key = (x[2], x[3])
+            if key in taken or key in got_ or time.time() > stop:
+                continue
+            ans = ak.exact(x[0], x[1])
+            if ans[0] == "sat":
+                got_.add(key)
+            exact.append((x, ans))
+        self.ask(w, f, m, exact, until)
+
+    def led_through(self, open_):
+        """The ways no run has gone that outcomes asked for wait behind
+        (above_open()).  Empty where everything is asked for."""
+        g = self.g
+        if g.goals is None or self.static is None:
+            return ()
+        if self.ways_at != len(g.covered):
+            come = {d for d, _ in g.covered}
+            self.ways = {a for a in (
+                self.above_open(d, come) for d, _ in open_
+                if d not in come and g.is_goal(d)) if a is not None}
+            self.ways_at = len(g.covered)
+        return self.ways
 
     def retried(self, until):
         """(turns(): the runs that did not end, once more.  Is there a
@@ -1602,6 +1843,15 @@ class Search:
                 # it is made once more.
                 if self.unended and self.retried(until):
                     continue
+                # Then the runs are followed past their records, for
+                # every outcome that is open, until one gives a run to
+                # go on from.
+                if U_EACH and g.witnesses and self.unrolls(
+                        None, None, None, until):
+                    self.queue.extend(self.new)
+                    self.new = []
+                    self.queued = len(g.witnesses)
+                    continue
                 break
             queue.remove(w)
             t_run = time.time()
@@ -1618,34 +1868,34 @@ class Search:
             # on fewer and fewer of them)
             due = set()
             for key in {(x[2], x[3]) for x in m.goals} & open_:
+                self.asked_on[key] = self.asked_on.get(key, 0) + 1
                 n = HIST.get(key, 0)
                 c = self.passed[key] = self.passed.get(key, 0) + 1
                 if n < STALE or c % (1 << min(n // STALE, 6)) == 0:
                     due.add(key)
                     self.passed[key] = 0
-            goals = ak.goals(due, 3, g.is_goal)
+            # What is asked for first, and the ways that are not asked
+            # for themselves but that outcomes asked for wait behind
+            # (code that was put around the program: the way to the
+            # program's own leads through it).  Then what sets what
+            # such an outcome tests; the other ways last, with a part
+            # of the run's time: they are turned as any other, but
+            # they are not what the search is for.
+            ways = self.led_through(open_)
+            goals = ak.goals(due, 3)
+            rest = [x for x in goals
+                    if not g.is_goal(x[2]) and (x[2], x[3]) not in ways]
+            goals = sorted((x for x in goals if g.is_goal(x[2])
+                            or (x[2], x[3]) in ways),
+                           key=lambda x: not g.is_goal(x[2]))
             stop = min(until, time.time() + share)
-            # the decision by itself first; with the path kept where the
-            # run of that answer did not take the outcome
-            quick = []
-            for x in goals:
-                if time.time() > stop:
-                    break
-                quick.append((x, ak.quick(x[1]) + (False,)))
-            taken = self.ask(w, f, m, quick, until)
-            exact, got_ = [], set()
-            for x in goals:
-                key = (x[2], x[3])
-                if key in taken or key in got_ or time.time() > stop:
-                    continue
-                ans = ak.exact(x[0], x[1])
-                if ans[0] == "sat":
-                    got_.add(key)
-                exact.append((x, ans))
-            self.ask(w, f, m, exact, until)
+            self.asks(w, f, m, ak, goals, stop, until)
+            self.written(w, f, m, real, self.open(), until, ways)
+            if rest:
+                self.asks(w, f, m, ak, rest,
+                          min(until, time.time() + share / 4), until)
             self.stats["asked"] += len(ak.times)
             self.stats["t_ask"] += sum(ak.times)
-            self.written(w, f, m, real, self.open(), until)
             log(f"follow: {'w%04d' % w.id if w.id is not None else 'a run'}"
                 f"{' (%d on from a witness)' % w.depth if w.depth else ''}: "
                 f"{len(real)} decisions, {len(m.what)} input bytes; "
@@ -1657,6 +1907,9 @@ class Search:
                 f"{len(self.new)} to go on from; {len(g.covered)} outcomes")
             if w.depth:
                 self.stats["t_on"] += time.time() - t_run
+            if U_EACH and not w.depth:
+                del m, ak               # (their terms are gone after this)
+                self.unrolls(w, f, real, until)
             self.queue.extend(self.new)
             self.new = []
             self.queued = len(g.witnesses)
@@ -1674,6 +1927,25 @@ class Search:
                     log(f"trace: open {n} {o} line {self.line.get(n)}: on "
                         f"{on.get(n, 0)} runs, no answer {HIST.get((n, o), 0)}"
                         f" times")
+        u = self.ustats
+        if u["passes"]:
+            log(f"unroll: {u['gates']} times a run was followed past its "
+                f"records toward an outcome, {u['passes']} passes, "
+                f"{u['choices']} choices, {u['questions']} questions "
+                f"({u['t_ask']:.1f} s), {u['answers']} answers, "
+                f"{u['runs']} run ({u['t_run']:.1f} s), {u['took']} took "
+                f"the outcome, {u['kept']} kept; {u['t_pass']:.1f} s")
+        log(f"follow: {self.stats['followed']} runs followed "
+            f"({self.stats['strayed']} not as the run went, "
+            f"{self.stats['not_followed']} not followed), "
+            f"{self.stats['asked']} decisions asked, {self.stats['answers']} "
+            f"answers, {self.stats['runs']} of them run, "
+            f"{self.stats['kept']} kept, {self.stats['pursued']} gone on "
+            f"from with nothing new; following "
+            f"{self.stats['t_follow']:.1f} s, asking "
+            f"{self.stats['t_ask']:.1f} s, running "
+            f"{self.stats['t_run']:.1f} s; {len(left)} outcomes open, "
+            f"{sum(g.is_goal(d) for d, _ in left)} of those asked for")
         g.waits = self.waits()
         for x in g.waits:
             log("follow: " + x.strip())

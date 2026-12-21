@@ -806,3 +806,26 @@ def test_what_a_decision_tests_was_set_under_an_earlier_one(
     assert summary["outcomes_covered"] == summary["outcomes_possible"] == 26
     assert summary["stats"]["real_mismatch"] == 0
     assert sum("tests is set" in w["origin"] for w in witnesses(out)) >= 3
+
+
+def test_a_run_followed_past_its_records(tmp_path_factory):
+    """programs/CONVOY.cbl says something of its input as a whole only
+    when fourteen records came in order: a lead car, twelve wagons each
+    with its place in the line, a tail car.  No record by itself gets
+    there, and a record more at a time shows nothing new for most of
+    the way.  A run is followed past the READ that gave it no record
+    (unroll.py): the records after it do not exist yet, their bytes are
+    inputs, the way is steered toward the outcome, and the solver is
+    asked once for all of them.  Every outcome but the one no input
+    takes (a READ asked for after the file's end, which ends the
+    program) is taken, by witnesses whose tapes replay."""
+    pytest.importorskip("z3")
+    out, summary = search(tmp_path_factory, "convoy", own_program("CONVOY"),
+                          method="follow", seconds=30)
+    assert summary["outcomes_possible"] == 20
+    assert summary["outcomes_covered"] == 19
+    assert summary["stats"]["real_mismatch"] == 0
+    past = [w for w in witnesses(out)
+            if w["origin"].startswith("followed past its records")]
+    assert past
+    assert max(len(w["results"]) for w in past) >= 15

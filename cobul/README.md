@@ -1910,6 +1910,36 @@ cause): 23 of 26 outcomes without this, 26 with it. The harnessed
 CardDemo programs, `--method follow` alone, 60 seconds: `CBTRN03C` 101
 of 124 own outcomes before and 119 after.
 
+An outcome may need several more records, each the one the program
+asks for at that place: a header, the items in their order, a trailer.
+A record more at a time shows nothing new for most of the way, and the
+records it needs do not exist on any run. `unroll.py` follows a run past
+them. A READ that gave the run no record is given one that does not
+exist yet (`Follow.no_record`): its status and bytes are inputs, the
+record is there if the status says so. From there on a decision that
+depends on such inputs is not gone through as the run went but as the
+way to the outcome says (`Unroll.choose`): as the values say, but not
+into a way from which the outcome's statement is not come to and not
+once more round a loop it is outside of. `unroll.Graph` has the
+statement list as places and ways for that, with the cost of the
+shortest way from a place to a goal looked up in tables that are filled
+a region at a time (`Graph.cost`), so a cascade of a thousand tests is
+gone through once. Where the way to go is not the one the values say,
+the solver is asked for values of the inputs that do not exist yet,
+the path so far kept; at the outcome's decision it is asked for the
+outcome, and its answer is every record of the sequence at once. The
+run is then followed to its end and the tape is run for real. A pass
+that does not get there says what was in its way, and the ways under
+which that is written are gone toward first in the next passes
+(`unroll.unroll`). Which runs are gone on from for an outcome, and
+which outcomes first: `Search.from_which`, `Search.unrolls` (a way that
+many outcomes wait behind, more often). `tests/programs/CONVOY.cbl`
+(fourteen records in order): 11 of 20 outcomes without this, 19 with it
+in three seconds, which is all an input can take. The four harnessed
+CardDemo programs, `--method follow` alone, 60 seconds, with this and
+the step before it: 119, 128, 122 and 96 of 124, 138, 124 and 100 own
+outcomes, where the follower had 101, 119, 114 and 96.
+
 At its end the search says what the open outcomes wait for
 (`Search.waits`, in the log and in `report.txt` under "open outcomes").
 An outcome on a decision no run comes to waits for a way to it: the
