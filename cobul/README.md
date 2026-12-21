@@ -1958,6 +1958,24 @@ was given is seen by going through it once with its inputs as they are,
 any of them that are looked at after the last): 23 of 26 outcomes
 without this, 26 with it.
 
+A program may go on for long after a READ told it there is no more: one
+that asks one file for what each of its steps is given, and takes "no
+more" as "nothing special". A run with ten records then makes nearly
+all its decisions after its input ended; nothing there reads an input,
+so nothing can be asked, and a record more shows nothing new by itself.
+`Search.lengthened` gives such a run (more than `DARK` decisions after
+the end of its input, and a quarter of all it makes) records where its
+input ended: 1, 2, 4, ... of them, as long as what is left of the run
+after its input gets shorter and it takes what it took. What such a
+record holds is found by trying: the record area as it was, a record of
+zeros, of blanks, of low-values, the records the run had before. The run
+with least left after its input is followed in the place of the witness,
+each of its records an input of its own. A run that ends soon after its
+input is left as it is. The four harnessed CardDemo programs, `--method
+follow` alone, 60 seconds: 122, 136, 122 and 96 of 124, 138, 124 and 100
+own outcomes with this and the steps before it (476 of 486, where
+`--method all` has 478 and the follower had 430).
+
 At its end the search says what the open outcomes wait for
 (`Search.waits`, in the log and in `report.txt` under "open outcomes").
 An outcome on a decision no run comes to waits for a way to it: the

@@ -1202,9 +1202,17 @@ class Gen:
                     v = p.get(side)
                     if p.get(side + "_field") and isinstance(v, str):
                         vals.add((e["id"], p["n"], side, v))
+        # (how many of the program's decisions were made before each
+        # thing it was given was asked for)
+        asked, n = [], 0
+        for e in run.events:
+            if e["ev"] == "decision" and e.get("prog") == self.program:
+                n += 1
+            elif e["ev"] == "external" and self.is_outbound(e):
+                asked.append(n)
         return {"end": run.end is not None, "cov": self.coverage(run.events),
                 "ctx": self.contexts(run.events), "vals": vals,
-                "externals": run.externals,
+                "externals": run.externals, "asked_at": asked,
                 # the decisions in order: direct.py follows a run by them
                 "trail": [(e["id"], e["outcome"]) for e in run.events
                           if e["ev"] == "decision"

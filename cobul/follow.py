@@ -712,6 +712,12 @@ U_SHARE = 0.3
 U_SHORT = 3         # runs gone on from for an outcome, before the one
 #                     that was just followed (Search.from_which)
 U_ASKED = 3         # runs an outcome was asked on
+# a run that makes so many decisions after its input ended, and a
+# quarter of all it makes, is given more input (Search.lengthened): up
+# to so many records
+DARK = 40
+LONGER = 4096
+FILLERS = 6         # ... records the run had before, tried as what they hold
 U_PUTS = 2          # READs of a run before which a record is put in, for
 #                     one outcome
 U_LATE = 0.3        # part of the time after
@@ -1130,6 +1136,8 @@ class Search:
         self.utried = {}            # outcome -> times a run was unrolled for it
         self.udone = set()          # (tape, outcome) that were
         self.uwhy = {}              # how a pass ended -> times
+        self.lit = {}               # tape -> (the witness with more input,
+        #                             its run), or None (lengthened())
         self.asked_at = {}          # tape -> where among its decisions the
         #                             run asked for each thing it was given
         self.done = set()           # the tapes that were run
@@ -1229,12 +1237,125 @@ class Search:
                        f"{sum(v[1] for _, v in rows[most:])} behind them")
         return out
 
+    def lengthened(self, w, dg):
+        """A run whose input ended long before the run did, with more
+        of it: (the witness to follow, its run).
+
+        A program may go on for long after a READ told it that there is
+        no more: one that asks for what each of its steps is given
+        from one file, and takes "no more" as "nothing special".  All
+        it does from there on reads no input, so nothing can be asked
+        of it, and a record more shows nothing new by itself.  Such a
+        run is given records at that READ, each as the record area
+        was (a status that says there is one, and nothing else: the
+        record before it once more), 1, 2, 4, ... of them as long as
+        the part of the run after the end of its input gets shorter;
+        the run with the shortest such part is the one followed, its
+        records being inputs of their own from then on.  A run that
+        ends soon after its input (a loop over a file, and what is
+        done at the end) is left as it is: there a record more is
+        another round of the loop, not less of the run without input."""
+        g = self.g
+        key = w.key()
+        if key in self.lit:
+            return self.lit[key] or (w, dg)
+        self.lit[key] = None
+
+        def dark(d):
+            """(the place of the first READ that found the end, how
+            many decisions the run made after it)"""
+            at = d.get("asked_at") or ()
+            for i, x in enumerate(d.get("externals", ())):
+                if i < len(at) and x.get("_op") == "file" \
+                        and " READ" in x.get("_cmd", "") and str(
+                            (x.get("result") or {}).get("status", "00")
+                        )[:1] != "0":
+                    return i, len(d.get("trail", ())) - at[i]
+            return None, 0
+        j, left = dark(dg)
+        if j is None or left < DARK or left * 4 < len(dg.get("trail", ())):
+            return w, dg
+        base = as_given(dg)
+        took = {x for x in dg.get("cov", ()) if g.is_goal(x[0])}
+
+        def tried(filler, n):
+            """(the witness with n records more, its run, the outcomes
+            asked for that it does not take any more, what is left of
+            the run after the end of its input); None: it does not end"""
+            w2 = w.clone(origin=f"w{w.id or 0:04d} with {n} more records "
+                         f"where its input ended")
+            w2.results = base[:j] + [dict(filler) for _ in range(n)] + base[j:]
+            dg2 = self.plays([w2])[0]
+            self.stats["runs"] += 1
+            if not dg2.get("end"):
+                return None
+            lost = len(took - set(dg2.get("cov", ())))
+            return w2, dg2, lost, dark(dg2)[1]
+        # What such a record holds is found by trying: the record area
+        # as it was (the record before it once more), one of each byte
+        # that a blank or an empty record is made of, and the records
+        # the run was given at that READ before.  The one with which
+        # the run takes what it took, and has least left of itself
+        # after its input, is the one it is given more of.
+        f = self.p.files.get(dg["externals"][j].get("_name"))
+        fillers = [{"status": "00"}]
+        if f is not None and f.get("area") is not None:
+            area = f["area"]
+            size = min(f["max"], self.p.sizes[area]) or self.p.sizes[area]
+            key = f"#{area}"
+            fillers += [{"status": "00", "fields": {key: {"hex": b * size}}}
+                        for b in ("30", "20", "00")]
+            seen = set()
+            for r in reversed(base[:j]):
+                v = (r.get("fields") or {}).get(key)
+                if r.get("_cmd") == base[j].get("_cmd") and isinstance(
+                        v, dict) and v.get("hex") not in seen \
+                        and len(seen) < FILLERS:
+                    seen.add(v["hex"])
+                    fillers.append({"status": "00", "fields": {key: v}})
+        best, how = None, None
+        for filler in fillers:
+            if time.time() > g.deadline:
+                break
+            got = tried(filler, 1)
+            if got is not None and got[3] < left and (
+                    best is None or got[2:] < best[2:]):
+                best, how = got, filler
+        if best is None:
+            return w, dg
+        n = 2
+        while n <= LONGER and best[3] and time.time() < g.deadline:
+            got = tried(how, n)
+            if got is None or got[2] > best[2] or got[3] >= best[3]:
+                break
+            best = got
+            n *= 2
+        best = (best[0], best[1], best[3])
+        if best[0] is w:
+            return w, dg
+        w2, dg2, left2 = best
+        self.stats["lit"] = self.stats.get("lit", 0) + 1
+        w2.results = as_given(dg2)
+        if g.shows_new(dg2):
+            kept = g.consider(w2, dg2, w2.origin, how="follow")
+            if kept is not None:
+                self.stats["kept"] += 1
+        # (followed in the place of w: what w takes it need not take)
+        w2.id = w2.id if w2.id is not None else w.id
+        w2.depth = 0
+        w2.trail = [tuple(x) for x in dg2.get("trail", ())]
+        w2.flipset = self.flipped(w2)
+        self.lit[key] = self.lit[w2.key()] = (w2, dg2)
+        return w2, dg2
+
     def followed(self, w):
         """(the machine after the run of w, w as its run was given it,
         its decisions), or None"""
         g, p = self.g, self.p
         t0 = time.time()
         dg = self.plays([w])[0]
+        if dg.get("end") and not w.depth:
+            w, dg = self.lengthened(w, dg)
         self.stats["t_run"] += time.time() - t0
         if not dg.get("end"):
             return None
@@ -2050,7 +2171,10 @@ class Search:
             f"{self.stats['t_follow']:.1f} s, asking "
             f"{self.stats['t_ask']:.1f} s, running "
             f"{self.stats['t_run']:.1f} s; {len(left)} outcomes open, "
-            f"{sum(g.is_goal(d) for d, _ in left)} of those asked for")
+            f"{sum(g.is_goal(d) for d, _ in left)} of those asked for"
+            + (f"; {self.stats['lit']} runs were given more input where "
+               f"theirs ended long before they did"
+               if self.stats.get("lit") else ""))
         g.waits = self.waits()
         for x in g.waits:
             log("follow: " + x.strip())
@@ -2064,7 +2188,10 @@ class Search:
             f"{self.stats['t_follow']:.1f} s, asking "
             f"{self.stats['t_ask']:.1f} s, running "
             f"{self.stats['t_run']:.1f} s; {len(left)} outcomes open, "
-            f"{sum(g.is_goal(d) for d, _ in left)} of those asked for")
+            f"{sum(g.is_goal(d) for d, _ in left)} of those asked for"
+            + (f"; {self.stats['lit']} runs were given more input where "
+               f"theirs ended long before they did"
+               if self.stats.get("lit") else ""))
 
 
 def run(g, count, source, seconds, log=print):

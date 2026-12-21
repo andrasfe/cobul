@@ -852,3 +852,23 @@ def test_a_record_put_in_before_one_the_run_had(tmp_path_factory):
     # (eight bars and a stop, each given by a READ)
     assert any(sum(1 for r in w["results"] if r.get("fields")) == 9
                for w in put)
+
+
+def test_a_run_that_goes_on_long_after_its_input_is_given_more(
+        tmp_path_factory):
+    """programs/WATCHMAN.cbl asks for a record at each of sixty steps
+    and takes "no more" as nothing special: a run with a few records
+    makes nearly all its decisions after its input ended, where no
+    input is read and nothing can be asked.  Such a run is given more
+    records where its input ended, as many as shorten what is left of
+    it after that (Search.lengthened), and is followed with those as
+    inputs of their own."""
+    pytest.importorskip("z3")
+    out, summary = search(tmp_path_factory, "watchman",
+                          own_program("WATCHMAN"), method="follow",
+                          seconds=30)
+    assert summary["outcomes_covered"] == summary["outcomes_possible"] == 28
+    assert summary["stats"]["real_mismatch"] == 0
+    log = "".join(p.read_text() for p in (out / "logs").glob("*.log"))
+    assert "runs were given more input where theirs ended" in log
+    assert max(len(w["results"]) for w in witnesses(out)) >= 58
