@@ -1971,7 +1971,15 @@ record holds is found by trying: the record area as it was, a record of
 zeros, of blanks, of low-values, the records the run had before. The run
 with least left after its input is followed in the place of the witness,
 each of its records an input of its own. A run that ends soon after its
-input is left as it is. The four harnessed CardDemo programs, `--method
+input is left as it is. A program that looks for the record of the step
+it is at, and goes past any other, has no use for a record that is not
+that one: where the run compared an item of what the READ gave with one
+the program holds, before it found the end, the records it is given
+have there what the program holds then (`Direct.rule_of`, the runtime's
+`rules`; what a rule gave is in the tape as any other record).
+`tests/programs/DOORMAN.cbl` (sixty steps, each looking for its own
+record): 26 of 30 outcomes without this, with `--method follow` and with
+`--method direct`; 30 with it. The four harnessed CardDemo programs, `--method
 follow` alone, 60 seconds: 122, 136, 122 and 96 of 124, 138, 124 and 100
 own outcomes with this and the steps before it (476 of 486, where
 `--method all` has 478 and the follower had 430).

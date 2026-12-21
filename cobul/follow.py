@@ -528,8 +528,10 @@ class Follow(solve.Machine):
             v = self.ev(e.node)
             self.must(T.equal(e.node, v))       # concretised: a subscript
             if v not in e.cases:
-                self.give_up(s, f"line {self.line}: number out of range")
-                return None
+                # (a subscript outside its table: the run did go on with
+                # it, and so does this, with the place it comes to)
+                why = f"line {self.line}: a subscript outside its table"
+                self.unknown[why] = self.unknown.get(why, 0) + 1
             old = s.known
             s.known = {**old, e.node.id: v}
             t = self.act(fn, x, s)
@@ -537,8 +539,32 @@ class Follow(solve.Machine):
                 t.known = old
             return t
         except Unsupported as e:
+            if str(e) == solve.WRITE_OUTSIDE and isinstance(x, dict) \
+                    and x.get("op") in ("move", "arith", "compute", "assign"):
+                # The compiled program writes there all the same (a
+                # subscript of 0, or past the table's end, is not
+                # looked at): storage that is no item of this one's.
+                # The run went on, and what its items hold is as it
+                # was; what was written before in the statement stays.
+                why = f"line {self.line}: a write outside an item"
+                self.unknown[why] = self.unknown.get(why, 0) + 1
+                return s
             self.give_up(s, f"line {self.line}: {e}")
             return None
+
+    def move(self, src, dst, s):
+        """A MOVE to a place outside its item (an element before the
+        first of a table, or past its last): the compiled program
+        writes there all the same, into storage that is no item of
+        this one's, and goes on.  What the items hold is as it was."""
+        base, off, size, _ = self.place(dst, s)
+        try:
+            s.read(base, off, size)
+        except Unsupported:
+            why = f"line {self.line}: a write outside an item"
+            self.unknown[why] = self.unknown.get(why, 0) + 1
+            return s
+        return super().move(src, dst, s)
 
     def learn(self, x, s, held):
         pass
@@ -1278,13 +1304,49 @@ class Search:
         base = as_given(dg)
         took = {x for x in dg.get("cov", ()) if g.is_goal(x[0])}
 
-        def tried(filler, n):
+        # A program that reads until it finds the record it wants (the
+        # one for the step it is at) goes past any other: a record more
+        # is then one more it does not want.  Where the run compared an
+        # item of what that READ gave with one the program holds, and
+        # found them different, before it found the end, the records it
+        # is given have there what the program holds then (direct.py's
+        # rule_of, the runtime's "rules"): each is the one wanted.
+        def wanted(w1, j1):
+            """(the rule the run of w1 shows before the j1-th thing it
+            asked for, or None)"""
+            try:
+                r = self.direct.play(w1)
+                node = self.direct.as_node(w1, r.events, r.externals)
+                k = -1
+                for i, e in enumerate(r.events):
+                    if e.get("ev") == "external" and g.is_outbound(e):
+                        k += 1
+                        if k == j1:
+                            return self.direct.rule_of(node, i)
+            except Exception:       # noqa: BLE001
+                pass
+            return None
+        rule = wanted(w.clone(w.origin), j)
+        if rule is None:
+            # (a run that found the end at its first READ compared
+            # nothing yet: with one record it does)
+            w1 = w.clone(w.origin)
+            w1.results = base[:j] + [{"status": "00"}] + base[j:]
+            rule = wanted(w1, j + 1)
+        if rule is not None and any(
+                x["file"] == rule["file"] and x.get("stmt") == rule["stmt"]
+                for x in w.rules):
+            rule = None
+
+        def tried(filler, n, ruled=False):
             """(the witness with n records more, its run, the outcomes
             asked for that it does not take any more, what is left of
             the run after the end of its input); None: it does not end"""
             w2 = w.clone(origin=f"w{w.id or 0:04d} with {n} more records "
                          f"where its input ended")
             w2.results = base[:j] + [dict(filler) for _ in range(n)] + base[j:]
+            if ruled:
+                w2.rules = [*w.rules, rule]
             dg2 = self.plays([w2])[0]
             self.stats["runs"] += 1
             if not dg2.get("end"):
@@ -1313,20 +1375,24 @@ class Search:
                         and len(seen) < FILLERS:
                     seen.add(v["hex"])
                     fillers.append({"status": "00", "fields": {key: v}})
+        # (it is the run with input to its end if it takes nearly all
+        # the run took: not what it took because its input ended)
+        few = max(3, len(took) // 10)
         best, how = None, None
-        for filler in fillers:
-            if time.time() > g.deadline:
-                break
-            got = tried(filler, 1)
-            if got is not None and got[3] < left and (
-                    best is None or got[2:] < best[2:]):
-                best, how = got, filler
+        for ruled in ((True, False) if rule is not None else (False,)):
+            for filler in fillers:
+                if time.time() > g.deadline:
+                    break
+                got = tried(filler, 1, ruled)
+                if got is not None and got[3] < left and got[2] <= few and (
+                        best is None or got[2:] < best[2:]):
+                    best, how = got, (filler, ruled)
         if best is None:
             return w, dg
         n = 2
         while n <= LONGER and best[3] and time.time() < g.deadline:
-            got = tried(how, n)
-            if got is None or got[2] > best[2] or got[3] >= best[3]:
+            got = tried(how[0], n, how[1])
+            if got is None or got[2] > few or got[3] >= best[3]:
                 break
             best = got
             n *= 2
@@ -1335,7 +1401,8 @@ class Search:
             return w, dg
         w2, dg2, left2 = best
         self.stats["lit"] = self.stats.get("lit", 0) + 1
-        w2.results = as_given(dg2)
+        # (what a rule gave is in the tape as any other record)
+        w2.results, w2.rules = as_given(dg2), list(w.rules)
         if g.shows_new(dg2):
             kept = g.consider(w2, dg2, w2.origin, how="follow")
             if kept is not None:
@@ -2011,6 +2078,7 @@ class Search:
         dr = direct or Direct(g)
         dr.seconds = self.seconds
         self.plays = dr.plays
+        self.direct = dr
         self.again_for = dr.again_for
         self.static = dr.static
         if source:

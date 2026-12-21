@@ -136,6 +136,9 @@ class Unsupported(Exception):
     pass
 
 
+WRITE_OUTSIDE = "a write outside an item"
+
+
 class State:
     """Storage on one path (or on several that were joined)"""
     __slots__ = ("guard", "mem", "mine", "known", "jumped")
@@ -159,7 +162,7 @@ class State:
     def write(self, base, off, data):
         m = self.mem[base]
         if off < 0 or off + len(data) > len(m):
-            raise Unsupported("outside an item")
+            raise Unsupported(WRITE_OUTSIDE)
         if base not in self.mine:
             m = self.mem[base] = list(m)
             self.mine.add(base)

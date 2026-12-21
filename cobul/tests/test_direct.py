@@ -872,3 +872,45 @@ def test_a_run_that_goes_on_long_after_its_input_is_given_more(
     log = "".join(p.read_text() for p in (out / "logs").glob("*.log"))
     assert "runs were given more input where theirs ended" in log
     assert max(len(w["results"]) for w in witnesses(out)) >= 58
+
+
+def test_a_run_looking_for_the_record_of_each_step_is_given_those(
+        tmp_path_factory):
+    """programs/DOORMAN.cbl looks, at each of sixty steps, through its
+    file for the record that bears the step's name, goes past any
+    other, and takes the end of the file as nothing special.  A record
+    more is one more it goes past.  The run compared an item of the
+    record with one the program holds before it found the end: the
+    records it is given more of have there what the program holds then
+    (direct.py's rule_of, the runtime's rules), so each is the one
+    wanted and the run has input to its end (Search.lengthened)."""
+    pytest.importorskip("z3")
+    out, summary = search(tmp_path_factory, "doorman", own_program("DOORMAN"),
+                          method="follow", seconds=30)
+    assert summary["outcomes_covered"] == summary["outcomes_possible"] == 30
+    assert summary["stats"]["real_mismatch"] == 0
+    table = json.loads((out / "build" / "DOORMAN.cobul.json").read_text())
+    ids = {f"#{f['id']}" for f in table["fields"]
+           if f["name"] in ("REPORT-REC", "REP-DOOR")}
+    names = {bytes.fromhex(v["hex"])[:8]
+             for w in witnesses(out) for r in w["results"]
+             for k, v in r.get("fields", {}).items()
+             if k in ids and isinstance(v, dict)}
+    # (the tapes have the records the rule gave: one for the last door)
+    assert b"DOOR-060" in names
+
+
+def test_a_write_outside_a_table_is_followed(tmp_path_factory, capsys):
+    """programs/PIGEONS.cbl puts what it reads into the element of a
+    table that the record names, without looking at the number first:
+    with 0 the compiled program writes before the first element, where
+    no item of its own is, and goes on.  So does the model: the run is
+    followed decision for decision, and what is tested after it can be
+    asked for."""
+    pytest.importorskip("z3")
+    out, summary = search(tmp_path_factory, "pigeons", own_program("PIGEONS"),
+                          method="follow", seconds=30)
+    assert summary["outcomes_covered"] >= 10
+    assert summary["stats"]["real_mismatch"] == 0
+    said = capsys.readouterr().out
+    assert "(0 not as the run went" in said

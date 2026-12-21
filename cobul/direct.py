@@ -2631,16 +2631,19 @@ class Direct:
             self.stuck_seen.pop(("partial", w.key()), None)
         return got
 
-    def rule_of(self, node):
+    def rule_of(self, node, before=None):
         """A run that does not end, and near its end compares an item of
         what a file statement gave with an item the program holds, that
         nothing it was given says (the name of the card it wants now),
         and finds them different: a program that reads until it finds
         the record it wants.  The rule for "answers": what that statement
         gives has there what the program holds then.  None when the run
-        shows no such comparison."""
+        shows no such comparison.  before: not near its end but before
+        this event (follow.py: where a run that goes on found the end
+        of its input)."""
         seen, done = 0, set()
-        for at in range(len(node.events) - 1, -1, -1):
+        for at in range((len(node.events) if before is None
+                         else before) - 1, -1, -1):
             e = node.events[at]
             if e.get("ev") != "decision" or e.get("prog") != self.g.program:
                 continue
