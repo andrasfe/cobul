@@ -1940,6 +1940,24 @@ CardDemo programs, `--method follow` alone, 60 seconds, with this and
 the step before it: 119, 128, 122 and 96 of 124, 138, 124 and 100 own
 outcomes, where the follower had 101, 119, 114 and 96.
 
+A record may also be wanted in the middle of what a run read, not at
+its end: a record of another kind before the next one, as where a
+program reads what a step is given and then any number of records that
+set something for it. Changing a record the run had into that one leaves
+the run a record short. `unroll.unroll(..., put=k)` puts a record that
+does not exist in before the one the k-th thing the run was given (a
+READ) had. Up to there the inputs are taken as they are, which is also
+much faster; the new record is unknown and is steered as above, toward
+the way under which what the outcome tests is set (`Static.set_arms`)
+and then to the outcome; what the run was given after it comes after it
+as it was. The READs tried for an outcome are those nearest before the
+last time the run came to the decision the outcome waits at
+(`Search.puts`; where among its decisions a run asked for each thing it
+was given is seen by going through it once with its inputs as they are,
+`Asked`). `tests/programs/PIANOLA.cbl` (eight bars, and stops before
+any of them that are looked at after the last): 23 of 26 outcomes
+without this, 26 with it.
+
 At its end the search says what the open outcomes wait for
 (`Search.waits`, in the log and in `report.txt` under "open outcomes").
 An outcome on a decision no run comes to waits for a way to it: the

@@ -829,3 +829,26 @@ def test_a_run_followed_past_its_records(tmp_path_factory):
             if w["origin"].startswith("followed past its records")]
     assert past
     assert max(len(w["results"]) for w in past) >= 15
+
+
+def test_a_record_put_in_before_one_the_run_had(tmp_path_factory):
+    """programs/PIANOLA.cbl plays eight bars, and before any bar there
+    may be stops: records that set what is looked at when the eighth
+    bar has been played.  A run that plays all eight has no stop, and a
+    record of it made into one leaves a bar missing.  A record that
+    does not exist is put in before the one a READ of the run had
+    (unroll.unroll, put): the model is followed with that record
+    unknown and what the run was given after it as it was, toward the
+    way that sets what the outcome tests and then to the outcome; the
+    answer is the run's tape with one record more in the middle."""
+    pytest.importorskip("z3")
+    out, summary = search(tmp_path_factory, "pianola", own_program("PIANOLA"),
+                          method="follow", seconds=30)
+    assert summary["outcomes_covered"] == summary["outcomes_possible"] == 26
+    assert summary["stats"]["real_mismatch"] == 0
+    put = [w for w in witnesses(out)
+           if w["origin"].startswith("a record put in before")]
+    assert put
+    # (eight bars and a stop, each given by a READ)
+    assert any(sum(1 for r in w["results"] if r.get("fields")) == 9
+               for w in put)

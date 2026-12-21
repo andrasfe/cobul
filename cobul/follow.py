@@ -204,13 +204,17 @@ class Follow(solve.Machine):
             val[i] = self.conc[n.a[0]] if n.op == "var" else node_value(n, g)
         return val[root.id]
 
+    # are the inputs taken as what they are, and not as unknown too?
+    # (unroll.py: up to the first record that does not exist)
+    as_given = False
+
     def fresh(self, what, data):
         out = []
         for i, b in enumerate(data):
             k = len(self.what)
             self.what.append((*what, i))
             self.conc[k] = b
-            out.append(T.var(k))
+            out.append(b if self.as_given else T.var(k))
         return out
 
     def must(self, c, v=True, n=None):
@@ -241,7 +245,8 @@ class Follow(solve.Machine):
         the program's arithmetic and the model's may not agree on."""
         for at, n in self.digit_places(f):
             for b in bs[max(at, 0):at + n]:
-                self.soft[b.a[0]] = T.within(b, ((48, 57),))
+                if type(b) is N:
+                    self.soft[b.a[0]] = T.within(b, ((48, 57),))
 
     # what the run was given
     def given(self, m, s, x):
@@ -271,7 +276,8 @@ class Follow(solve.Machine):
                         for v in F.statuses(x["stmt"], x["next"],
                                             file["organization"]))
             for b in m.status:
-                self.lim[b.a[0]] = ok
+                if type(b) is N:
+                    self.lim[b.a[0]] = ok
             given.pop("record", None)
         f = p.return_code
         if f is not None and not file and "accept" not in x:
@@ -313,9 +319,10 @@ class Follow(solve.Machine):
                     ok = T.both(T.every(T.eq(b, 0) for b in bs[:3]),
                                 T.inv(T.lt(128, bs[3])))
                     for b in bs:
-                        self.lim[b.a[0]] = ok
+                        if type(b) is N:
+                            self.lim[b.a[0]] = ok
         if file and x["stmt"] == "READ" and file["area"] is not None \
-                and self.conc[m.status[0].a[0]] == 48 \
+                and self.ev(m.status[0]) == 48 \
                 and f"#{file['area']}" not in given:
             base = file["area"]
             size = min(file["max"], p.sizes[base]) or p.sizes[base]
@@ -325,7 +332,7 @@ class Follow(solve.Machine):
             for rid in file["records"]:
                 self.numerals(p.fields[rid], bs)
         elif file and x["stmt"] == "READ" and file["area"] is not None \
-                and self.conc[m.status[0].a[0]] != 48 \
+                and self.ev(m.status[0]) != 48 \
                 and f"#{file['area']}" not in given:
             self.no_record(m, s, file, k)
         if file and file["status"] is not None:
@@ -341,6 +348,8 @@ class Follow(solve.Machine):
         that was written do: zeros where they did not.  Gives (its
         first byte, its size) or None."""
         p = self.p
+        if type(m.status[0]) is not N:
+            return None             # (taken as it is: no record, as_given)
         base = file["area"]
         size = min(file["max"], p.sizes[base]) or p.sizes[base]
         old = s.read(base, 0, size)
@@ -703,6 +712,8 @@ U_SHARE = 0.3
 U_SHORT = 3         # runs gone on from for an outcome, before the one
 #                     that was just followed (Search.from_which)
 U_ASKED = 3         # runs an outcome was asked on
+U_PUTS = 2          # READs of a run before which a record is put in, for
+#                     one outcome
 U_LATE = 0.3        # part of the time after
 #                                     which those not asked so often are too
 # times both sides of one statement are run and joined in a run; after
@@ -929,6 +940,21 @@ def flips(m, z3, seconds=2.0, log=print, wanted=None, tries=6, until=None,
     return ak.stats, ak.times, ak.sizes, out
 
 
+class Asked(Follow):
+    """A run gone through with its inputs as they are, nothing of it
+    asked: only where among its decisions each thing it was given was
+    asked for (asked_at)."""
+    as_given = True
+
+    def __init__(self, *a, **k):
+        self.asked_at = []
+        super().__init__(*a, **k)
+
+    def given(self, m, s, x):
+        self.asked_at.append(len(self.trail))
+        return super().given(m, s, x)
+
+
 def child_of(p, m, w, new):
     """The witness with these input bytes changed"""
     w2 = w.clone(origin="follow")
@@ -1095,7 +1121,7 @@ class Search:
         self.graph = None
         self.ustats = dict(passes=0, questions=0, answers=0, runs=0, kept=0,
                            took=0, choices=0, t_pass=0.0, t_ask=0.0,
-                           t_run=0.0, gates=0)
+                           t_run=0.0, gates=0, puts=0, put_kept=0)
         self.asked_on = {}          # outcome -> runs it was asked on
         self.ugiven = {}            # tape -> (the run as it was given, its trail)
         self.umode = {}             # records there or not -> answers
@@ -1103,6 +1129,8 @@ class Search:
         #                             lacked (unroll.py), the last first
         self.utried = {}            # outcome -> times a run was unrolled for it
         self.udone = set()          # (tape, outcome) that were
+        self.asked_at = {}          # tape -> where among its decisions the
+        #                             run asked for each thing it was given
         self.done = set()           # the tapes that were run
         self.paths = set()          # the paths gone on from without a gain
         self.every = {(d["id"], o) for d in self.p.decisions
@@ -1306,8 +1334,10 @@ class Search:
                     " READ" in r.get("_cmd", " READ")
                     and str(r.get("status", "10"))[:1] != "0"
                     for r in v.results)
-            if v.no_record and v.trail:
-                at = v.lastat.get(d) if d is not None else None
+            at = v.lastat.get(d) if d is not None else None
+            # (one that had a record at every READ can still be given
+            # one more in between, if it comes to the decision: puts())
+            if v.trail and (v.no_record or at is not None):
                 rows.append((at is None,
                              len(v.trail) - at if at is not None else 0,
                              len(v.results), len(rows), v))
@@ -1322,6 +1352,49 @@ class Search:
                     break
         return out
 
+    def puts(self, w, f, real, x):
+        """The READs of a run before which a record that does not exist
+        is put in, toward the outcome x: the ones nearest before the
+        last time the run came to the decision x waits at (its own, or
+        that of the way it waits behind), the nearest first.  Where
+        among its decisions the run asked for each thing it was given
+        is seen by going through it once with its inputs as they are
+        (Asked)."""
+        d = x[0]
+        if (d, True) not in self.g.covered and (d, False) not in self.g.covered:
+            arm = self.above_open(d)
+            d = arm[0] if arm is not None else None
+        t = next((i for i in range(len(real) - 1, -1, -1)
+                  if real[i][0] == d), None) if d is not None else None
+        if t is None:
+            return []
+        key = w.key()
+        if key not in self.asked_at:
+            self.asked_at[key] = None
+            results, start, entry = self.given_to(w, f)
+            if start is not None:
+                T.reset()
+                try:
+                    m = Asked(self.p, {k: list(v) for k, v in start.items()},
+                              results, entry, real)
+                    m.by = time.time() + max(self.seconds / 100, ONE)
+                    try:
+                        solve.deep(m.run)
+                    except Departed:
+                        pass
+                    self.asked_at[key] = m.asked_at
+                except Exception as e:   # noqa: BLE001
+                    if os.environ.get("FOLLOW_TRACE"):
+                        self.g.log(f"unroll: the run of w{w.id or 0:04d} "
+                                   f"was not gone through: "
+                                   f"{type(e).__name__}: {e}")
+        at = self.asked_at[key]
+        if not at:
+            return []
+        out = [k for k in range(min(len(at), len(f.results)) - 1, -1, -1)
+               if at[k] <= t and " READ" in f.results[k].get("_cmd", "")]
+        return out[:U_PUTS]
+
     def unrolls(self, w, f, real, until):
         """The run of w followed past its records toward the outcomes
         no run has taken (unroll.py): those it was followed for least
@@ -1332,10 +1405,7 @@ class Search:
             self.graph = U.Graph(self.p, g.ends)
         idle = w is None            # (nothing else to do: see turns())
         spent = time.time() - self.began
-        if not idle and (st["t_pass"] + st["t_run"] > U_SHARE * spent + 1.0
-                         or not any(" READ" in r.get("_cmd", "") and
-                                    r.get("status", "10")[:1] != "0"
-                                    for r in f.results)):
+        if not idle and st["t_pass"] + st["t_run"] > U_SHARE * spent + 1.0:
             return False
         # (the outcomes that run after run was asked for and did not
         # give; all that are open, once a part of the time is gone)
@@ -1390,29 +1460,45 @@ class Search:
                     self.ugiven[w1.key()] = (
                         f1, [tuple(y) for y in dg1.get("trail", ())])
                 f1, real1 = self.ugiven[w1.key()]
-            w2 = U.unroll(self, w1, f1, real1, x, log, until)
-            if w2 is None or w2.key() in self.done:
-                continue
-            self.done.add(w2.key())
-            t0 = time.time()
-            dg = self.plays([w2])[0]
-            st["t_run"] += time.time() - t0
-            st["runs"] += 1
-            trail = [tuple(y) for y in dg.get("trail", ())]
-            st["took"] += x in trail
-            if log:
-                log(f"unroll: the answer's run: {len(trail)} decisions, "
-                    f"{len(dg.get('externals', ()))} results; the outcome "
-                    f"{'taken' if x in trail else 'not taken'}")
-            if dg.get("end") and g.shows_new(dg) and g.consider(
-                    w2, dg, f"followed past its records toward decision "
-                    f"{x[0]} (line {self.line.get(x[0])}) "
-                    f"{'true' if x[1] else 'false'} from the run of "
-                    f"w{w1.id or 0:04d}", how="follow") is not None:
-                st["kept"] += 1
-                w2.depth = 0
-                w2.flipset = self.flipped(w2)
-                self.new.append(w2)
+            # (past the end of what it was given; then with a record
+            # put in before one it had, at the READs nearest before the
+            # decision the outcome waits at)
+            ended = any(" READ" in r.get("_cmd", "") and
+                        str(r.get("status", "10"))[:1] != "0"
+                        for r in f1.results)
+            for put in (*([None] if ended else []),
+                        *self.puts(w1, f1, real1, x)):
+                if put is not None and (
+                        x in g.covered or time.time() > until - 1):
+                    break
+                w2 = U.unroll(self, w1, f1, real1, x, log, until, put)
+                if put is not None:
+                    st["puts"] += 1
+                if w2 is None or w2.key() in self.done:
+                    continue
+                self.done.add(w2.key())
+                t0 = time.time()
+                dg = self.plays([w2])[0]
+                st["t_run"] += time.time() - t0
+                st["runs"] += 1
+                trail = [tuple(y) for y in dg.get("trail", ())]
+                st["took"] += x in trail
+                if log:
+                    log(f"unroll: the answer's run: {len(trail)} decisions, "
+                        f"{len(dg.get('externals', ()))} results; the "
+                        f"outcome {'taken' if x in trail else 'not taken'}")
+                if dg.get("end") and g.shows_new(dg) and g.consider(
+                        w2, dg, ("followed past its records" if put is None
+                                 else f"a record put in before what READ "
+                                 f"{put} had") + f" toward decision "
+                        f"{x[0]} (line {self.line.get(x[0])}) "
+                        f"{'true' if x[1] else 'false'} from the run of "
+                        f"w{w1.id or 0:04d}", how="follow") is not None:
+                    st["kept"] += 1
+                    st["put_kept"] += put is not None
+                    w2.depth = 0
+                    w2.flipset = self.flipped(w2)
+                    self.new.append(w2)
         return bool(self.new)
 
     def ask(self, w, f, m, answers, until=None):
@@ -1546,9 +1632,22 @@ class Search:
             for d in list(under):
                 if d not in by and ((d, True) in at or (d, False) in at):
                     under |= sx.set_under(d)
-            cands = sorted((x for d in under
-                            for x in by.get(d, ()) if x[4] < t),
-                           key=lambda x: -x[4])
+            # (and one that the run did not come to at all: the way to
+            # it, at the nearest decision around it that the run did
+            # come to and went the other way at)
+            toward = set()
+            for d in under:
+                if (d, True) in at or (d, False) in at:
+                    continue
+                for a, way in sx.above(d)[:12]:
+                    if (a, not way) in at:
+                        toward.add((a, way))
+                        break
+            cands = sorted(
+                [x for d in under for x in by.get(d, ()) if x[4] < t]
+                + [x for a, way in toward for x in by.get(a, ())
+                   if x[3] == way and x[4] < t],
+                key=lambda x: -x[4])
             asked = set()
             for x in cands:
                 if len(asked) >= WRITERS or len(ak.times) >= WRITTEN:
@@ -1934,7 +2033,9 @@ class Search:
                 f"{u['choices']} choices, {u['questions']} questions "
                 f"({u['t_ask']:.1f} s), {u['answers']} answers, "
                 f"{u['runs']} run ({u['t_run']:.1f} s), {u['took']} took "
-                f"the outcome, {u['kept']} kept; {u['t_pass']:.1f} s")
+                f"the outcome, {u['kept']} kept; {u['puts']} times with a "
+                f"record put in before one the run had, {u['put_kept']} "
+                f"kept; {u['t_pass']:.1f} s")
         log(f"follow: {self.stats['followed']} runs followed "
             f"({self.stats['strayed']} not as the run went, "
             f"{self.stats['not_followed']} not followed), "

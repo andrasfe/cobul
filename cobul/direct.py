@@ -908,13 +908,18 @@ class Static:
 
     def set_under(self, d):
         """The decisions right under an arm of which something a
-        decision tests is written: by a statement there, or in what is
-        performed from there (writers(): the arms, by a statement
-        there).  Which way such a decision goes says what the decision
-        tests later."""
+        decision tests is written (set_arms())."""
+        return {a[0] for a in self.set_arms(d)}
+
+    def set_arms(self, d):
+        """The arms right under which something a decision tests is
+        written: by a statement there (writers(), those first), or in
+        what is performed from there.  Which way the decision of such
+        an arm goes says what the decision tests later."""
         got = self._set_under.get(d)
         if got is None:
-            got = {a[0] for a in self.writers(d)}
+            got = list(self.writers(d))
+            have = set(got)
             ranges = [r for r in (self.ranges({"f": fid})
                                   for fid in self.fields_of.get(d, ())) if r]
             if self._lab_by_root is None:
@@ -946,8 +951,8 @@ class Static:
                         labs.add(up)
                         todo.append(up)
             at = sorted(self._lab_at[x] for x in labs if x in self._lab_at)
-            for arm, rngs in self.own_p.items():
-                if arm[0] == d or arm[0] in got:
+            for arm, rngs in sorted(self.own_p.items()):
+                if arm[0] == d or arm in have:
                     continue
                 for frm, thru in rngs:
                     i, j = self._lab_at.get(frm), self._lab_at.get(thru)
@@ -955,7 +960,8 @@ class Static:
                         continue
                     k = bisect.bisect_left(at, i)
                     if k < len(at) and at[k] <= j:
-                        got.add(arm[0])
+                        got.append(arm)
+                        have.add(arm)
                         break
             self._set_under[d] = got
         return got
@@ -2617,6 +2623,12 @@ class Direct:
         if got is not None:
             self.stats["unstuck"] = self.stats.get("unstuck", 0) + 1
             self.stuck_seen[key] = got
+        elif time.time() >= g.deadline:
+            # (its time was up: that is not "nothing ends it".  The
+            # next run that does not end in this loop is looked at as
+            # this one was, not let go of as one seen before.)
+            self.stuck_seen.pop(key, None)
+            self.stuck_seen.pop(("partial", w.key()), None)
         return got
 
     def rule_of(self, node):

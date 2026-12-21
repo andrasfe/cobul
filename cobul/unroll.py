@@ -32,7 +32,7 @@ A pass that does not have the gate says what was wanted and not to be
 had: the gate's outcome at the gate, or a way before it (out of a loop,
 on to the gate) at a decision that does not depend on what does not
 exist yet.  The ways right under which something is written that such
-a decision tests (direct.py's Static.writers) are gone toward first in
+a decision tests (direct.py's Static.set_arms) are gone toward first in
 further passes (unroll()), each as late as it can still be had before
 what it is for.
 
@@ -61,10 +61,10 @@ ASKED = 600             # questions, a pass
 ARRIVALS = 6            # times the gate is come to and not turned, a pass
 AGAIN = 40              # times round a loop that is to be left and is not
 PASSES = 8              # passes for one gate from one run
-GATE_SECONDS = 3.0      # ... and their time
+GATE_SECONDS = 3.0      # ... and their time, at least
 WRITERS = 4             # ways that write what a decision tests, tried for it
 DEEP = 5                # outcomes gone toward in a row, the gate with them
-PASS_SECONDS = 4.0
+PASS_SECONDS = 4.0      # one pass, at least
 
 
 class Graph:
@@ -400,9 +400,13 @@ class Unroll(FL.Follow):
 
     def __init__(self, program, start, results, entry=(), real=None, *,
                  graph, targets, z3, there=True, records=RECORDS,
-                 seconds=PASS_SECONDS, stmts=()):
+                 seconds=PASS_SECONDS, stmts=(), had=(), put=None):
         self.stmts = stmts          # what each result was for: (file,
         #                             statement), or None for a call
+        self.status_of = had        # the status each result had, or None
+        self.as_given = True        # (see given())
+        self.put = put              # the READ that is given a record that
+        #                             does not exist before the one it had
         self.cut = None             # the first result that is not given
         self.graph, self.targets, self.z3 = graph, list(targets), z3
         self.there = there          # is a record that does not exist yet there?
@@ -433,6 +437,7 @@ class Unroll(FL.Follow):
         self.conv = None
         self.kept = []              # the path's conditions, for the solver
         super().__init__(program, start, results, entry, real)
+        self.by = self.until_       # (Follow.along: also up to the records)
 
     # .................................................. what it is given
 
@@ -448,6 +453,30 @@ class Unroll(FL.Follow):
                                or self.free0 is not None):
                 self.cut = self.nres
                 self.results = iter(())
+        file = x.get("file")
+        over = self.cut is not None or self.nres >= len(self.status_of)
+        st = None if over else self.status_of[self.nres]
+        if st is None and file:
+            st = FL.F.usual(x["stmt"], x["next"])
+        none = bool(file and x["stmt"] == "READ" and str(st)[:1] != "0")
+        if self.put is not None:
+            # A record that does not exist is put in before the one a
+            # READ of the run had (unroll(): what the run was given
+            # comes after it, as it was).  Up to there the inputs are
+            # what they are, a READ that gave no record too; after it
+            # as well, but for the READs that gave none: those are
+            # given what does not exist, as at the end of a run.
+            if self.nres == self.put:
+                self.real = None    # (another run from here on)
+            self.as_given = not over and (
+                self.nres < self.put or self.nres > self.put and not none)
+        elif self.as_given and (over or none):
+            # Up to here the inputs were taken as what they are: the
+            # run is the witness's, nothing of it is asked for, and it
+            # is followed much faster so.  From the first READ without
+            # a record on (or where what it was given ends) they are
+            # unknown too.
+            self.as_given = False
         return super().given(m, s, x)
 
     def no_record(self, m, s, file, k):
@@ -455,6 +484,8 @@ class Unroll(FL.Follow):
         yet (Follow.no_record: its bytes are inputs, and are in the
         record area if the status says there is a record)."""
         st = m.status
+        if type(st[0]) is not FL.N:
+            return None             # (taken as it is: given())
         if self.more <= 0:
             if self.out_at is None:
                 self.out_at = len(self.choices)
@@ -659,8 +690,12 @@ class Unroll(FL.Follow):
             # further on, before what is gone toward after it, the way
             # is the one toward that; where it cannot, the nearer way
             # to it.
+            # (With a record put in before one the run had there is
+            # no later: what follows it is what the run was given, so
+            # the way is the nearer one at once.)
             nxt = self.graph.test.get(self.targets[self.ti + 1][0])
-            keep = self.as_values(arm_v, arm_o, nxt)
+            keep = self.as_values(arm_v, arm_o, nxt) \
+                if self.put is None else None
             if keep is not None and self.distance(
                     arm_v if keep else arm_o, avoid=nxt) < INF:
                 return keep, dv, do
@@ -779,16 +814,22 @@ class Unroll(FL.Follow):
         return new
 
 
-def unroll(search, w, f, real, target, log=None, until=None):
+def unroll(search, w, f, real, target, log=None, until=None, put=None):
     """The run of w followed toward `target` (decision, way) past its
     records.  Gives the witness to run, or None; search.ustats counts.
+
+    put: the number, among the things the run was given, of a READ.  A
+    record that does not exist is put in before the one that READ had,
+    and the run is followed from there toward the target with what it
+    was given after it as it was: a program asks for a record of
+    another kind in the middle of what it reads, not only at the end.
 
     The first pass goes toward the gate alone.  A pass that does not
     have it says what was wanted and not to be had: the gate's outcome
     at the gate, or a way at a decision before it (out of a loop, on to
     the gate) that does not depend on what does not exist yet.  The
     ways right under which something is written that such a decision
-    tests (Static.writers) are then gone toward first, one in each
+    tests (Static.set_arms) are then gone toward first, one in each
     further pass, and after it toward what was gone toward before."""
     g, p = search.g, search.p
     st = search.ustats
@@ -802,16 +843,28 @@ def unroll(search, w, f, real, target, log=None, until=None):
     if graph.test.get(target[0]) is None:
         return None
     graph.forget()
+    had = [r.get("status") for r in f.results]
     # (first as the run had it: no record where it had none, but for
     # those the way to the gate wants; then with records there)
     modes = sorted((False, True), key=lambda t: -search.umode.get(t, 0))
+    if put is not None:
+        # (the READ is asked once more, before what it had, and the
+        # record it is given then is there)
+        results = results[:put] + [{"status": "10"}] + results[put:]
+        stmts = stmts[:put] + [stmts[put]] + stmts[put:]
+        had = had[:put] + ["10"] + had[put:]
+        modes = [True]
     # (the passes to make, those of the first list first)
-    qs = [[(modes[0], [target], RECORDS), (modes[1], [target], RECORDS)],
-          [], [], [], []]
+    qs = [[(t, [target], RECORDS) for t in modes], [], [], [], []]
     seen, n_pass = {(target,)}, 0
     why, ways, grown = {}, search.uways, set()
     began = time.time()
-    while any(qs) and n_pass < PASSES and time.time() < began + GATE_SECONDS:
+    # (a pass follows the run up to its records first: in a large
+    # program that alone takes a while, so the times are a part of the
+    # search's where that is more)
+    one = max(PASS_SECONDS, search.seconds / 200)
+    most = max(GATE_SECONDS, search.seconds / 100)
+    while any(qs) and n_pass < PASSES and time.time() < began + most:
         if until is not None and time.time() > until - 0.5:
             break
         there, targets, records = next(q for q in qs if q).pop(0)
@@ -822,7 +875,7 @@ def unroll(search, w, f, real, target, log=None, until=None):
             m = Unroll(p, {k: list(v) for k, v in start.items()}, results,
                        entry, real, graph=graph, targets=targets,
                        z3=search.z3, there=there, records=records,
-                       stmts=stmts)
+                       seconds=one, stmts=stmts, had=had, put=put)
         except solve.Unsupported:
             return None
         try:
@@ -863,9 +916,13 @@ def unroll(search, w, f, real, target, log=None, until=None):
                     had.remove(arm)
                 had.insert(0, arm)
             f2 = f
-            if m.cut is not None:
+            if m.cut is not None or put is not None:
                 f2 = f.clone()
-                f2.id, f2.results = f.id, f.results[:m.cut]
+                f2.id = f.id
+                if put is not None:
+                    f2.results = f.results[:put] + [{}] + f.results[put:]
+                if m.cut is not None:
+                    f2.results = f2.results[:m.cut]
             return FL.child_of(p, m, f2, m.answer())
         if m.free0 is None or sx is None:
             return None             # (no READ without a record on it)
@@ -896,7 +953,7 @@ def unroll(search, w, f, real, target, log=None, until=None):
             then = [want] if want is not None and want not in targets \
                 and want[0] is not None else []
             known_ = [a for a in ways.get(n, ())]
-            for arm in known_ + [a for a in sx.writers(n)[:WRITERS]
+            for arm in known_ + [a for a in sx.set_arms(n)[:WRITERS]
                                  if a not in known_]:
                 if arm in targets or graph.test.get(arm[0]) is None:
                     continue

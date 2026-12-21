@@ -1639,6 +1639,11 @@ class Gen:
                     "_cmd": x["_cmd"], **({"_op": x["_op"]}
                                           if x["_op"] != "call" else {})})
             r = dict(w.results[k])
+            if self.of_another_file(r, externals, k, fid):
+                # (what a READ gives is a record of its own file: a
+                # field of another file's record there is an input no
+                # file gives, and takes outcomes no input can)
+                return w
             fields = dict(r.get("fields", {}))
             if part:
                 size = self.table.fields[fid]["size"]
@@ -1661,6 +1666,21 @@ class Gen:
                                if fields.get(i, none[i]) == none[i]})
             w.results[k] = r
         return w
+
+    def of_another_file(self, r, externals, k, fid):
+        """Is result k for a statement of one file, and the item `fid`
+        in a record of another?"""
+        x = externals[k] if k < len(externals) else {}
+        if (r.get("_op") or x.get("_op")) != "file":
+            return False
+        mine = self.files.get(self.called(externals, r, k)[0])
+        if mine is None:
+            return False
+        top = fid
+        while self.table.fields[top]["parent"] is not None:
+            top = self.table.fields[top]["parent"]
+        return top not in mine["records"] and any(
+            top in f["records"] for f in self.files.values())
 
     @staticmethod
     def called(externals, r, k):
