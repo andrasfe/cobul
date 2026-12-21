@@ -234,6 +234,7 @@ class Follow(solve.Machine):
         if f is not None and not file and "accept" not in x:
             s.write(p.root[f["id"]], f["offset"],
                     solve.bytes_of(p, f, str(rc)))
+        had = set()
         for name, v in given.items():
             f = p.fields[int(name[1:])] if name[:1] == "#" \
                 else p.by_name.get(name)
@@ -241,6 +242,33 @@ class Follow(solve.Machine):
                 d = solve.bytes_of(p, f, v)
                 s.write(p.root[f["id"]], f["offset"],
                         self.fresh((k, f["id"]), d))
+                had.add(f["id"])
+        if not file and "accept" not in x:
+            # What the CALL or command could have set and the run was
+            # given nothing for is input too: it holds what it held, and
+            # may hold something else (a response, a code, a row).
+            try:
+                called = m.called(x, s)
+                items = solve.returned_items(p, x, called)
+            except (Unsupported, Split, KeyError, TypeError):
+                items = []
+            for opt, f in items:
+                if f["id"] in had or f["id"] not in p.root \
+                        or f["name"] == solve.HANDLE or f["size"] > WIDE:
+                    continue
+                had.add(f["id"])
+                base, off = p.root[f["id"]], f["offset"]
+                try:
+                    d = [self.ev(b) & 255 for b in s.read(base, off, f["size"])]
+                except Unsupported:
+                    continue
+                bs = self.fresh((k, f["id"]), d)
+                s.write(base, off, bs)
+                if opt == "RESP" and f["size"] == 4:
+                    ok = T.both(T.every(T.eq(b, 0) for b in bs[:3]),
+                                T.inv(T.lt(128, bs[3])))
+                    for b in bs:
+                        self.lim[b.a[0]] = ok
         if file and x["stmt"] == "READ" and file["area"] is not None \
                 and self.conc[m.status[0].a[0]] == 48 \
                 and f"#{file['area']}" not in given:
@@ -539,6 +567,7 @@ class Follow(solve.Machine):
 
 HIST = {}
 LET_GO = 3          # times the earlier conditions in the way are let go
+WIDE = 4096         # bytes of an item a CALL could have set, at most
 STALE = 4           # an outcome that had no answer so often comes last
 DEPTH = 12          # runs gone on from in a row that showed nothing new
 SHARE = 0.25        # ... and of the time, for all of them

@@ -1872,14 +1872,21 @@ It starts from the run with nothing set, or from the witnesses of an
 earlier search (`--follow-from found/witnesses.jsonl`): then it is the
 second half of that search. What a run is started with (a program that
 is called with a record: the record, its length, the other items named
-for the start) is input as what it reads is. What a CALL or a command
-would have set, where the tape gives nothing for it, is not yet.
+for the start) is input as what it reads is. So is what a CALL or a
+command could have set and the run was given nothing for (a response, a
+code, the items of a row): it holds what it held, and an answer may give
+it something else.
 
 CardDemo's `CBACT04C` and `CBTRN03C` under a mock harness, 62 decisions
 of their own each, from the witnesses an earlier 60-second
 `--method direct` had left (105 and 120 of 124 own outcomes), 60 seconds:
-121 and 122 of 124. From nothing, `CBACT04C` in 60 seconds: 98 of 124
-(`direct`: 123 in 90): it is the second half, not the first.
+122 and 122 of 124. From nothing, 60 seconds, against `--method direct`
+in the same time: four CardDemo batch programs under the harness 114,
+119, 101 and 96 of 124, 138, 124 and 100 own outcomes (`direct` 122,
+136, 122, 98); four of GENAPP's database programs, which were not
+looked at while this was made, 24 of 38, 14 of 14, 83 of 84 and 42 of 42
+(`direct` 34, 14, 79, 42). It is at its best as the second half of a
+search.
 
 `--follow N --follow-from witnesses.jsonl` is the measurement it began
 as, with `exact` only: on the N witnesses that take most of what is
