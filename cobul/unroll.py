@@ -86,6 +86,7 @@ class Graph:
         self.ftest = {}             # ... -> its place
         self.enders = {str(x).upper() for x in ends}
         self.backs = set()          # places gone through only to go round again
+        self.fdec = set()           # the decisions that are file statements
         self.order = {}             # id of an item -> its number in the text
         self._labels(p.code)
         self.final = self.new()     # where the program has ended
@@ -173,6 +174,8 @@ class Graph:
                     self.edge(op, nxt)
                 self.farm[id(x)] = (self.succ[op][1][0], self.succ[op][0][0])
                 self.ftest[id(x)] = op
+                if x.get("id") is not None:
+                    self.fdec.add(x["id"])
                 return self.seq(b[:-1], op)
             if b and isinstance(b[-1], dict) \
                     and b[-1].get("do") == "cob_stop_run":
@@ -398,6 +401,8 @@ class Unroll(FL.Follow):
     write what the gate (or a decision on the way to it) tests (see the
     module)."""
 
+    asked_most = ASKED
+
     def __init__(self, program, start, results, entry=(), real=None, *,
                  graph, targets, z3, there=True, records=RECORDS,
                  seconds=PASS_SECONDS, stmts=(), had=(), put=None):
@@ -434,6 +439,7 @@ class Unroll(FL.Follow):
         self.why = "the run ended"
         self.until_ = time.time() + seconds
         self.pinned, self.limited, self.zfree = set(), set(), set()
+        self.liked = []
         self.conv = None
         self.kept = []              # the path's conditions, for the solver
         super().__init__(program, start, results, entry, real)
@@ -568,15 +574,45 @@ class Unroll(FL.Follow):
             else:
                 self.zfree.add(i)
                 x = self.lim.get(i)
-                if x is None:
-                    x = self.soft.get(i)    # (digits, in a number)
                 if x is not None and id(x) not in self.limited:
                     self.limited.add(id(x))
                     for j in self.inputs_of(x):
                         self.zfree.add(j)
                     out.append(self.zc(x))
+                x = self.soft.get(i) if x is None else None
+                if x is not None and id(x) not in self.limited:
+                    # (digits, in a number: as long as that is to be
+                    # had.  The same byte may be part of a name where
+                    # the record is laid out another way)
+                    self.limited.add(id(x))
+                    for j in self.inputs_of(x):
+                        self.zfree.add(j)
+                    b = self.z3.Bool(f"d{len(self.liked)}", self.conv.ctx)
+                    out.append(self.z3.Implies(b, self.zc(x)))
+                    self.liked.append(b)
         if out:
             s.add(*out)
+
+    def goes(self, s):
+        """Is what the solver was told to be had?  With what is only
+        liked (around()) as far as that goes: what stands against it is
+        left out, then all of it."""
+        liked = list(self.liked)
+        for _ in range(4):
+            if not liked:
+                break
+            if str(s.check(*self.kept, *liked)) == "sat":
+                # (what was left out is not to be had from here on:
+                # the path is one on which it does not hold)
+                self.liked = liked
+                return True
+            core = {str(b) for b in s.unsat_core()}
+            fewer = [b for b in liked if str(b) not in core]
+            if len(fewer) == len(liked):
+                return False        # (not for what is liked)
+            liked = fewer
+            self.nq += 1
+        return str(s.check(*self.kept)) == "sat"
 
     def must(self, c, v=True, n=None):
         if known(c):
@@ -612,12 +648,10 @@ class Unroll(FL.Follow):
             s.add(zg)
             s.push()
             s.add(*[self.zvar(i) == self.conc[i] for i in self.zfree - free])
-            r = str(s.check(*self.kept))
-            if r != "sat":
+            if not self.goes(s):
                 s.pop()
                 self.nq += 1
-                r = str(s.check(*self.kept))
-                if r != "sat":
+                if not self.goes(s):
                     return False
                 model = s.model()
             else:
@@ -747,7 +781,7 @@ class Unroll(FL.Follow):
                     f"from decision {n}"
                 raise Stop
             return
-        if self.nq >= ASKED:
+        if self.nq >= self.asked_most:
             self.why = "too many questions"
             raise Stop
         if keep is None:
@@ -779,7 +813,7 @@ class Unroll(FL.Follow):
         g = self.graph
         ok, on = g.farm.get(id(x), (None, None))
         k = len(self.choices)
-        if self.nq >= ASKED:
+        if self.nq >= self.asked_most:
             self.why = "too many questions"
             raise Stop
         # (there: a record that does not exist yet is there, that is
@@ -814,6 +848,304 @@ class Unroll(FL.Follow):
         return new
 
 
+AHEAD = 24              # decisions of the run looked ahead among, for the
+#                         one the model has come to (Relight)
+NEAR = 3                # ... first
+WINDOW = 4              # records that do not exist whose bytes can still be
+#                         asked for; the ones before them are what they are
+LIT = 20000             # questions, for a run given input to its end
+LOST = 40               # ... of its own decisions not had, in a row: its end
+
+
+class Relight(Unroll):
+    """A run that goes on long after its input ended, followed with a
+    record at every READ from there on, toward its own decisions.
+
+    Such a run asks for a record again and again and gets none; what it
+    does then reads no input.  Which records it wants is in what it
+    does with them: a request compares the record with what it is
+    looking for, tests what kind it is, takes a status from it, each
+    request in its own way.  Here every READ that gave nothing gives a
+    record that does not exist, and the run is steered so that the
+    decisions it made after the end of its input (targets, in order)
+    go as it made them:
+
+    - one of those, the next (or one of the few after it: the run with
+      records leaves out what it did because there was none), is asked
+      to go as it went;
+    - any other decision is on the way to the next of those: it goes
+      as the values say unless that one is not come to so (choose());
+    - where a decision that reads no input does not go the way it was
+      to (a loop that is left when something was found, and a flag
+      says so), the ways that write what it tests (direct.py's
+      Static.set_arms) are gone toward from then on, the nearest
+      first, before it is come to again.
+
+    A record is asked for by itself: when WINDOW more have come after
+    it its bytes are what they are (the solver begins again with what
+    is left), so a thousand records are a thousand small questions.
+
+    The model need not manage all of it.  What it has when it stops is
+    a tape with input for as far as it got; the run of that tape says
+    whether it is the run with more of its input, and from where it
+    got to it is gone on with (Search.relit)."""
+    asked_most = LIT
+
+    def __init__(self, *a, is_goal, static=None, **k):
+        self.is_goal = is_goal
+        self.off = 0                # the run's own decisions not had as it made them
+        self.row = 0                # ... in a row
+        self.static = static        # direct.py's Static, or None
+        self.stuck = {}             # decision that reads no input and did
+        #                             not go the way it was to -> times
+        self.writers = {}           # ... -> [(the place of an arm that
+        #                             writes what it tests, its own place)]
+        self.starts = []            # (first status byte, conditions so far) of
+        #                             each record that does not exist
+        super().__init__(*a, **k)
+        self.aim()
+
+    def aim(self):
+        if self.ti < len(self.targets):
+            self.target = self.targets[self.ti]
+            self.tnode = self.graph.test.get(self.target[0])
+        else:
+            # (all it did is done: to the end, with no more records)
+            self.had, self.there = True, False
+            self.target, self.tnode = (None, None), self.graph.final
+            self.why = "the run ended"
+
+    def no_record(self, m, s, file, k):
+        got = super().no_record(m, s, file, k)
+        if got is not None:
+            self.starts.append((m.status[0].a[0], len(self.pc)))
+            if len(self.starts) > WINDOW:
+                first, pc = self.starts[-WINDOW]
+                if first > self.free0:
+                    # what was given before it is what it is from here on
+                    self.free0 = first
+                    self.conv = self.solver = None
+                    self.kept, self.liked = [], []
+                    self.pinned, self.limited, self.zfree = set(), set(), set()
+                    for c, v, _, _ in self.pc[pc:]:
+                        if max(self.inputs_of(c), default=-1) >= first:
+                            self.say(c, v)
+        return got
+
+    def say(self, c, v):
+        """(a condition of the path, to the solver)"""
+        sv = self.zs()
+        self.around(c)
+        b = self.z3.Bool(f"c{len(self.kept)}", self.conv.ctx)
+        sv.add(self.z3.Implies(b, self.zc(c if v else T.inv(c))))
+        self.kept.append(b)
+
+    def choose(self, arm_v, arm_o):
+        dv, do = self.distance(arm_v), self.distance(arm_o)
+        if dv >= INF and do >= INF:
+            return None, dv, do
+        if dv >= INF:
+            return False, dv, do
+        return self.as_values(arm_v, arm_o, self.tnode), dv, do
+
+    def steer(self, n, c, s):
+        if self.free0 is None or n is None or n < 0:
+            return
+        if time.time() > self.until_:
+            self.why = "its time was up"
+            raise Stop
+        g, t, ti = self.graph, self.targets, self.ti
+        v = bool(self.ev(c))
+        av, ao = g.arm.get((n, v)), g.arm.get((n, not v))
+        if self.is_goal(n) and n not in g.fdec and ti < len(t):
+            # One of the run's own.  The one it made next: as it went.
+            # The run with records leaves some out (what it did because
+            # there was no record), so one of the few after that as
+            # well; and, where the next cannot be come to any more, the
+            # next time the run made this one.
+            q = next((i for i in range(ti, min(ti + NEAR, len(t)))
+                      if t[i][0] == n), None)
+            if q is None and self.distance(av) >= INF \
+                    and self.distance(ao) >= INF:
+                q = next((i for i in range(ti + NEAR, min(ti + AHEAD, len(t)))
+                          if t[i][0] == n), None)
+            if q is not None:
+                want, self.ti = t[q][1], q + 1
+                self.aim()
+                goal = c if want else T.inv(c)
+                if self.merging:
+                    goal = T.both(s.guard, goal)
+                if known(goal) or max(self.inputs_of(goal),
+                                      default=-1) < self.free0:
+                    # (nothing to ask.  Not as it went, with a record
+                    # where there was none: what it tests is written
+                    # another way now, and that is as it should be)
+                    return
+                if self.repair(goal):
+                    self.row = 0
+                    if self.merging:
+                        self.must(goal, True)
+                else:
+                    self.off += 1
+                    self.not_had()
+                return
+        if self.merging or self.ti >= len(t) and self.had:
+            if not self.merging:
+                super().steer(n, c, s)
+            return
+        # Code on the way to the run's next own decision: what the run
+        # did not do when it had no record.
+        dv, do = self.distance(av), self.distance(ao)
+        if dv >= INF and do >= INF:
+            # (that one is not come to from here: the first after it
+            # that is)
+            for i in range(ti + 1, min(ti + AHEAD, len(t))):
+                tn = g.test.get(t[i][0])
+                if self.distance(av, tnode=tn) < INF \
+                        or self.distance(ao, tnode=tn) < INF:
+                    self.ti = i
+                    self.aim()
+                    dv, do = self.distance(av), self.distance(ao)
+                    break
+            else:
+                self.off += 1
+                self.not_had()
+                return
+        free = not known(c) and max(self.inputs_of(c),
+                                    default=-1) >= self.free0
+        keep = self.as_values(av, ao, self.tnode)
+        if not free:
+            # (nothing to choose.  A way that was to be gone and is not:
+            # what writes the things it tests is gone toward from now
+            # on, before it is come to again)
+            if keep is False:
+                self.stuck[n] = self.stuck.get(n, 0) + 1
+                if self.stuck[n] > AGAIN:
+                    self.why = f"a loop is not left at decision {n}"
+                    self.loops = True
+                    raise Stop
+                if n not in self.writers and self.static is not None:
+                    self.writers[n] = [
+                        (g.arm[a], g.test.get(n))
+                        for a in self.static.set_arms(n)[:8]
+                        if a in g.arm and a[0] not in g.fdec]
+            else:
+                self.stuck.pop(n, None)
+            return
+        # Toward a way that writes what a decision further on tests,
+        # where that one did not go the way it was to (the nearest such
+        # way, if the run's next own decision is still come to by it);
+        # else as the values say, unless that one is not come to so.
+        best = None
+        for arms in self.writers.values():
+            for arm, back in arms:
+                for mine, d_t, other in ((av, dv, False), (ao, do, True)):
+                    if d_t >= INF:
+                        continue
+                    d = 0 if mine is arm else \
+                        self.distance(mine, True, tnode=arm)
+                    if d < INF and (best is None or d < best[0]):
+                        best = (d, other)
+        if best is not None:
+            keep = not best[1]
+        if self.nq >= self.asked_most:
+            self.why = "too many questions"
+            raise Stop
+        k = len(self.choices)
+        went = v
+        if not keep:
+            if self.repair(T.inv(c) if v else c):
+                went = not v
+            elif best is not None and dv < INF:
+                pass                # (a writer not to be had here: as it is)
+            else:
+                self.off += 1
+                self.not_had()
+        self.choices.append((k, n, went, v, not keep,
+                             do if went == v else dv))
+
+    def not_had(self):
+        """One of the run's own decisions was not had as it made it.
+        (That alone is no end: with a record where there was none some
+        go another way, the ones that test whether there was one.)  So
+        many in a row are: the model is somewhere the run was not."""
+        self.row += 1
+        if self.row > LOST:
+            self.why = "the run's own decisions are not had as it made them"
+            raise Stop
+
+    def steer_file(self, x, good, exc, s):
+        super().steer_file(x, good, exc, s)
+        if self.free0 is not None and self.there and not known(good) \
+                and max(self.inputs_of(good), default=-1) >= self.free0 \
+                and self.ev(good):
+            # (the record is there, and stays: what is asked for later
+            # is not had by taking it away again)
+            self.must(good, True)
+
+
+def bare(f):
+    """f, its READs that got no record without one.  (A tape may say
+    "no record" and have one all the same, left from the run it was
+    made of: a status that was turned.  Such a READ is one that got
+    none, and is given one that does not exist like any other.)"""
+    out = None
+    for i, r in enumerate(f.results):
+        if r.get("_op") == "file" and " READ" in r.get("_cmd", "") \
+                and r.get("fields") and str(r.get("status", "00"))[:1] != "0":
+            if out is None:
+                out = f.clone()
+                out.id, out.results = f.id, list(f.results)
+            out.results[i] = {k: v for k, v in r.items() if k != "fields"}
+    return f if out is None else out
+
+
+def relight(search, w, f, real, at, until=None):
+    """The run of w (f: as it was given; real: its decisions; at: how
+    many of them it had made when it found the end of its input) with a
+    record at every READ from there on (Relight).  Gives (the witness
+    to run, the machine), or None."""
+    g, p = search.g, search.p
+    f = bare(f)
+    results, start, entry = search.given_to(w, f)
+    if start is None:
+        return None
+    if search.graph is None:
+        search.graph = Graph(p, g.ends)
+    graph = search.graph
+    path = [x for x in real[at:] if g.is_goal(x[0])
+            and x[0] not in graph.fdec and x[0] in graph.test]
+    if not path:
+        return None
+    graph.forget()
+    stmts = [(r["_name"], r["_cmd"].partition(":")[2].split(" ")[1])
+             if r.get("_op") == "file" and r.get("_cmd") else None
+             for r in f.results]
+    T.reset()
+    try:
+        m = Relight(p, {k: list(v) for k, v in start.items()}, results,
+                    entry, real, graph=graph, targets=path, z3=search.z3,
+                    there=True, records=LIT,
+                    seconds=max(PASS_SECONDS, search.seconds / 30),
+                    stmts=stmts, had=[r.get("status") for r in f.results],
+                    is_goal=g.is_goal, static=search.static)
+    except solve.Unsupported:
+        return None
+    try:
+        solve.deep(m.run)
+    except Stop:
+        pass
+    except Exception as e:          # noqa: BLE001
+        m.why = f"{type(e).__name__}: {e}"
+    if not m.phantoms or not m.changed:
+        return None
+    f2 = f
+    if m.cut is not None:
+        f2 = f.clone()
+        f2.id, f2.results = f.id, f.results[:m.cut]
+    return FL.child_of(p, m, f2, m.answer()), m
+
+
 def unroll(search, w, f, real, target, log=None, until=None, put=None):
     """The run of w followed toward `target` (decision, way) past its
     records.  Gives the witness to run, or None; search.ustats counts.
@@ -833,6 +1165,7 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None):
     further pass, and after it toward what was gone toward before."""
     g, p = search.g, search.p
     st = search.ustats
+    f = bare(f)
     results, start, entry = search.given_to(w, f)
     if start is None:
         return None

@@ -900,6 +900,27 @@ def test_a_run_looking_for_the_record_of_each_step_is_given_those(
     assert b"DOOR-060" in names
 
 
+def test_a_run_is_given_the_records_each_of_its_steps_asks_for(
+        tmp_path_factory):
+    """programs/BAKERY.cbl looks through its file twice at each of
+    fifty steps, for two kinds of record that are told apart in
+    different ways (a letter and a number; a word and a letter, where
+    the number of the other kind is), and takes the end of the file as
+    nothing special.  No one rule says what the records are to hold.
+    The run is followed with a record at each READ that got none, each
+    asked for so that what the run did after the end of its input goes
+    as it went (unroll.py's Relight): then all it does reads input."""
+    pytest.importorskip("z3")
+    out, summary = search(tmp_path_factory, "bakery", own_program("BAKERY"),
+                          method="follow", seconds=40)
+    assert summary["outcomes_covered"] == summary["outcomes_possible"] == 46
+    assert summary["stats"]["real_mismatch"] == 0
+    log = (out / "logs" / "witgen.log").read_text()
+    assert "runs were given more input where theirs ended" in log
+    # (a hundred records: two for each step)
+    assert max(len(w["results"]) for w in witnesses(out)) >= 100
+
+
 def test_a_write_outside_a_table_is_followed(tmp_path_factory, capsys):
     """programs/PIGEONS.cbl puts what it reads into the element of a
     table that the record names, and looks at that element again,
