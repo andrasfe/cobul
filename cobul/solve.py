@@ -421,7 +421,7 @@ class Machine:
                             and self.feasible and not self.feasible(s.guard):
                         s = None
                     if s is not None and visits.get(pos, 0) > (
-                            LOOPS if type(s.guard) is N else ROUNDS):
+                            LOOPS if type(s.guard) is N else self.rounds):
                         self.give_up(s, f"line {self.line}: loop")
                         s = None
             elif "ret" in x:
@@ -551,6 +551,8 @@ class Machine:
                 return
             s.write(base, off, (o.bytes * size)[:size] if o.all
                     else o.bytes + [32] * (size - len(o.bytes)))
+
+    rounds = ROUNDS             # times any loop is run
 
     def decide(self, x, s, jumps):
         yes, no = self.decision(x["id"], x["if"], s)
@@ -705,7 +707,7 @@ class Machine:
             while s is not None and (n is None or i < n):
                 s = self.once(x, s, jumps)
                 i += 1
-                if s is not None and i > ROUNDS:
+                if s is not None and i > self.rounds:
                     self.give_up(s, f"line {self.line}: loop")
                     s = None
                 if x.get("exit") is not None:
@@ -745,7 +747,7 @@ class Machine:
                 s = None        # no input makes it go round once more
                 break
             open_ = type(s.guard) is N and yes is not None
-            if n > (ROUNDS if not open_ else 2 if self.wide else
+            if n > (self.rounds if not open_ else 2 if self.wide else
                     NESTED if self.inside and len(T._made) > MANY
                     else LOOPS):
                 out = join(out, self.wider(x, varying, k, s, jumps))

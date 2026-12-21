@@ -1815,7 +1815,8 @@ out is the condition of each decision of the run in terms of the input
 bytes. The size is that of the run. Both sides of a test over plain moves
 are run and joined, so an item set to a literal under such a test is
 "this if it held, else that", and a decision on the item is one on what
-the test read.
+the test read. After the join it is one path again, and a loop is
+followed for as many rounds as the run makes.
 
 For a decision on the run, two questions (`Asker`):
 
@@ -1844,7 +1845,10 @@ such decisions on it, those asked for (`--goal-lines`,
   program does with a record it does only when there is one;
 - a run that came to a decision and went as before, on another path, is
   gone on from for a number of steps though it shows nothing new: what
-  a decision waits for may be several records away;
+  a decision waits for may be several records away. Such runs have a
+  quarter of the time and no more, and none is gone on from that was
+  given more than twice what the run before it was: a chain of them
+  that gains nothing must not hold up the witnesses;
 - an outcome that had no answer on run after run is asked on fewer and
   fewer of them.
 

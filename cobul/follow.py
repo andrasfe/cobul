@@ -103,6 +103,10 @@ def node_value(n, g):
 
 
 class Follow(solve.Machine):
+    # (a run is followed for as many rounds of a loop as it makes: what
+    # ends the following is its time)
+    rounds = 10_000_000
+
     def __init__(self, program, start, results, entry=()):
         """entry: the items a run may be started with, as inputs:
         (name, item, offset in it, size, given as a text); their bytes
@@ -254,12 +258,24 @@ class Follow(solve.Machine):
     def decide(self, x, s, jumps):
         if self.merge and (self.merging or (
                 self.plain(x["then"]) and self.plain(x["else"]))):
+            guard = s.guard
             self.merging += 1
             try:
-                return super().decide(x, s, jumps)
+                out = super().decide(x, s, jumps)
             finally:
                 self.merging -= 1
+            return self.one(out, guard)
         return super().decide(x, s, jumps)
+
+    def one(self, s, guard):
+        """Both sides of a test were run and joined: it is the one path
+        again that it was before (what tells the sides apart is in the
+        items now, not in which path this is).  Else every loop after it
+        would be one whose end depends on inputs, and be run a few times
+        only."""
+        if s is not None and not self.merging:
+            s.guard = guard
+        return s
 
     def decision(self, n, x, s):
         try:
@@ -352,6 +368,7 @@ class Follow(solve.Machine):
         if self.merge and simple and all(
                 self.plain(x.get(a, [])) for a in ("on", "into", "not_on")):
             # what AT END does is "this if the file ended, else that"
+            guard = s.guard
             self.merging += 1
             try:
                 out, parts = None, []
@@ -368,9 +385,9 @@ class Follow(solve.Machine):
                     at_end = self.body(x["on"], at_end, jumps)
                 for t in (ok, at_end, wrong):
                     out = solve.join(out, t)
-                return out
             finally:
                 self.merging -= 1
+            return self.one(out, guard)
         if self.ev(good):
             self.must(good, True)
             if x.get("id", -1) >= 0:
@@ -435,7 +452,9 @@ class Follow(solve.Machine):
 HIST = {}
 LET_GO = 3          # times the earlier conditions in the way are let go
 STALE = 4           # an outcome that had no answer so often comes last
-DEPTH = 24          # runs gone on from in a row that showed nothing new
+DEPTH = 12          # runs gone on from in a row that showed nothing new
+SHARE = 0.25        # ... and of the time, for all of them
+GROWN = 2           # ... none with more than so many times what it was given
 PURSUE = 4          # ... and of the runs made from one run
 
 
@@ -470,11 +489,20 @@ class Asker:
                       "live": 0, "pinned": 0, "let_go": 0}
         self.times, self.sizes = [], []
         self.prefix = [(d if w else T.inv(d)) for d, w, _, _ in m.pc]
-        self.pvars = [m.inputs_of(d) for d in self.prefix]
-        self.reads = {}         # input byte -> the conditions that read it
-        for i, vs in enumerate(self.pvars):
-            for v in vs:
-                self.reads.setdefault(v, []).append(i)
+        self._reads = None
+
+    @property
+    def reads(self):
+        """input byte -> the conditions that read it (made when a
+        question with the path kept is asked: it is the whole run)"""
+        if self._reads is None:
+            m = self.m
+            self.pvars = [m.inputs_of(d) for d in self.prefix]
+            self._reads = {}
+            for i, vs in enumerate(self.pvars):
+                for v in vs:
+                    self._reads.setdefault(v, []).append(i)
+        return self._reads
 
     def z(self, c):
         self.conv.add([c])
@@ -503,7 +531,7 @@ class Asker:
         what those bytes can be, the bytes that stay)"""
         m = self.m
         idx = sorted({i for v in free for i in self.reads.get(v, ())
-                      if i < k})
+                      if i < k}) if k else []
         lims = {}
         for i in free:
             x = m.lim.get(i)
@@ -748,7 +776,7 @@ class Search:
         self.p = solve.Program(g.cwd, g.program, g.ends)
         self.stats = dict(followed=0, strayed=0, not_followed=0, asked=0,
                           answers=0, runs=0, kept=0, pursued=0, t_follow=0.0,
-                          t_ask=0.0,
+                          t_ask=0.0, t_on=0.0,
                           t_run=0.0)
         g.stats.setdefault("by_follow", 0)
         HIST.clear()
@@ -853,6 +881,7 @@ class Search:
             elif dg.get("end") and (n, not want) in trail \
                     and (n, want) not in trail and g.is_goal(n) \
                     and w.depth < DEPTH and more < PURSUE \
+                    and len(dg["externals"]) <= GROWN * len(f.results) + 16 \
                     and hash(tuple(trail)) not in self.paths:
                 # It came to the decision and went as before, on another
                 # path: what the decision waits for may be several steps
@@ -903,7 +932,8 @@ class Search:
                     f"w{w.id or 0:04d}", how="follow") is not None:
                 self.stats["kept"] += 1
                 w2.depth = 0
-            elif w.depth < DEPTH:
+            elif w.depth < DEPTH and len(
+                    dg["externals"]) <= GROWN * len(f.results) + 16:
                 # (the same decisions, now on what the record holds)
                 self.stats["pursued"] += 1
                 w2.trail = [tuple(x) for x in dg.get("trail", ())]
@@ -917,19 +947,32 @@ class Search:
         return {(n, not v) for n, v in w.trail}
 
     def pick(self, queue, open_):
-        """The run to follow next: the one with most decisions on it
-        that have a way no run went, those asked for first, those that
-        had no answer on other runs last (a decision that cannot be
-        turned on one run may well be on another: none is left out)"""
+        """The run to follow next.  Of the witnesses: the one with most
+        decisions on it that have a way no run went, those asked for
+        first, those that had no answer on other runs last (a decision
+        that cannot be turned on one run may well be on another: none
+        is left out); of two alike, the shorter.  The runs gone on from
+        that showed nothing new have a share of the time and no more
+        (SHARE): the last made first, since each is a step further, but
+        a chain of them does not hold up the witnesses."""
         g = self.g
         stale = {k for k, n in HIST.items() if n >= STALE}
         goal = {x for x in open_ if g.is_goal(x[0])}
         fresh, best, top = open_ - stale, None, (0, 0, 0)
         for w in queue:
+            if w.depth:
+                continue
             fl = w.flipset
             score = (len(fl & goal & fresh), len(fl & fresh), len(fl & open_))
-            if score >= top and score > (0, 0, 0):
+            if score > (0, 0, 0) and (score > top or score == top and len(
+                    w.trail) <= len(best.trail)):
                 best, top = w, score
+        on = next((w for w in reversed(queue)
+                   if w.depth and w.flipset & open_), None)
+        spent = time.time() - self.began
+        if on is not None and (
+                best is None or self.stats["t_on"] < SHARE * spent):
+            return on
         return best
 
     def run(self, seconds, source=None):
@@ -972,7 +1015,7 @@ class Search:
                 "other is known")
             return
         queue = self.queue = list(g.witnesses)
-        self.new = []
+        self.new, self.began = [], time.time()
         for w in queue:
             w.flipset, w.depth = self.flipped(w), 0
         share = max(seconds / 20, 5.0)
@@ -984,6 +1027,7 @@ class Search:
             if w is None:
                 break
             queue.remove(w)
+            t_run = time.time()
             got = self.followed(w)
             if got is None:
                 self.stats["not_followed"] += 1
@@ -1026,12 +1070,14 @@ class Search:
             log(f"follow: {'w%04d' % w.id if w.id is not None else 'a run'}"
                 f"{' (%d on from a witness)' % w.depth if w.depth else ''}: "
                 f"{len(real)} decisions, {len(m.what)} input bytes; "
-                f"{len(goals)} to turn, {len(ak.times)} questions in "
-                f"{sum(ak.times):.1f} s"
+                f"{len(goals)} to turn, {len(ak.times)} questions, "
+                f"{time.time() - t_run:.1f} s in all"
                 + (", its time was up" if time.time() > stop else "") + "; "
                 f"{self.stats['runs'] - was['runs']} runs made, "
                 f"{self.stats['kept'] - was['kept']} kept, "
                 f"{len(self.new)} to go on from; {len(g.covered)} outcomes")
+            if w.depth:
+                self.stats["t_on"] += time.time() - t_run
             self.queue.extend(self.new)
             self.new = []
         left = self.open()
