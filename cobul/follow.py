@@ -939,6 +939,29 @@ def child_of(p, m, w, new):
             d = bytearray(solve.bytes_of(p, p.fields[fid], old))
         d[j] = b
         fs[key] = {"hex": bytes(d).hex()}
+    # The record a READ did not get (Follow.no_record) is in the record
+    # area if the status says there is a record, and only then.  A tape
+    # is taken as it is, whatever its status says: so the record is
+    # given, all of it, where the status is one now, and not where it
+    # is not.
+    for st, rec in getattr(m, "absent", {}).items():
+        r, fid, _ = m.what[rec]
+        if r >= len(w2.results):
+            continue
+        res = w2.results[r]
+        there = str(res.get("status", chr(new.get(st, m.conc[st]))))[:1] \
+            == "0"
+        fs = dict(res.get("fields", {}))
+        if there and f"#{fid}" not in fs:
+            n = sum(1 for q in m.what if q[0] == r and q[1] == fid)
+            fs[f"#{fid}"] = {"hex": bytes(
+                new.get(q, m.conc[q]) for q in range(rec, rec + n)).hex()}
+        elif not there:
+            fs.pop(f"#{fid}", None)
+        if fs:
+            res["fields"] = fs
+        else:
+            res.pop("fields", None)
     for name, changed in started.items():
         at = m.entry_at[name]
         n = sum(1 for q in m.what if q[0] < 0 and q[1] == name)
