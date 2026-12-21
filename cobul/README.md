@@ -1894,6 +1894,18 @@ two in turns from the same witnesses (`Direct.begin/turns/end`,
 takes 647. `--from found/witnesses.jsonl` starts any method from the
 witnesses of an earlier search.
 
+At its end the search says what the open outcomes wait for
+(`Search.waits`, in the log and in `report.txt` under "open outcomes").
+An outcome on a decision no run comes to waits for a way to it: the
+nearest way above it (`Static.above`) that no run has gone, on a
+decision that runs do come to. Many outcomes can wait behind one such
+way, so the list is short where the list of open outcomes is long. For
+each way it says what became of it: on how many followed runs it was,
+how often its condition read no input there (what it tests was set by
+the program), how often it was asked, without an answer, with an answer
+that was run before, and whether the runs of the answers took it, came
+to it and went as before, or did not come to it.
+
 `--follow N --from witnesses.jsonl` is the measurement it began
 as, with `exact` only: on the N witnesses that take most of what is
 asked for, whether the model made the run's decisions, the time, what

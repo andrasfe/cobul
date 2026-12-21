@@ -2791,6 +2791,9 @@ def report(g: Gen, path):
         loc = sum((d, o) in local for d in own for o in (True, False))
         mark = " " if p in g.paras_covered else "!"
         lines.append(f" {mark} {p:34s} {cov:3d} + {loc:2d} / {2 * len(own):3d}")
+    if getattr(g, "waits", None):
+        # (--method follow, all: what the open outcomes wait for)
+        lines += ["", *g.waits]
     lines += ["", "witnesses needed:"]
     for w in chosen:
         lines.append(f"  w{w.id:04d} {len(w.cov):4d} outcomes, "

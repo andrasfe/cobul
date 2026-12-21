@@ -157,6 +157,7 @@ class Follow(solve.Machine):
         self.goals = []         # (conditions before it, what to make true,
         #                          decision, way, place in the trail or None)
         self.merging = 0        # inside a decision both sides of which are run
+        self.wrong = set()      # decisions that went as the run, not the model
         self.merge = not os.environ.get("FOLLOW_NO_MERGE")
         self._simple = {}
         self.lim = {}           # input byte -> what it can be
@@ -409,6 +410,7 @@ class Follow(solve.Machine):
                 or self.real[k] != (n, not v):
             return False
         self.turned += 1
+        self.wrong.add(n)
         why = f"line {self.line}: a decision that went as the run, not as " \
             "the model"
         self.unknown[why] = self.unknown.get(why, 0) + 1
@@ -922,6 +924,8 @@ class Search:
         g.stats.setdefault("by_follow", 0)
         HIST.clear()
         self.passed = {}            # outcome -> runs it was not asked on
+        self.told = {}              # outcome -> what became of it (tell())
+        self.static = None          # direct.py's Static
         self.done = set()           # the tapes that were run
         self.paths = set()          # the paths gone on from without a gain
         self.every = {(d["id"], o) for d in self.p.decisions
@@ -931,6 +935,90 @@ class Search:
     def open(self):
         g = self.g
         return self.every - g.covered - g.impossible()
+
+    def tell(self, key, what, n=1):
+        """(counted for the outcome: see waits())"""
+        t = self.told.setdefault(key, {})
+        t[what] = t.get(what, 0) + n
+
+    def met(self, m, real, open_):
+        """The open outcomes whose decision the followed run came to:
+        was there something to ask?  Not where the condition read no
+        input in this run (what it tests was set by the program), where
+        the run went another way than the model, and where the model
+        was not: it left the run before."""
+        can = {(x[2], x[3]) for x in m.goals}
+        there = {n for n, _, _ in m.trail}
+        for n, v in set(real):
+            key = (n, not v)
+            if key not in open_ or (n, v) in open_ or not self.g.is_goal(n):
+                continue
+            self.tell(key, "on")
+            if key not in can:
+                self.tell(key, "wrong" if n in m.wrong else
+                          "fixed" if n in there else "left")
+
+    def waits(self, most=25):
+        """What the open outcomes wait for, as lines.
+
+        An outcome on a decision that no run comes to waits for a way
+        to it: the nearest way above it (Static.above: the arms around
+        it, the other side of what leaves its paragraph before it, the
+        arms around the places its paragraph is performed from) that no
+        run has gone, on a decision that runs do come to.  Many
+        outcomes may wait behind one such way, and what became of it
+        here says what the search lacks."""
+        g, sx = self.g, self.static
+        left = sorted(x for x in self.open() if g.is_goal(x[0]))
+        if not left or sx is None:
+            return []
+        come = {d for d, _ in g.covered}
+        behind, nothing, gone = {}, 0, 0
+        for d, o in left:
+            if d in come:
+                behind.setdefault((d, o), [0, 0])[0] += 1
+                continue
+            arms = [a for a in sx.above(d) if a[0] in come]
+            arm = next((a for a in arms if a not in g.covered), None)
+            if arm is not None:
+                behind.setdefault(arm, [0, 0])[1] += 1
+            elif arms:
+                gone += 1
+            else:
+                nothing += 1
+        out = [f"open outcomes      {len(left)} asked for: "
+               f"{sum(v[0] for v in behind.values())} on decisions that runs "
+               f"come to, {sum(v[1] for v in behind.values())} behind "
+               f"{sum(1 for v in behind.values() if v[1])} ways no run has "
+               f"gone, {gone} under ways that were all gone (not together), "
+               f"{nothing} with nothing above them come to"]
+        rows = sorted(behind.items(), key=lambda x: (-x[1][1], -x[1][0], x[0]))
+        for (d, o), (mine, more) in rows[:most]:
+            t = self.told.get((d, o), {})
+            said = [f"on {t['on']} runs followed"] if t.get("on") else \
+                ["on no run followed"]
+            for k, text in (("fixed", "{} times its condition read no input"),
+                            ("wrong", "{} times the run went another way "
+                                      "than the model"),
+                            ("left", "{} times the model was not there"),
+                            ("asked", "asked {} times"),
+                            ("none", "{} without an answer"),
+                            ("same", "{} with an answer that was run before"),
+                            ("ran", "{} answers run"),
+                            ("turned", "{} of them took it"),
+                            ("before", "{} came to it and went as before"),
+                            ("other", "{} did not come to it")):
+                if t.get(k):
+                    said.append(text.format(t[k]))
+            out.append(f"  decision {d} (line {self.line.get(d)}) "
+                       f"{'true' if o else 'false'}: "
+                       + (f"{more} behind it"
+                          + ("" if mine else ", itself not asked for") + "; "
+                          if more else "") + ", ".join(said))
+        if len(rows) > most:
+            out.append(f"  ... and {len(rows) - most} more, "
+                       f"{sum(v[1] for _, v in rows[most:])} behind them")
+        return out
 
     def followed(self, w):
         """(the machine after the run of w, w as its run was given it,
@@ -995,8 +1083,10 @@ class Search:
         g, p = self.g, self.p
         kids, taken = [], set()
         for (k, goal, n, want, ti), (r, new, loose) in answers:
+            self.tell((n, want), "asked")
             if r != "sat":
                 HIST[n, want] = HIST.get((n, want), 0) + 1
+                self.tell((n, want), "none")
                 continue
             self.stats["answers"] += 1
             w2 = child_of(p, m, f, new)
@@ -1004,6 +1094,8 @@ class Search:
             if key not in self.done:
                 self.done.add(key)
                 kids.append((w2, n, want, loose))
+            else:
+                self.tell((n, want), "same")
         t0 = time.time()
         digests = self.plays([k[0] for k in kids])
         self.stats["t_run"] += time.time() - t0
@@ -1012,6 +1104,9 @@ class Search:
         for (w2, n, want, loose), dg in zip(kids, digests):
             trail = [tuple(x) for x in dg.get("trail", ())]
             taken |= set(trail)
+            self.tell((n, want), "ran")
+            self.tell((n, want), "turned" if (n, want) in trail else
+                      "before" if (n, not want) in trail else "other")
             kept = None
             if dg.get("end") and g.shows_new(dg):
                 kept = g.consider(
@@ -1145,6 +1240,7 @@ class Search:
         dr = direct or Direct(g)
         dr.seconds = self.seconds
         self.plays = dr.plays
+        self.static = dr.static
         if source:
             rows = [json.loads(x) for x in open(source)]
             rows.sort(key=lambda r: -len(r.get("outcomes", ())))
@@ -1198,6 +1294,7 @@ class Search:
                 continue
             m, f, real = got
             was = dict(self.stats)
+            self.met(m, real, open_)
             self.longer(w, f, m)
             ak = Asker(m, z3)
             # (an outcome that had no answer on run after run is asked
@@ -1259,6 +1356,9 @@ class Search:
                     log(f"trace: open {n} {o} line {self.line.get(n)}: on "
                         f"{on.get(n, 0)} runs, no answer {HIST.get((n, o), 0)}"
                         f" times")
+        g.waits = self.waits()
+        for x in g.waits:
+            log("follow: " + x.strip())
         log(f"follow: {self.stats['followed']} runs followed "
             f"({self.stats['strayed']} not as the run went, "
             f"{self.stats['not_followed']} not followed), "
