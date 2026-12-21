@@ -539,8 +539,9 @@ class Follow(solve.Machine):
                 t.known = old
             return t
         except Unsupported as e:
-            if str(e) == solve.WRITE_OUTSIDE and isinstance(x, dict) \
-                    and x.get("op") in ("move", "arith", "compute", "assign"):
+            if str(e) in (solve.WRITE_OUTSIDE, "outside an item") \
+                    and isinstance(x, dict) and x.get("op") in (
+                        "move", "arith", "compute", "assign"):
                 # The compiled program writes there all the same (a
                 # subscript of 0, or past the table's end, is not
                 # looked at): storage that is no item of this one's.
@@ -551,6 +552,24 @@ class Follow(solve.Machine):
                 return s
             self.give_up(s, f"line {self.line}: {e}")
             return None
+
+    def operand(self, x, s):
+        """An operand at a place outside its item (a subscript before
+        the first element of a table, or past its last): the compiled
+        program reads what is there all the same, storage that is no
+        item of this one's, and goes on.  What it read is not known
+        here: it is taken as empty, the fault is noted, and the run is
+        followed on (its decisions are the run's: Follow.other)."""
+        try:
+            return super().operand(x, s)
+        except Unsupported as e:
+            if str(e) != "outside an item" or not isinstance(x, dict) \
+                    or "f" not in x:
+                raise
+            _, _, size, attr = self.place(x, s)
+            why = f"line {self.line}: a read outside an item"
+            self.unknown[why] = self.unknown.get(why, 0) + 1
+            return solve.Operand([0] * max(size, 0), attr, bool(x.get("all")))
 
     def move(self, src, dst, s):
         """A MOVE to a place outside its item (an element before the
@@ -1396,6 +1415,9 @@ class Search:
                 break
             best = got
             n *= 2
+        if how[1]:
+            best = self.as_before(w, base, j, rule, best, tried, took,
+                                  dark) or best
         best = (best[0], best[1], best[3])
         if best[0] is w:
             return w, dg
@@ -1414,6 +1436,60 @@ class Search:
         w2.flipset = self.flipped(w2)
         self.lit[key] = self.lit[w2.key()] = (w2, dg2)
         return w2, dg2
+
+    def as_before(self, w, base, j, rule, best, tried, took, dark):
+        """lengthened(): the records a rule gave, each holding what the
+        last record of the run with the same wanted item held.  A
+        program that looks for the record of the step it is at has
+        been given such records before its input ended, and what they
+        held besides the item it looked for is what such a record
+        holds: more likely than a record of zeros to take the run where
+        it went.  Kept if the run with them takes no less of what the
+        run took and has no more left after its input."""
+        g, p = self.g, self.p
+        f = p.files.get(base[j].get("_name"))
+        if f is None or f.get("area") is None or len(rule["fields"]) != 1:
+            return None
+        (name, spec), = rule["fields"].items()
+        if name[:1] != "#" or not isinstance(spec, dict):
+            return None
+        fld, key = p.fields[int(name[1:])], f"#{f['area']}"
+        lo = spec.get("at") or 0
+        n = spec.get("len") or fld["size"] - lo
+        at = fld["offset"] + lo
+        last = {}
+        for r in base[:j]:
+            v = (r.get("fields") or {}).get(key)
+            if r.get("_cmd") == base[j].get("_cmd") and isinstance(v, dict) \
+                    and str(r.get("status", "00"))[:1] == "0":
+                rec = bytes.fromhex(v["hex"])
+                if len(rec) >= at + n:
+                    last[rec[at:at + n]] = v
+        if not last:
+            return None
+        given, changed = [], 0
+        for i, r in enumerate(as_given(best[1])):
+            v = (r.get("fields") or {}).get(name)
+            if i >= j and r.get("_cmd") == base[j].get("_cmd") \
+                    and isinstance(v, dict):
+                had = last.get(bytes.fromhex(v["hex"])[lo:lo + n])
+                if had is not None:
+                    r = {**r, "fields": {key: had}}
+                    changed += 1
+            given.append(r)
+        if not changed:
+            return None
+        w3 = w.clone(origin=best[0].origin)
+        w3.results = given
+        dg3 = self.plays([w3])[0]
+        self.stats["runs"] += 1
+        if not dg3.get("end"):
+            return None
+        lost = len(took - set(dg3.get("cov", ())))
+        left = dark(dg3)[1]
+        if lost > best[2] or left > best[3]:
+            return None
+        return w3, dg3, lost, left
 
     def followed(self, w):
         """(the machine after the run of w, w as its run was given it,

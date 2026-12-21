@@ -51,4 +51,7 @@
            END-IF
            IF LETTER-HOLE = 0
               DISPLAY 'A LETTER WITH NO HOLE'
+           END-IF
+           IF HOLE-KIND(LETTER-HOLE) = 'R'
+              DISPLAY 'A REGISTERED LETTER WAS PUT IN'
            END-IF.

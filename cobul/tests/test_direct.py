@@ -902,15 +902,16 @@ def test_a_run_looking_for_the_record_of_each_step_is_given_those(
 
 def test_a_write_outside_a_table_is_followed(tmp_path_factory, capsys):
     """programs/PIGEONS.cbl puts what it reads into the element of a
-    table that the record names, without looking at the number first:
-    with 0 the compiled program writes before the first element, where
-    no item of its own is, and goes on.  So does the model: the run is
-    followed decision for decision, and what is tested after it can be
-    asked for."""
+    table that the record names, and looks at that element again,
+    without looking at the number first: with 0 the compiled program
+    writes before the first element, where no item of its own is, reads
+    there, and goes on.  So does the model (what it reads there it
+    takes as empty): the run is followed decision for decision, and
+    what is tested after it can be asked for."""
     pytest.importorskip("z3")
     out, summary = search(tmp_path_factory, "pigeons", own_program("PIGEONS"),
                           method="follow", seconds=30)
-    assert summary["outcomes_covered"] >= 10
+    assert summary["outcomes_covered"] >= 12
     assert summary["stats"]["real_mismatch"] == 0
     said = capsys.readouterr().out
     assert "(0 not as the run went" in said
