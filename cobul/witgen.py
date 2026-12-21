@@ -3349,5 +3349,29 @@ def main(argv=None) -> int:
     return 130 if interrupted else 0
 
 
+def profiled(n) -> int:
+    """COBUL_PROFILE=N: where the time of this process went, the N
+    functions with most of it (their own, and with what they call)"""
+    import cProfile
+    import io
+    import pstats
+    pr = cProfile.Profile()
+    pr.enable()
+    try:
+        return main()
+    finally:
+        pr.disable()
+        for order in ("tottime", "cumulative"):
+            out = io.StringIO()
+            pstats.Stats(pr, stream=out).strip_dirs().sort_stats(
+                order).print_stats(n)
+            lines = out.getvalue().splitlines()
+            at = next((i for i, x in enumerate(lines) if "ncalls" in x), 0)
+            print(f"profile, by {order}:")
+            print("\n".join(x[:120] for x in lines[at:] if x.strip()))
+
+
 if __name__ == "__main__":
+    if os.environ.get("COBUL_PROFILE", "").isdigit():
+        sys.exit(profiled(int(os.environ["COBUL_PROFILE"])))
     sys.exit(main())
