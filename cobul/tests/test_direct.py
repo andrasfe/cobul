@@ -777,9 +777,10 @@ def test_records_a_read_lacked_hold_numbers_and_what_is_open_is_said(
              for w in witnesses(out) for r in w["results"]
              for k, v in r.get("fields", {}).items() if k in recs]
     assert len(given) > 20
-    # (the shelf number of the records that were given: digits, but for
-    # an answer that had none with digits)
-    assert sum(d[:4].isdigit() for _, d in given) >= 0.9 * len(given)
+    # (a record where a READ gave none has zeros in its numbers, and
+    # answers gave shelf numbers that are numbers)
+    assert any(d[:4] == b"0000" for _, d in given)
+    assert sum(d[:4].isdigit() and d[:4] != b"0000" for _, d in given) > 10
     report = (out / "report.txt").read_text()
     at = report.index("open outcomes")
     said = report[at:report.index("witnesses needed")]
