@@ -122,7 +122,7 @@ A program with parameters gets a driver of its own, `WITRUN`.
 | `-I DIR` | | a directory of copybooks; repeat for more |
 | `--out DIR` | | where the witnesses and the report are written |
 | `--logs DIR` | `DIR/logs` of `--out` | where the logs are written (section 4) |
-| `--method NAME` | `paragraph` | how to search. `paragraph`: fuzz a paragraph, then find the inputs that give it those values (sections 8 and 11). `direct`: change the inputs of whole runs where a decision turned them away (entry records, results of READs, CALLs and commands), and show what no input can take (`direct.py`, `reach.py`; described in `README.md` of this directory). `both`: `direct` for up to four fifths of the time, then `paragraph` from the witnesses it found. `direct` is new: for where `paragraph` stops early. `follow`: each run that ended is gone through again with its inputs as unknowns, and for each decision on it the inputs that turn it there are worked out by Z3 and run (`follow.py`); from the run with nothing set, or with `--follow-from found/witnesses.jsonl` from the witnesses of an earlier search, which is its best use |
+| `--method NAME` | `paragraph` | how to search. `paragraph`: fuzz a paragraph, then find the inputs that give it those values (sections 8 and 11). `direct`: change the inputs of whole runs where a decision turned them away (entry records, results of READs, CALLs and commands), and show what no input can take (`direct.py`, `reach.py`; described in `README.md` of this directory). `both`: `direct` for up to four fifths of the time, then `paragraph` from the witnesses it found. `direct` is new: for where `paragraph` stops early. `follow`: each run that ended is gone through again with its inputs as unknowns, and for each decision on it the inputs that turn it there are worked out by Z3 and run (`follow.py`); from the run with nothing set, or with `--from found/witnesses.jsonl` from the witnesses of an earlier search. `all`: `direct` and `follow` in turns, each from all the witnesses there are; what one of them cannot do is what the other is for, and it takes most of the three (needs z3) |
 | `--max-events N` | 200000 | a run that reports more events than this is given up. A program that goes through a long chain of tests for every record it reads may need more |
 | `--run-seconds S` | 5 | a run that takes longer than this is given up |
 | `--unreachable` | off | with `--method paragraph`: ask `reach.py` afterwards which outcomes no input takes (`--method direct` always asks first) |
@@ -899,12 +899,22 @@ covers anyway gets slower. It is for file programs only (not for one that
 uses `ACCEPT`). The log's `steer_runs` and `steer_kept` say how many such
 runs were made and how many became witnesses.
 
-**4a. Go on from its witnesses with the solver** (needs z3):
+**4a. Both searches, or one after the other** (needs z3):
 
 ```
-cobul/witgen.py --method follow --follow-from found/witnesses.jsonl \
+cobul/witgen.py --method all --source PROG.cbl -I COPYBOOKS --out found
+cobul/witgen.py --method follow --from found/witnesses.jsonl \
     --source PROG.cbl -I COPYBOOKS --out found2 --seconds 600
 ```
+
+`--method all` runs the search of this section and the one that follows
+runs in turns, from the same witnesses. `--from` starts any method from
+the witnesses of an earlier search and keeps them: the second command
+goes on with the solver where the first search stopped, and
+`--method direct --from found2/witnesses.jsonl` would go on from that in
+its turn.
+
+About `--method follow`:
 
 The witnesses of the first search are run again and kept (so `found2`
 has everything `found` had), then each run is gone through with its

@@ -1869,7 +1869,7 @@ such decisions on it, those asked for (`--goal-lines`,
   fewer of them.
 
 It starts from the run with nothing set, or from the witnesses of an
-earlier search (`--follow-from found/witnesses.jsonl`): then it is the
+earlier search (`--from found/witnesses.jsonl`): then it is the
 second half of that search. What a run is started with (a program that
 is called with a record: the record, its length, the other items named
 for the start) is input as what it reads is. So is what a CALL or a
@@ -1885,10 +1885,16 @@ in the same time: four CardDemo batch programs under the harness 114,
 119, 101 and 96 of 124, 138, 124 and 100 own outcomes (`direct` 122,
 136, 122, 98); four of GENAPP's database programs, which were not
 looked at while this was made, 24 of 38, 14 of 14, 83 of 84 and 42 of 42
-(`direct` 34, 14, 79, 42). It is at its best as the second half of a
-search.
+(`direct` 34, 14, 79, 42). What it leaves on the harnessed programs
+needs several more records in a particular order, which `direct` finds;
+what `direct` leaves needs a value worked out. `--method all` runs the
+two in turns from the same witnesses (`Direct.begin/turns/end`,
+`Search.begin/turns/end`): the same eight programs, 60 seconds, 122,
+134, 122, 98 and 36, 14, 84, 42: 652 of 664 outcomes, where `direct`
+takes 647. `--from found/witnesses.jsonl` starts any method from the
+witnesses of an earlier search.
 
-`--follow N --follow-from witnesses.jsonl` is the measurement it began
+`--follow N --from witnesses.jsonl` is the measurement it began
 as, with `exact` only: on the N witnesses that take most of what is
 asked for, whether the model made the run's decisions, the time, what
 the decisions test, how many could be turned and how many answers did

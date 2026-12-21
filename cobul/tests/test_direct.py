@@ -665,6 +665,30 @@ def test_a_search_that_follows_runs_and_turns_their_decisions(
     assert all("made to go" in w["origin"] for w in witnesses(out)[1:])
 
 
+def test_the_two_searches_in_turns_and_one_after_the_other(tmp_path_factory):
+    """--method all: direct.py and follow.py in turns, each from all the
+    witnesses there are.  programs/AHEAD.cbl (a record looked at ahead
+    and held) and programs/LOOPS.cbl (one loop after another): every
+    outcome.  --from: a search goes on from the witnesses of another and
+    keeps them; follow.py alone leaves an outcome of LOOPS, and direct.py
+    from its witnesses takes it."""
+    pytest.importorskip("z3")
+    for name in ("AHEAD", "LOOPS"):
+        _, summary = search(tmp_path_factory, "all" + name,
+                            own_program(name), method="all", seconds=60)
+        assert summary["outcomes_covered"] == summary["outcomes_possible"]
+        assert summary["stats"]["real_mismatch"] == 0
+    first, one = search(tmp_path_factory, "first", own_program("LOOPS"),
+                        method="follow", seconds=30)
+    then, two = search(tmp_path_factory, "then", own_program("LOOPS"),
+                       seconds=60,
+                       more=["--from", str(first / "witnesses.jsonl")])
+    assert two["outcomes_covered"] == two["outcomes_possible"] == 30
+    assert two["stats"]["by_given"] == one["outcomes_covered"]
+    had = {w["origin"] for w in witnesses(first)}
+    assert had & {w["origin"] for w in witnesses(then)}
+
+
 def test_numbers_that_are_no_numbers_are_followed(tmp_path_factory, capsys):
     """programs/NONUMBER.cbl works with the fields of a record and
     compares them.  With records of bytes that are no digits the model

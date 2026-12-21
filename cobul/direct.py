@@ -1149,6 +1149,7 @@ class Direct:
         self.probed_seen = set()
         self.stuck_secs = 0.0       # time given to runs that do not end
         self.stuck_one = None       # (the time of one such run, its latest end)
+        self.failed = {}            # pursuits that took nothing (turns())
         self.pair_secs = 0.0        # time given to two inputs at once
         self.range_secs = 0.0       # time given to ranges (ranged)
         self.range_seen = {}        # (decision, way) -> times worked out
@@ -5858,6 +5859,13 @@ class Direct:
         self.stats["steer_copies"] = st.copies
 
     def run(self, seconds):
+        if self.begin(seconds):
+            self.turns()
+            self.end()
+
+    def begin(self, seconds):
+        """The first run, with nothing set.  Is there a run to go on
+        from?"""
         g = self.g
         g.deadline = g.t0 + seconds
         self.seconds = max(float(seconds), 1.0)
@@ -5886,15 +5894,23 @@ class Direct:
         if not g.witnesses:
             g.log(f"direct: the run with nothing set does not end "
                   f"({r.error or 'too many events'}), and no other is known")
-            return
+            return False
+        return True
+
+    def turns(self):
+        """The search, until g.deadline or until nothing is left to do.
+        (It may be called again, with a later deadline: what it tried
+        is kept, and witnesses another search found since are gone on
+        from as its own.)"""
+        g = self.g
         # In turns: the list for a while (first what opens most), then
         # pursuits for a while (the nearest, and of those what opens
         # most).  A program may have thousands of decisions that are
         # each turned by one value (a routine that sets items by name:
         # a WHEN for each) and get on only by pursuits: neither waits
         # for the other to be done.
-        failed = {}
-        turn = max(10.0, min(120.0, seconds / 25))
+        failed = self.failed
+        turn = max(10.0, min(120.0, self.seconds / 25))
         idle = 0
         while time.time() < g.deadline and self.open_targets():
             before = len(g.covered)
@@ -5916,6 +5932,10 @@ class Direct:
             idle += 1
             if idle >= 2 and not self.heap and not self.pending:
                 break
+
+    def end(self):
+        """What the search has to say when it is over"""
+        g = self.g
         wrong = sorted(set(g.unreachable or ()) & g.covered)
         if wrong:
             g.log(f"unreachable: WRONG, so nothing of it is believed: taken "

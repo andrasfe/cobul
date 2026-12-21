@@ -1435,6 +1435,22 @@ class Gen:
             shown.unlink(missing_ok=True)
         return p.returncode, events
 
+    def given(self, source):
+        """The witnesses of an earlier search are run and kept (--from):
+        this one goes on from them."""
+        rows = [json.loads(x) for x in open(source)]
+        rows.sort(key=lambda r: -len(r.get("outcomes", ())))
+        wits = [Witness(r.get("entry"), r.get("results"),
+                        r.get("origin", ""), r.get("rules")) for r in rows]
+        self.stats.setdefault("by_given", 0)
+        for i in range(0, len(wits), 64):
+            part = wits[i:i + 64]
+            for w, dg in zip(part, self.plays(part)):
+                if dg.get("end"):
+                    self.consider(w, dg, w.origin or "given", how="given")
+        self.log(f"{len(rows)} witnesses given, {len(self.witnesses)} kept: "
+                 f"{len(self.covered)} outcomes")
+
     goals = None                # see goals_of(): None is every decision
 
     def is_goal(self, dec):
@@ -3133,9 +3149,13 @@ def main(argv=None) -> int:
                     "their inputs known and unknown at once; ask Z3 to "
                     "turn each decision with those before it kept, and "
                     "run the answers (follow.py).  Needs z3")
-    ap.add_argument("--follow-from", metavar="WITNESSES.jsonl",
-                    help="the witnesses for --follow, or those --method follow "
-                    "starts from")
+    ap.add_argument("--follow-from", "--from", dest="follow_from",
+                    metavar="WITNESSES.jsonl",
+                    help="the witnesses of an earlier search (its "
+                    "witnesses.jsonl): a search starts from them and keeps "
+                    "them, whatever its method, so that one method goes "
+                    "on where another stopped; --follow takes its runs "
+                    "from them")
     ap.add_argument("--goal-lines", metavar="LINES",
                     help="the lines of the source whose decisions count "
                     "and are aimed at: 120-3400,3900-4100 or @FILE with "
@@ -3146,7 +3166,7 @@ def main(argv=None) -> int:
                     help="the decisions of paragraphs whose name matches "
                     "do not count and are not aimed at")
     ap.add_argument("--method", choices=("paragraph", "direct", "both",
-                                         "follow"),
+                                         "follow", "all"),
                     default="paragraph",
                     help="how to search: paragraph (fuzz a paragraph, then "
                     "find the inputs that give it those values), direct "
@@ -3157,7 +3177,9 @@ def main(argv=None) -> int:
                     "through again with its inputs as unknowns, and for "
                     "each decision on it the inputs that turn it there "
                     "are worked out and run; follow.py.  Starts from the "
-                    "witnesses of --follow-from when given.  Needs z3)")
+                    "witnesses of --from when given.  Needs z3), or all "
+                    "(direct and follow in turns, each from all the "
+                    "witnesses there are)")
     ap.add_argument("--ends", action="append", default=[], metavar="NAME",
                     help="a program whose CALL does not return, like an "
                     "abend routine (may be repeated; CEE3ABD and ILBOABN0 "
@@ -3253,6 +3275,8 @@ def main(argv=None) -> int:
         return 0
     try:
         try:
+            if a.follow_from and a.method != "follow":
+                g.given(a.follow_from)
             if a.method in ("direct", "both"):
                 from direct import Direct
                 g.find_unreachable(a.seconds)
@@ -3271,6 +3295,26 @@ def main(argv=None) -> int:
                 import follow
                 g.find_unreachable(a.seconds)
                 follow.Search(g).run(a.seconds, a.follow_from)
+            elif a.method == "all":
+                import follow
+                from direct import Direct
+                g.find_unreachable(a.seconds)
+                d, s = Direct(g), follow.Search(g)
+                if d.begin(a.seconds) and s.begin(a.seconds, None, d):
+                    # in turns, each from all the witnesses there are:
+                    # what one of them cannot do is what the other is for
+                    end, idle = g.t0 + a.seconds, 0
+                    turn = max(a.seconds / 8, 20.0)
+                    while time.time() < end and idle < 2:
+                        had = len(g.covered)
+                        g.deadline = min(end, time.time() + turn)
+                        d.turns()
+                        g.deadline = min(end, time.time() + turn)
+                        s.turns(g.deadline)
+                        idle = 0 if len(g.covered) > had else idle + 1
+                    g.deadline = end
+                    d.end()
+                    s.end()
             else:
                 g.run(a.seconds)
                 if a.unreachable:

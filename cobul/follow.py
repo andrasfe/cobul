@@ -1093,21 +1093,31 @@ class Search:
         return best
 
     def run(self, seconds, source=None):
+        if self.begin(seconds, source):
+            self.turns(self.g.t0 + seconds)
+            self.end()
+
+    def begin(self, seconds, source=None, direct=None):
+        """The storage the program starts with, the witnesses to go on
+        from (those of `source`, and the run with nothing set when
+        there is none).  direct: the search of direct.py that makes the
+        runs, when there is one at work already.  Is there a run to go
+        on from?"""
         import json
         from direct import Direct
         from witgen import Witness
         g, p, log = self.g, self.p, self.g.log
-        z3 = the_solver()
-        until = g.t0 + seconds
-        g.deadline = until
+        self.z3 = the_solver()
+        self.seconds = max(float(seconds), 1.0)
+        g.deadline = g.t0 + seconds
         self.start = start_storage(g, p)
         if self.start is None:
             log("follow: the program does not start")
-            return
+            return False
         # (runs are made as direct.py makes them: one that does not end
         # is given what ends the loop it is in)
-        dr = Direct(g)
-        dr.seconds = max(float(seconds), 1.0)
+        dr = direct or Direct(g)
+        dr.seconds = self.seconds
         self.plays = dr.plays
         if source:
             rows = [json.loads(x) for x in open(source)]
@@ -1130,12 +1140,23 @@ class Search:
         if not g.witnesses:
             log("follow: the run with nothing set does not end, and no "
                 "other is known")
-            return
-        queue = self.queue = list(g.witnesses)
-        self.new, self.began = [], time.time()
-        for w in queue:
-            w.flipset, w.depth = self.flipped(w), 0
-        share = max(seconds / 20, 5.0)
+            return False
+        self.queue, self.new, self.began = [], [], time.time()
+        self.queued = 0             # witnesses of g that are in the queue
+        return True
+
+    def turns(self, until):
+        """The search, until then or until no run is left to follow.
+        (It may be called again: the witnesses another search found
+        since are followed as its own.)"""
+        g, p, log, z3 = self.g, self.p, self.g.log, self.z3
+        queue = self.queue
+        for w in g.witnesses[self.queued:]:
+            if not hasattr(w, "flipset"):
+                w.flipset, w.depth = self.flipped(w), 0
+                queue.append(w)
+        self.queued = len(g.witnesses)
+        share = max(self.seconds / 20, 5.0)
         while time.time() < until:
             open_ = self.open()
             if not any(g.is_goal(d) for d, _ in open_):
@@ -1197,6 +1218,10 @@ class Search:
                 self.stats["t_on"] += time.time() - t_run
             self.queue.extend(self.new)
             self.new = []
+            self.queued = len(g.witnesses)
+
+    def end(self):
+        g, log = self.g, self.g.log
         left = self.open()
         if os.environ.get("FOLLOW_TRACE"):
             on = {}
