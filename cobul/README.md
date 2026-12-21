@@ -1894,6 +1894,22 @@ two in turns from the same witnesses (`Direct.begin/turns/end`,
 takes 647. `--from found/witnesses.jsonl` starts any method from the
 witnesses of an earlier search.
 
+A decision may test what the program set, not what it read: a mark
+moved to under an earlier decision, a code moved in before a routine is
+performed, a count. On a run that comes to it nothing can be asked of
+it, since no input is in its condition there. `Search.written` asks the
+earlier decisions instead: those right under an arm of which what it
+tests is written, by a statement there or in what is performed from
+there (`Static.set_under`), that depend on an input and are before it on
+the run, the nearest first, with the path up to them kept, whether or
+not some run went their other way already. The run of such an answer
+that takes the outcome is a witness; one that comes to the decision and
+goes as before is gone on from. `tests/programs/SETEARLY.cbl` (three
+marks set from the first record and tested where a later record gives
+cause): 23 of 26 outcomes without this, 26 with it. The harnessed
+CardDemo programs, `--method follow` alone, 60 seconds: `CBTRN03C` 101
+of 124 own outcomes before and 119 after.
+
 At its end the search says what the open outcomes wait for
 (`Search.waits`, in the log and in `report.txt` under "open outcomes").
 An outcome on a decision no run comes to waits for a way to it: the
@@ -1902,7 +1918,8 @@ decision that runs do come to. Many outcomes can wait behind one such
 way, so the list is short where the list of open outcomes is long. For
 each way it says what became of it: on how many followed runs it was,
 how often its condition read no input there (what it tests was set by
-the program), how often it was asked, without an answer, with an answer
+the program) and what sets it was asked instead, how often it was asked
+itself, without an answer, with an answer
 that was run before, and whether the runs of the answers took it, came
 to it and went as before, or did not come to it.
 

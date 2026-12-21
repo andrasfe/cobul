@@ -786,3 +786,22 @@ def test_records_a_read_lacked_hold_numbers_and_what_is_open_is_said(
     if summary["outcomes_covered"] == 25:
         assert "1 asked for: 1 on decisions that runs come to" in said
         assert "its condition read no input" in said
+
+
+def test_what_a_decision_tests_was_set_under_an_earlier_one(
+        tmp_path_factory):
+    """programs/SETEARLY.cbl sets three marks from its first record
+    and tests each of them much later, where a later record gives
+    cause.  On a run that comes to such a test nothing can be asked of
+    it: what it tests reads no input there, the program set it.  It was
+    set under an earlier decision, and that one is asked to go the
+    other way on the same run (Search.written), whether or not some
+    other run went that way: the run of the answer comes to the test
+    with the mark set."""
+    pytest.importorskip("z3")
+    out, summary = search(tmp_path_factory, "setearly",
+                          own_program("SETEARLY"), method="follow",
+                          seconds=30)
+    assert summary["outcomes_covered"] == summary["outcomes_possible"] == 26
+    assert summary["stats"]["real_mismatch"] == 0
+    assert sum("tests is set" in w["origin"] for w in witnesses(out)) >= 3

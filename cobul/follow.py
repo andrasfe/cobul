@@ -685,6 +685,11 @@ PURSUE = 4          # ... and of the runs made from one run
 # times both sides of one statement are run and joined in a run; after
 # that it is gone through as the run went
 MERGES = int(os.environ.get("FOLLOW_MERGES", 32))
+# decisions that say what an outcome's decision tests, asked for it on
+# a run where that read no input (Search.written), and of all outcomes
+WRITERS = 3
+WRITTEN = 16
+UNENDED = 64        # runs that did not end, made again when nothing is left
 BATCH = 32          # answers of one run that are run at a time
 ONE = 10.0          # seconds one run is followed for, at least
 
@@ -1030,6 +1035,10 @@ class Search:
         g.stats.setdefault("by_follow", 0)
         HIST.clear()
         self.passed = {}            # outcome -> runs it was not asked on
+        self.unended = []           # runs of answers that did not end:
+        #                             (witness, decision, way, run it is from)
+        self.unset = {}             # outcome -> runs on which what sets what
+        #                             it tests was asked, and gave nothing
         self.told = {}              # outcome -> what became of it (tell())
         self.static = None          # direct.py's Static
         self.done = set()           # the tapes that were run
@@ -1057,7 +1066,7 @@ class Search:
         there = {n for n, _, _ in m.trail}
         for n, v in set(real):
             key = (n, not v)
-            if key not in open_ or (n, v) in open_ or not self.g.is_goal(n):
+            if key not in open_ or (n, v) in open_:
                 continue
             self.tell(key, "on")
             if key not in can:
@@ -1107,6 +1116,9 @@ class Search:
                             ("wrong", "{} times the run went another way "
                                       "than the model"),
                             ("left", "{} times the model was not there"),
+                            ("set", "what sets it asked {} times"),
+                            ("set_ran", "{} such answers run"),
+                            ("set_took", "{} of them took it"),
                             ("asked", "asked {} times"),
                             ("none", "{} without an answer"),
                             ("same", "{} with an answer that was run before"),
@@ -1224,6 +1236,8 @@ class Search:
         """(ask(): what the runs of these answers showed)"""
         g = self.g
         for (w2, n, want, loose), dg in zip(kids, digests):
+            if not dg.get("end") and len(self.unended) < UNENDED:
+                self.unended.append((w2, n, want, w.id))
             trail = [tuple(x) for x in dg.get("trail", ())]
             taken |= set(trail)
             self.tell((n, want), "ran")
@@ -1258,6 +1272,154 @@ class Search:
             w2.flipset = self.flipped(w2)
             self.new.append(w2)
         return more
+
+    def written(self, w, f, m, real, open_, until):
+        """The outcomes this run came to and had nothing to ask for:
+        what the decision tests read no input on the run, the program
+        had set it.  It is set under other decisions (Static.set_under:
+        a flag moved to, a code moved in before a routine is performed,
+        a count added to), and which way those went said what it was.
+        The ones that depend on an input and are before the outcome's
+        decision on this run are asked to go the other way, the nearest
+        first, with the path up to them kept: whether or not both their
+        ways were gone by some run.
+
+        A run of such an answer that takes the outcome is a witness.
+        One that comes to the decision and goes as before is gone on
+        from, as the runs of other answers are: what is tested may be
+        a step nearer (a count), or depend on an input now."""
+        g, p, sx = self.g, self.p, self.static
+        if sx is None:
+            return
+        can = {(x[2], x[3]) for x in m.goals}
+        at, by = {}, {}
+        for i, x in enumerate(real):
+            at.setdefault(x, i)
+        for x in m.goals:
+            if x[4] is not None:
+                by.setdefault(x[2], []).append(x)
+        dull = [(n, not v) for n, v in at
+                if (n, not v) in open_ and (n, not v) not in at
+                and (n, not v) not in can]
+        dull.sort(key=lambda k: (not g.is_goal(k[0]),
+                                 self.told.get(k, {}).get("set", 0), k))
+        ak, kids, done = Asker(m, self.z3, 0.5), [], set()
+        tried = []
+        for key in dull:
+            if time.time() > until or len(ak.times) >= WRITTEN:
+                break
+            # (one that it gave nothing for on run after run: on fewer
+            # and fewer of them, as the outcomes without an answer)
+            n = self.unset.get(key, 0)
+            c = self.passed["set", key] = self.passed.get(("set", key), 0) + 1
+            if n >= STALE and c % (1 << min(n // STALE, 6)):
+                continue
+            self.passed["set", key] = 0
+            tried.append(key)
+            t = at[key[0], not key[1]]
+            cands = sorted((x for d in sx.set_under(key[0])
+                            for x in by.get(d, ()) if x[4] < t),
+                           key=lambda x: -x[4])
+            asked = set()
+            for x in cands:
+                if len(asked) >= WRITERS or len(ak.times) >= WRITTEN:
+                    break
+                if (x[2], x[3]) in asked:
+                    continue
+                asked.add((x[2], x[3]))
+                self.tell(key, "set")
+                if (x[0], x[2], x[3]) in done:
+                    continue        # (asked for another outcome)
+                done.add((x[0], x[2], x[3]))
+                r, new, _ = ak.exact(x[0], x[1])
+                if r != "sat" or not new:
+                    continue
+                w2 = child_of(p, m, f, new)
+                if w2.key() not in self.done:
+                    self.done.add(w2.key())
+                    kids.append((w2, key, x))
+        self.stats["asked"] += len(ak.times)
+        self.stats["t_ask"] += sum(ak.times)
+        more, gave = 0, set()
+        for i in range(0, len(kids), BATCH):
+            if time.time() > until:
+                for k in kids[i:]:
+                    self.done.discard(k[0].key())
+                break
+            t0 = time.time()
+            part = kids[i:i + BATCH]
+            digests = self.plays([k[0] for k in part])
+            self.stats["t_run"] += time.time() - t0
+            self.stats["runs"] += len(part)
+            for (w2, key, x), dg in zip(part, digests):
+                if not dg.get("end"):
+                    if len(self.unended) < UNENDED:
+                        self.unended.append((w2, x[2], x[3], w.id))
+                    continue
+                trail = [tuple(y) for y in dg.get("trail", ())]
+                self.tell(key, "set_ran")
+                if key in trail:
+                    self.tell(key, "set_took")
+                if g.shows_new(dg):
+                    if g.consider(
+                            w2, dg, f"decision {x[2]} (line "
+                            f"{self.line.get(x[2])}) made to go "
+                            f"{'true' if x[3] else 'false'} in the run of "
+                            f"w{w.id or 0:04d}: under it what decision "
+                            f"{key[0]} (line {self.line.get(key[0])}) tests "
+                            f"is set", how="follow") is None:
+                        continue
+                    self.stats["kept"] += 1
+                    w2.depth = 0
+                    gave.add(key)
+                elif (key[0], not key[1]) in trail and w.depth < DEPTH \
+                        and more < PURSUE and (x[2], x[3]) in trail \
+                        and len(dg["externals"]) <= GROWN * len(f.results) \
+                        + 16 and hash(tuple(trail)) not in self.paths:
+                    self.paths.add(hash(tuple(trail)))
+                    self.stats["pursued"] += 1
+                    more += 1
+                    w2.trail, w2.depth = trail, w.depth + 1
+                    gave.add(key)   # (a step: it is gone on from)
+                else:
+                    continue
+                w2.flipset = self.flipped(w2)
+                self.new.append(w2)
+        for key in tried:
+            if key not in gave:
+                self.unset[key] = self.unset.get(key, 0) + 1
+
+    def retried(self, until):
+        """(turns(): the runs that did not end, once more.  Is there a
+        run to follow now?)"""
+        g = self.g
+        rows, self.unended = self.unended, []
+        was = g.deadline
+        g.deadline = until
+        try:
+            for w2, n, want, wid in rows:
+                if time.time() > until - 1:
+                    break
+                t0 = time.time()
+                dg = self.again_for([w2])[0]
+                self.stats["t_run"] += time.time() - t0
+                self.stats["runs"] += 1
+                if dg.get("end") and g.shows_new(dg) and g.consider(
+                        w2, dg, f"decision {n} (line {self.line.get(n)}) "
+                        f"made to go {'true' if want else 'false'} in the "
+                        f"run of w{wid or 0:04d}", how="follow") is not None:
+                    self.stats["kept"] += 1
+                    w2.depth = 0
+                    w2.flipset = self.flipped(w2)
+                    self.new.append(w2)
+        finally:
+            g.deadline = was
+        if not self.new:
+            return False
+        self.queue.extend(self.new)
+        self.new = []
+        self.queued = len(g.witnesses)
+        return True
 
     def longer(self, w, f, m):
         """The runs of w with a record where a READ gave none (the file
@@ -1364,6 +1526,7 @@ class Search:
         dr = direct or Direct(g)
         dr.seconds = self.seconds
         self.plays = dr.plays
+        self.again_for = dr.again_for
         self.static = dr.static
         if source:
             rows = [json.loads(x) for x in open(source)]
@@ -1409,6 +1572,13 @@ class Search:
                 break
             w = self.pick(queue, open_)
             if w is None:
+                # Nothing is left to follow.  A run of an answer that
+                # did not end was let go of for its time (a loop that
+                # waits for an input to say there is no more, ended by
+                # what direct.py gives it): with the time that is left
+                # it is made once more.
+                if self.unended and self.retried(until):
+                    continue
                 break
             queue.remove(w)
             t_run = time.time()
@@ -1452,6 +1622,7 @@ class Search:
             self.ask(w, f, m, exact, until)
             self.stats["asked"] += len(ak.times)
             self.stats["t_ask"] += sum(ak.times)
+            self.written(w, f, m, real, self.open(), until)
             log(f"follow: {'w%04d' % w.id if w.id is not None else 'a run'}"
                 f"{' (%d on from a witness)' % w.depth if w.depth else ''}: "
                 f"{len(real)} decisions, {len(m.what)} input bytes; "

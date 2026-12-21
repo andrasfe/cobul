@@ -157,6 +157,7 @@ class Static:
         self.leaves = {}        # label -> [(place, arm with a GO TO or an end)]
         self._n = 0
         self._writers, self._by_root, self._copied = {}, None, None
+        self._set_under, self._lab_by_root = {}, None
         self._touch = {}
         self._under, self._weight, self._rweight = None, {}, {}
         self.cond = {}          # decision -> its condition, as the code has it
@@ -905,6 +906,60 @@ class Static:
             got = self._writers[d] = first + then
         return got
 
+    def set_under(self, d):
+        """The decisions right under an arm of which something a
+        decision tests is written: by a statement there, or in what is
+        performed from there (writers(): the arms, by a statement
+        there).  Which way such a decision goes says what the decision
+        tests later."""
+        got = self._set_under.get(d)
+        if got is None:
+            got = {a[0] for a in self.writers(d)}
+            ranges = [r for r in (self.ranges({"f": fid})
+                                  for fid in self.fields_of.get(d, ())) if r]
+            if self._lab_by_root is None:
+                # label -> its place; root -> (from, to, label that
+                # writes it); label -> the labels that perform it
+                self._lab_at = {lab: i for i, lab in enumerate(self.order)}
+                self._lab_by_root, self._performers = {}, {}
+                for lab, wrote in self.label_w.items():
+                    for root, lo, hi in wrote:
+                        self._lab_by_root.setdefault(root, []).append(
+                            (lo, hi, lab))
+                for lab, rngs in self.label_p.items():
+                    for frm, thru in rngs:
+                        i, j = self._lab_at.get(frm), self._lab_at.get(thru)
+                        if i is not None and j is not None:
+                            for inner in self.order[i:j + 1]:
+                                self._performers.setdefault(
+                                    inner, set()).add(lab)
+            # the paragraphs that write it, and those that perform them
+            labs = set()
+            for root, lo, hi in ranges:
+                for lo2, hi2, lab in self._lab_by_root.get(root, ()):
+                    if lo < hi2 and lo2 < hi:
+                        labs.add(lab)
+            todo = list(labs)
+            while todo:
+                for up in self._performers.get(todo.pop(), ()):
+                    if up not in labs:
+                        labs.add(up)
+                        todo.append(up)
+            at = sorted(self._lab_at[x] for x in labs if x in self._lab_at)
+            for arm, rngs in self.own_p.items():
+                if arm[0] == d or arm[0] in got:
+                    continue
+                for frm, thru in rngs:
+                    i, j = self._lab_at.get(frm), self._lab_at.get(thru)
+                    if i is None or j is None:
+                        continue
+                    k = bisect.bisect_left(at, i)
+                    if k < len(at) and at[k] <= j:
+                        got.add(arm[0])
+                        break
+            self._set_under[d] = got
+        return got
+
     def within(self, d, arm):
         """Is a decision somewhere under an arm (in its paragraph)?"""
         a, n = self.parent.get(d), 0
@@ -1148,6 +1203,7 @@ class Direct:
                          if x.get("probe") is not None}
         self.probed_seen = set()
         self.stuck_secs = 0.0       # time given to runs that do not end
+        self.once_more = False      # such a run is made once more (again_for)
         self.stuck_one = None       # (the time of one such run, its latest end)
         self.failed = {}            # pursuits that took nothing (turns())
         self.pair_secs = 0.0        # time given to two inputs at once
@@ -2223,6 +2279,9 @@ class Direct:
             # (while a later end is being gone on with, more of the
             # time: that is one piece of work, done in parts)
             share = (CARRY_SHARE if self.carry else STUCK_SHARE) * self.seconds
+            if self.once_more:
+                # (nothing else is left to do: see again_for())
+                share = float("inf")
             if unstick and not dg.get("end") and self.unstuck < UNSTICK \
                     and time.time() < g.deadline \
                     and self.stuck_secs < share:
@@ -2235,7 +2294,8 @@ class Direct:
                 # more: see later())
                 self.stuck_most = min(
                     g.deadline, left, t0 + max(STUCK_NEW * self.seconds, 8.0))
-                one = max(STUCK_ONE * self.seconds, 2.0)
+                one = max(STUCK_ONE * self.seconds, 2.0) * (
+                    4 if self.once_more else 1)
                 was, g.deadline = g.deadline, min(g.deadline, t0 + one, left)
                 # (its time is for the changes that are tried: the run is
                 # first made again as far as it gets, which may take as
@@ -2251,12 +2311,34 @@ class Direct:
                     w.rules = list(got[0].rules)
         return digests
 
+    def again_for(self, wits):
+        """plays(), for runs that did not end and were let go of for
+        their time, when nothing else is left to do: what was looked at
+        and not ended is forgotten, and they have the time that is
+        left, not a share of it."""
+        # (also of the runs that were made from them, one loop on)
+        for k in [k for k, v in self.stuck_seen.items() if v is None]:
+            del self.stuck_seen[k]
+        self.once_more = True
+        try:
+            return self.plays(wits)
+        finally:
+            self.once_more = False
+
     def replayed(self, depth):
         """The run that does not end was made again as far as it gets:
-        its time (plays()) is for what is tried from here on"""
-        if not depth and self.stuck_one:
+        its time (plays()) is for what is tried from here on.  That is
+        the time for one loop: a run that was got out of a loop and
+        does not end in the next (depth) has it again, as long as there
+        is time for such runs at all.  How many loops a program has one
+        after another says nothing about how long each takes to end."""
+        if self.stuck_one:
             one, most = self.stuck_one
-            self.g.deadline = min(most, time.time() + one)
+            end = time.time() + one
+            if depth:               # (more, never less: a later end
+                #                     may have been given longer)
+                end = max(end, self.g.deadline)
+            self.g.deadline = min(most, end)
 
     def unstick(self, w, dg, depth=0, r=None, gain=None, ended=(), floor=0,
                 put=False, again=False):
