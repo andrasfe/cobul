@@ -102,6 +102,11 @@ def node_value(n, g):
     raise ValueError(op)
 
 
+class Departed(Exception):
+    """The model is at a decision the run did not make there: from here
+    on it is not this run that is followed"""
+
+
 class Concrete(State):
     """The storage of a followed run with every byte as the run has it.
     A statement done on it is done as the runtime does it (solve.py
@@ -346,6 +351,7 @@ class Follow(solve.Machine):
             reached = bool(self.ev(s.guard))
             v = bool(self.ev(c))
             if ok and reached:
+                self.along(n)
                 v = v != self.other(n, v)
                 self.trail.append((n, c, v))
             if ok:
@@ -365,6 +371,7 @@ class Follow(solve.Machine):
             return s.fork(yes), s.fork(no)
         v = bool(self.ev(c))
         if ok:
+            self.along(n)
             if self.other(n, v):
                 # (nothing is asked of a condition the model has wrong)
                 self.trail.append((n, c, not v))
@@ -375,6 +382,22 @@ class Follow(solve.Machine):
                                    not v, len(self.trail) - 1))
         self.must(c, v, n)
         return (s, None) if v else (None, s)
+
+    def settle(self, s):
+        """(Nothing to do: the path of a followed run has no choices
+        open.  solve.py's goes through all of storage at every round of
+        a loop.)"""
+
+    def along(self, n):
+        """The next decision of the model: is it the run's next?  Where
+        it is not, the model has left the run (it reads a statement
+        another way, or has no reading of one), and what it would do
+        from here on is not what the run did: it might go round a loop
+        the run left long ago.  The following ends there."""
+        k = len(self.trail)
+        if self.real is not None and (
+                k >= len(self.real) or self.real[k][0] != n):
+            raise Departed
 
     def other(self, n, v):
         """Did the run itself go the other way at this decision?  The
@@ -472,6 +495,7 @@ class Follow(solve.Machine):
         exc = T.eq(st[0], here) if here else False
         if x.get("id", -1) >= 0:
             v = bool(self.ev(exc))
+            self.along(x["id"])
             self.trail.append((x["id"], exc, v))
             if not known(exc):
                 self.goals.append((len(self.pc), T.inv(exc) if v else exc,
@@ -939,6 +963,8 @@ class Search:
             return None
         try:
             solve.deep(m.run)
+        except Departed:
+            pass
         except Exception as e:      # noqa: BLE001
             g.log(f"follow: w{w.id or 0:04d} not followed to its end: "
                   f"{type(e).__name__}: {e}")
@@ -1290,6 +1316,8 @@ def run(g, count, source, seconds, log=print):
                    real=None if os.environ.get("FOLLOW_ALONE") else real)
         try:
             solve.deep(m.run)
+            err = None
+        except Departed:
             err = None
         except Exception as e:      # noqa: BLE001
             err = f"{type(e).__name__}: {e}"
