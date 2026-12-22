@@ -856,7 +856,8 @@ AHEAD = 24              # decisions of the run looked ahead among, for the
 #                         one the model has come to (Relight)
 NEAR = 3                # ... first
 WINDOW = 4              # records that do not exist whose bytes can still be
-#                         asked for; the ones before them are what they are
+#                         asked for, at least (at most twice as many); the
+#                         ones before them are what they are
 LIT = 20000             # questions, for a run given input to its end
 LOST = 40               # ... of its own decisions not had, in a row: its end
 
@@ -906,6 +907,7 @@ class Relight(Unroll):
         #                             writes what it tests, its own place)]
         self.starts = []            # (first status byte, conditions so far) of
         #                             each record that does not exist
+        self.begun = 0              # ... the first the solver knows of
         super().__init__(*a, **k)
         self.aim()
 
@@ -923,7 +925,10 @@ class Relight(Unroll):
         got = super().no_record(m, s, file, k)
         if got is not None:
             self.starts.append((m.status[0].a[0], len(self.pc)))
-            if len(self.starts) > WINDOW:
+            if len(self.starts) - self.begun >= 2 * WINDOW:
+                # (not at every record: the solver is told again what
+                # the path says of the records it is left with)
+                self.begun = len(self.starts) - WINDOW
                 first, pc = self.starts[-WINDOW]
                 if first > self.free0:
                     # what was given before it is what it is from here on
