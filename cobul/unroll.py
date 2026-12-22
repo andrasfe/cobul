@@ -992,6 +992,8 @@ class Relight(Unroll):
         #                             not go the way it was to -> times
         self.writers = {}           # ... -> [(the place of an arm that
         #                             writes what it tests, its own place)]
+        self.balk_at = {}           # ... -> the records given when it last
+        #                             did not
         self.enders = {}            # ... -> the places of the READs' "no
         #                             record" that write what it tests
         self.at_loop = None         # (the decision of a loop that was not
@@ -1221,6 +1223,11 @@ class Relight(Unroll):
                 self.balked.pop(n, None)
                 return
             if keep is False:
+                # (a round in which no record was read is not one that
+                # a record could have ended: a loop that counts)
+                if self.balk_at.get(n) == len(self.phantoms):
+                    return
+                self.balk_at[n] = len(self.phantoms)
                 self.balked[n] = self.balked.get(n, 0) + 1
                 if self.balked[n] > AGAIN:
                     self.why = f"a loop is not left at decision {n}"
@@ -1279,6 +1286,14 @@ class Relight(Unroll):
             self.balked.pop(n, None)
         self.choices.append((k, n, went, v, not keep,
                              do if went == v else dv))
+
+    def perform(self, x, s, jumps):
+        if x.get("perform") == "until":
+            # (a loop gone into anew is not one that was not left)
+            for v in x.get("varying") or ():
+                self.balked.pop(v.get("id"), None)
+                self.balk_at.pop(v.get("id"), None)
+        return super().perform(x, s, jumps)
 
     def note(self, how, n):
         """(counted for the log: what did not go as it was to, where)"""

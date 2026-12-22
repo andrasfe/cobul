@@ -486,6 +486,16 @@ class Follow(solve.Machine):
         self.must(c, v, n)
         return (s, None) if v else (None, s)
 
+    def times_of(self, n, s):
+        """A count that depends on inputs: the run made so many rounds,
+        and so does this; that it is so many is a condition of the
+        path, as a subscript's value is (act())."""
+        v = self.ev(n)
+        self.must(T.equal(n, v))
+        why = f"line {self.line}: PERFORM TIMES of an input, taken as it is"
+        self.unknown[why] = self.unknown.get(why, 0) + 1
+        return v
+
     def settle(self, s):
         """(Nothing to do: the path of a followed run has no choices
         open.  solve.py's goes through all of storage at every round of
@@ -1422,6 +1432,9 @@ class Search:
             if key not in can:
                 self.tell(key, "wrong" if n in m.wrong else
                           "fixed" if n in there else "left")
+                # (nothing to ask of it on this run: as one that had
+                # no answer, for which run is followed next)
+                HIST[key] = HIST.get(key, 0) + 1
 
     def waits(self, most=25):
         """What the open outcomes wait for, as lines.

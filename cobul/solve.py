@@ -704,8 +704,9 @@ class Machine:
             if kind == "times":
                 n = self.value(self.operand(x["times"], s), s)[0]
                 if not known(n):
-                    self.give_up(s, "PERFORM TIMES of an input")
-                    return None
+                    n = self.times_of(n, s)
+                    if n is None:
+                        return None
             i, out = 0, None
             while s is not None and (n is None or i < n):
                 s = self.once(x, s, jumps)
@@ -721,6 +722,11 @@ class Machine:
             for t in jumps.pop(x["exit"], ()):
                 s = join(s, t)
         return s
+
+    def times_of(self, n, s):
+        """PERFORM n TIMES with n not known: the count, or None"""
+        self.give_up(s, "PERFORM TIMES of an input")
+        return None
 
     def until(self, x, varying, k, s, jumps):
         """Level k of PERFORM VARYING ... AFTER ..."""
