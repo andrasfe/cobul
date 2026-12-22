@@ -1717,10 +1717,20 @@ class Search:
                        and " READ" in x.get("_cmd", "")
                        and str((x.get("result") or {}).get("status", "00")
                                )[:1] == "0")
-        # (more of its input: more records taken.  What is left of the
+        def lit(d, tr):
+            """(how many decisions that are asked for a run makes
+            before the end of its input)"""
+            k, at = dark(d)[0], d.get("asked_at") or []
+            return sum(1 for n, _ in tr[:at[k] if k is not None
+                                        and k < len(at) else len(tr)]
+                       if g.is_goal(n))
+        # (more of its input: more records taken, and more of what is
+        # asked for decided while it has input: records the run reads
+        # past are no input of what it decides.  What is left of the
         # run after them need not be less: a request that gets its
         # record decides more than one that gets none.)
-        more = dg2.get("end") and fed(dg2) > fed(dg)
+        more = dg2.get("end") and fed(dg2) > fed(dg) and lit(
+            dg2, [tuple(x) for x in dg2.get("trail", ())]) > lit(dg, real)
         # (A run with more of its input: it takes more records, and it
         # ends.  It need not come to all the run came to: what the run
         # did because there was no record it does no more, and a run
