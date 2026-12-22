@@ -126,6 +126,15 @@ def interface(search):
     for q in t.paragraphs:
         if q["id"] not in has or q["id"] in goal:
             read |= set(q.get("reads") or ())
+    # (of those, what the counted decisions with an open outcome test,
+    # and what goes into that: a routine may set hundreds of items a
+    # request, and an answer is asked for only where one is waited for)
+    tested = set()
+    for d, _ in search.open():
+        if g.is_goal(d):
+            tested |= set(sx.fields_of.get(d, ()))
+    if tested:
+        read &= tested | {f for _, f in sx.feeders(tested)}
     want = []
     for f in read:
         r = sx.ranges({"f": f})
