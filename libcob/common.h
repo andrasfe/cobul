@@ -1885,6 +1885,12 @@ typedef struct __cob_cobul_prog {
 	   to run probe number `probe` (set by the runtime) */
 	int			(*call) (const int);
 	int			probe;
+	/* -fcobul-proxy: what the program is to run next, set at the stop
+	   cob_cobul_unit makes: the label it begins at and the one it ends
+	   with (0: the program itself, from its start) */
+	int			proxy;		/* compiled with it */
+	int			unit;
+	int			unit_thru;
 } cob_cobul_prog;
 
 /* How a program ends */
@@ -1906,6 +1912,7 @@ typedef struct __cob_cobul_prog {
 
 COB_EXPIMP void	cob_cobul_register	(cob_cobul_prog *);
 COB_EXPIMP void	cob_cobul_anchor	(cob_cobul_prog *, const int);
+COB_EXPIMP void	cob_cobul_unit		(cob_cobul_prog *, const int);
 COB_EXPIMP void	cob_cobul_enter		(cob_cobul_prog *, const int);
 COB_EXPIMP void	cob_cobul_exit		(cob_cobul_prog *, const int);
 COB_EXPIMP void	cob_cobul_how		(cob_cobul_prog *, const int);

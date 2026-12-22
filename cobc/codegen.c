@@ -12427,6 +12427,99 @@ output_cobul_probes (struct cb_program *prog)
 	output_newline ();
 }
 
+/* -fcobul-proxy: a paragraph or section of the source */
+static int
+cobul_is_unit (cb_tree x)
+{
+	const struct cb_label	*lp;
+
+	if (!x || CB_TREE_TAG (x) != CB_TAG_LABEL) {
+		return 0;
+	}
+	lp = CB_LABEL (x);
+	return !lp->flag_skip_label && !lp->flag_default_handler
+	    && !lp->flag_dummy_exit && !lp->flag_dummy_section
+	    && !lp->flag_entry && !lp->flag_is_debug_sect;
+}
+
+/* Every paragraph and section is one that can be jumped to and returned
+   from, whether the program does so or not: before the code of the
+   program is put out. */
+static void
+cobul_plan_units (struct cb_program *prog)
+{
+	cb_tree	l;
+
+	for (l = prog->exec_list; l; l = CB_CHAIN (l)) {
+		if (cobul_is_unit (CB_VALUE (l))) {
+			CB_LABEL (CB_VALUE (l))->flag_begin = 1;
+			CB_LABEL (CB_VALUE (l))->flag_return = 1;
+		}
+	}
+}
+
+/* Where a proxy takes its next unit (cob_cobul_unit), and goes to it as a
+   PERFORM would.  A unit that returns comes back here with all storage as
+   it left it; that is where the next can begin. */
+static void
+output_cobul_units (struct cb_program *prog)
+{
+	struct label_list	*ll;
+	cb_tree			l;
+	const int		back = cb_id++;
+
+	cobul_plan_units (prog);
+	output_newline ();
+	output_line ("/* cobul: the units of a proxy */");
+	output_line ("if (cobul_p.on) cob_cobul_unit (&cobul_p, 0);");
+	output_line ("P_cobul_unit:;");
+	output_line ("if (cobul_p.unit)");
+	output_block_open ();
+	output_line ("frame_ptr++;");
+	output_line ("frame_ptr->perform_through = cobul_p.unit_thru;");
+	if (cb_flag_stack_extended) {
+		output_line ("frame_ptr->module_stmt = module->module_stmt;");
+		output_line ("frame_ptr->section_name = module->section_name;");
+		output_line ("frame_ptr->paragraph_name = module->paragraph_name;");
+		output_line ("module->frame_ptr = frame_ptr;");
+	}
+	output_line ("cob_cobul_perform (&cobul_p, "
+		     "(int)(frame_ptr - frame_stack), 0, 0, \"\");");
+	if (!cb_flag_computed_goto) {
+		ll = cobc_parse_malloc (sizeof (struct label_list));
+		ll->next = label_cache;
+		ll->id = back;
+		ll->call_num = label_cache ? label_cache->call_num + 1 : 0;
+		label_cache = ll;
+		output_line ("frame_ptr->return_address_num = %d;", ll->call_num);
+	} else {
+		output_line ("frame_ptr->return_address_ptr = &&%s%d;",
+			     CB_PREFIX_LABEL, back);
+	}
+	output_line ("switch (cobul_p.unit)");
+	output_block_open ();
+	for (l = prog->exec_list; l; l = CB_CHAIN (l)) {
+		if (cobul_is_unit (CB_VALUE (l))) {
+			output_line ("case %d: goto %s%d;",
+				     CB_LABEL (CB_VALUE (l))->id, CB_PREFIX_LABEL,
+				     CB_LABEL (CB_VALUE (l))->id);
+		}
+	}
+	output_block_close ();
+	output_line ("frame_ptr--;");
+	output_line ("cob_cobul_unit (&cobul_p, 2);");
+	output_line ("goto P_cobul_unit;");
+	output_line ("%s%d:", CB_PREFIX_LABEL, back);
+	output_line ("frame_ptr--;");
+	if (cb_flag_stack_extended) {
+		output_line ("module->frame_ptr = frame_ptr;");
+	}
+	output_line ("cob_cobul_unit (&cobul_p, 1);");
+	output_line ("goto P_cobul_unit;");
+	output_block_close ();
+	output_newline ();
+}
+
 /* What a probe is given: the data items its way reads before it writes
    them (and those its conditions test).  Only these can change what the
    probe does, so only these are worth trying values on.  A statement
@@ -15453,6 +15546,10 @@ output_internal_function (struct cb_program *prog, cb_tree parameter_list)
 		}
 		if (cb_flag_cobul) {
 			output_cobul_enter (CB_LABEL (l));
+		}
+		if (cb_flag_cobul && cb_flag_cobul_proxy
+		 && prog->prog_type == COB_MODULE_TYPE_PROGRAM) {
+			output_cobul_units (prog);
 		}
 		output_line ("goto %s%d;", CB_PREFIX_LABEL,
 			     CB_LABEL (l)->id);

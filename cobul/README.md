@@ -822,6 +822,32 @@ for this, which `witgen.py --source` searches last. They are version 1 of the
 structures and leave out the rarer constants: good for running a program
 against a tape, not for a queue manager.
 
+## A proxy: running any paragraph from any state (`-fcobul-proxy`)
+
+`cobc -fcobul -fcobul-proxy` makes a second program from the same source.
+It has the program's code, items, paragraphs, decisions and lines, with the
+numbers they have there, and one addition: where it starts, and each time
+what it was told to run has returned, it stops (event `unit`: `"how"` is
+`start`, `returned`, or `unknown` when there is no such label) and takes the
+next command:
+
+```json
+{"cmd":"unit","from":12,"thru":14}
+```
+
+runs the paragraphs from label 12 until label 14 returns, as
+`PERFORM ... THRU ...` would (labels as in `PROG.cobul.code.json`);
+without `from` it is the program itself, from its start. `unit` can be in
+the list a copy starts with (`rerun` with `then`), so one message sets the
+storage, gives the results of the unit's READs and CALLs, and runs it. A
+mark made at a `unit` stop is a state the next unit can begin from. A unit
+that leaves by a `GO TO` is seen as any boundary is (`stops` with `paras`).
+Without a controller the proxy runs as the program does.
+
+`proxy.py` runs units and compares them with the original: from every
+arrival at a unit in real runs, the same storage and the same results have
+to give the same end, the same decisions and the same storage after it.
+
 ## Fuzzing a paragraph
 
 `cobul/parafuzz.py` is a tool on top of the fork, not part of it (the spec

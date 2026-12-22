@@ -79,6 +79,7 @@
 #define EV_PENDING		0x10	/* before an external operation */
 #define EV_DECISION		0x20
 #define EV_ANCHOR		0x40	/* a probe's anchor (-fcobul-probes) */
+#define EV_UNIT			0x80	/* a proxy waits for its next unit */
 
 /* what kind of external operation a pending stop is about */
 #define PEND_NONE		0
@@ -1866,6 +1867,8 @@ event_mask (const struct jv *ev)
 			mask |= EV_DECISION;
 		} else if (!strcmp (s, "anchor")) {
 			mask |= EV_ANCHOR;
+		} else if (!strcmp (s, "unit")) {
+			mask |= EV_UNIT;
 		} else {
 			return -1;
 		}
@@ -2619,6 +2622,36 @@ probe_thread (void *arg)
 	struct probe_job	*j = arg;
 
 	j->err = cmd_probe_ (j->cmd, j->out);
+	return NULL;
+}
+
+/* {"cmd":"unit","from":L,"thru":M}: what a proxy (-fcobul-proxy) runs
+   when it goes on from a "unit" stop: the paragraphs from label L until
+   label M returns, numbered as in PROG.cobul.code.json.  Without from:
+   the program itself, from its start. */
+static const char *
+cmd_unit (const struct jv *cmd)
+{
+	const struct act	*a = top_act ();
+	const struct jv		*from = j_get (cmd, "from");
+	const struct jv		*thru = j_get (cmd, "thru");
+
+	if (!a) {
+		return "no program is running";
+	}
+	if (!a->p->proxy) {
+		return "the program was not compiled with -fcobul-proxy";
+	}
+	if (!from) {
+		a->p->unit = a->p->unit_thru = 0;
+		return NULL;
+	}
+	if (from->t != J_NUM || atol (from->s) <= 0
+	 || (thru && (thru->t != J_NUM || atol (thru->s) <= 0))) {
+		return "from and thru must be numbers of labels";
+	}
+	a->p->unit = (int)atol (from->s);
+	a->p->unit_thru = thru ? (int)atol (thru->s) : a->p->unit;
 	return NULL;
 }
 
@@ -3896,6 +3929,8 @@ commands:
 			err = cmd_set (cmd);
 		} else if (!strcmp (name, "probe")) {
 			err = cmd_probe (cmd, &b);
+		} else if (!strcmp (name, "unit")) {
+			err = cmd_unit (cmd);
 		} else if (!strcmp (name, "changes")) {
 			int count = 0;
 			sb_put (&b, ",\"fields\":[");
@@ -6089,6 +6124,32 @@ cob_cobul_anchor (cob_cobul_prog *p, const int n)
 	sb_printf (&b, ",\"anchor\":%d", n);
 	ev_loc (&b, "at", p, a->cur_para, p->stmt);
 	ev_emit (&b, EV_ANCHOR, K_NONE, NULL, (int)(a - acts) + 1, a->depth);
+	sb_free (&b);
+}
+
+/* A proxy (-fcobul-proxy) is where it takes its next unit: at its start,
+   and each time a unit has returned.  how: 0 at the start, 1 returned,
+   2 there is no such label.  The controller says what comes next ("unit");
+   without a controller, or without that command, it is the program
+   itself. */
+void
+cob_cobul_unit (cob_cobul_prog *p, const int how)
+{
+	static const char * const said[] = { "start", "returned", "unknown" };
+	struct act	*a = find_act (p);
+	struct sb	b = { NULL, 0, 0 };
+
+	p->proxy = 1;
+	p->unit = p->unit_thru = 0;
+	if (g.dead || !a || g.fd < 0) {
+		return;
+	}
+	a->depth = 0;
+	a->pend = K_NONE;
+	ev_begin (&b, "unit", p);
+	sb_printf (&b, ",\"how\":\"%s\"", said[how]);
+	ev_loc (&b, "at", p, a->cur_para, p->stmt);
+	ev_emit (&b, EV_UNIT, K_NONE, NULL, (int)(a - acts) + 1, a->depth);
 	sb_free (&b);
 }
 

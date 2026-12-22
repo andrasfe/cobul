@@ -168,6 +168,10 @@ CB_FLAG (cb_flag_cobul_probes, 1, "cobul-probes",
 	  "                        decision, the statements of its paragraph that\n"
 	  "                        lead to it, for the runtime to try values on"))
 
+CB_FLAG (cb_flag_cobul_proxy, 1, "cobul-proxy",
+	_("  -fcobul-proxy         with -fcobul: make a program whose paragraphs a\n"
+	  "                        controller runs one at a time, from any state"))
+
 CB_FLAG (cb_flag_source_location, 1, "source-location",
 	_("  -fsource-location     generate source location code\n"
 	  "                        * turned on by --debug/-ftraceall/-fec/-fdump"))

@@ -1014,6 +1014,43 @@ def test_a_request_that_reads_a_group_of_records(tmp_path_factory):
     assert rep["stats"]["real_mismatch"] == 0
 
 
+def test_units_of_a_proxy_do_what_the_program_does(tmp_path_factory, capsys):
+    """cobc -fcobul-proxy: a second program from the same source, whose
+    paragraphs are run one at a time (proxy.py).  From the states real
+    runs came to, each unit ends as in the program, with the same
+    decisions and the same storage; and one is run from a state no run
+    was in, on into the next."""
+    import proxy
+    import witgen
+    out, _ = search(tmp_path_factory, "bridge3", own_program("BRIDGE"),
+                    method="all", seconds=8)
+    build = tmp_path_factory.mktemp("proxied") / "build"
+    command, name, _ = witgen.build(own_program("BRIDGE"), [], build,
+                                    proxy=True)
+    assert proxy.main(["--build", str(build), "--program", name, "--from",
+                       str(out / "witnesses.jsonl")]) == 0
+    said = capsys.readouterr().out
+    assert "15 the same, 0 not, 0 did not end in either" in said
+    units = proxy.Units(build, name)
+    where = build / "proxy"
+    p = proxy.Proxy(where, units, [str(where / name)], None, name, "file", ())
+    try:
+        first = p.start()
+        ids = {f["name"]: f["id"] for f in units.table["fields"]}
+        u = next(u for u in units.units if units.named(u) == "GET-TICKET")
+        top = ids["TICKET-ST"]
+        got = p.call(first, u, results=[{"status": "00"}], keep=True)
+        assert got["exit"] == ("returned", None)
+        assert bytes.fromhex(got["state"][top]) == b"00"
+        # (from the state that one left, with an item set)
+        then = p.call(got["next"], u, sets=[(ids["NO-MORE"], b"Y".hex())],
+                      results=[{"status": "10"}])
+        assert then["exit"] == ("returned", None)
+        assert not then["externals"]        # it does not read again
+    finally:
+        p.close()
+
+
 def test_a_write_outside_a_table_is_followed(tmp_path_factory, capsys):
     """programs/PIGEONS.cbl puts what it reads into the element of a
     table that the record names, and looks at that element again,

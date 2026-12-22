@@ -2999,7 +2999,8 @@ def closed_program_id(text):
     return "\n".join(lines)
 
 
-def build(source, includes, where, *, cobc=None, flags=(), program=None):
+def build(source, includes, where, *, cobc=None, flags=(), program=None,
+          proxy=False):
     """Compile a program for witgen.  Returns (command, program, is_cics).
 
     EXEC CICS, EXEC SQL and EXEC DLI are turned into CALLs (cics/cicspp.py),
@@ -3007,7 +3008,9 @@ def build(source, includes, where, *, cobc=None, flags=(), program=None):
     by the driver cics/CICSRUN; one with PROCEDURE DIVISION USING as a module
     and run by a driver made for it, WITRUN, which has the parameters in its
     storage; any other is compiled as the main program.
-    Everything goes to the directory `where`."""
+    Everything goes to the directory `where`.  proxy: the program is
+    compiled once more, as its proxy (proxy.py), in `where`/proxy, with
+    the same driver beside it."""
     import re
     here = Path(__file__).resolve().parent
     source = Path(source).resolve()
@@ -3039,7 +3042,7 @@ def build(source, includes, where, *, cobc=None, flags=(), program=None):
     for d in [made, *dirs]:
         inc += ["-I", str(Path(d).resolve())]
 
-    def compile_(args, what):
+    def compile_(args, what, where=where):
         p = subprocess.run([cobc, *COBC_FLAGS, *nesting_flags(cobc), *flags,
                             *inc, *args],
                            cwd=where, capture_output=True, text=True,
@@ -3057,13 +3060,27 @@ def build(source, includes, where, *, cobc=None, flags=(), program=None):
     # (-o without the directory: cobc leaves the suffix of a module away
     # when there is a dot anywhere in the path it is given)
     traced = ["-fcobul", "-fcobul-decisions", "-fcobul-code", "-fcobul-probes"]
+    module = cics or re.search(r"\bPROCEDURE\s+DIVISION\s+USING\b", code, re.I)
+
+    def and_proxy(driver=None):
+        if not proxy:
+            return
+        px = where / "proxy"
+        shutil.rmtree(px, ignore_errors=True)
+        px.mkdir()
+        compile_(["-m" if module else "-x", *traced, "-fcobul-proxy", "-o",
+                  program, str(src)], program, px)
+        for x in where.glob(f"{driver}*") if driver else ():
+            shutil.copy2(x, px / x.name)
     if cics:
         compile_(["-m", *traced, "-o", program, str(src)], program)
         compile_(["-x", "-fcobul", "-o", "CICSRUN",
                   str(here / "cics" / "CICSRUN.cbl")], "CICSRUN")
+        and_proxy("CICSRUN")
         return [str(where / "CICSRUN"), program], program, True
-    if not re.search(r"\bPROCEDURE\s+DIVISION\s+USING\b", code, re.I):
+    if not module:
         compile_(["-x", *traced, "-o", program, str(src)], program)
+        and_proxy()
         return [str(where / program)], program, False
     compile_(["-m", *traced, "-o", program, str(src)], program)
     given = parameters(where, program)
@@ -3077,6 +3094,7 @@ def build(source, includes, where, *, cobc=None, flags=(), program=None):
     drv = where / "WITRUN.cbl"
     drv.write_text("".join(f"       {x}\n" for x in driver))
     compile_(["-x", "-fcobul", "-o", "WITRUN", str(drv)], "WITRUN")
+    and_proxy("WITRUN")
     return [str(where / "WITRUN")], program, False
 
 
