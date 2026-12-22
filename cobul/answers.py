@@ -393,7 +393,20 @@ def requests(search, seconds, source=None):
     until = g.t0 + seconds
     sizes = interface(search)
     if sizes:
-        _requests(search, min(until, t_begin + SHARE * seconds), t_begin)
+        sizes.sort()
+        log(f"requests: {len(sizes)} kinds of request; the items one may "
+            f"set that open decisions test: least {sizes[0]}, median "
+            f"{sizes[len(sizes) // 2]}, most {sizes[-1]}")
+        try:
+            _requests(search, min(until, t_begin + SHARE * seconds), t_begin)
+        except Exception as e:      # noqa: BLE001
+            # (an experiment: what it could not do is said, and the
+            # search goes on as follow.py's)
+            import traceback
+            at = traceback.extract_tb(e.__traceback__)[-1]
+            log(f"requests: stopped by {type(e).__name__} at "
+                f"{at.filename.rsplit('/', 1)[-1]}:{at.lineno}; the search "
+                f"goes on as follow.py's")
     else:
         log("requests: no code that is not counted is performed from code "
             "that is: the search is follow.py's")
