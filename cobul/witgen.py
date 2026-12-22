@@ -3180,6 +3180,15 @@ def main(argv=None) -> int:
                     "their inputs known and unknown at once; ask Z3 to "
                     "turn each decision with those before it kept, and "
                     "run the answers (follow.py).  Needs z3")
+    ap.add_argument("--answers", type=int, metavar="N",
+                    help="no search, a measurement: follow the N "
+                    "witnesses (of --from, or the run with nothing set) "
+                    "that decide most after the end of their input, once "
+                    "with tape bytes as inputs and once with what each "
+                    "PERFORM of code that is not counted "
+                    "(--skip-paragraphs, --goal-lines) answers as inputs, "
+                    "and say how many open outcomes can be asked each way "
+                    "(answers.py).  Needs z3")
     ap.add_argument("--follow-from", "--from", dest="follow_from",
                     metavar="WITNESSES.jsonl",
                     help="the witnesses of an earlier search (its "
@@ -3275,6 +3284,14 @@ def main(argv=None) -> int:
     if a.follow:
         import follow
         rc = follow.run(g, a.follow, a.follow_from, max(a.seconds, 60), g.log)
+        g.close()
+        return rc
+    if a.answers:
+        import answers
+        import follow
+        g.find_unreachable(a.seconds)
+        rc = answers.measure(follow.Search(g), max(a.seconds, 60),
+                             a.follow_from, a.answers)
         g.close()
         return rc
     if a.scan:
