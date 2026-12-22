@@ -69,8 +69,12 @@ class Answers(FL.Follow):
         self.req_at.append((n0, len(self.trail)))
         if s is not None and not was:
             for (base, lo, hi), fid in zip(self.iface[rng], self.fids[rng]):
-                cur = s.read(base, lo, hi - lo)
-                vals = [b if isinstance(b, int) else self.ev(b) for b in cur]
+                try:
+                    cur = s.read(base, lo, hi - lo)
+                    vals = [b if isinstance(b, int) else self.ev(b)
+                            for b in cur]
+                except (KeyError, solve.Unsupported):
+                    continue        # (not in this run's storage)
                 new = self.fresh((("ans", k), (base, lo)), vals)
                 s.write(base, lo, new)
                 self.given_bytes += len(new)
@@ -100,7 +104,10 @@ class Bytes(FL.Follow):
         self.nreq += 1
         if s is not None:
             for base, lo, hi in Answers.iface[rng]:
-                self.snap[k, base, lo] = list(s.read(base, lo, hi - lo))
+                try:
+                    self.snap[k, base, lo] = list(s.read(base, lo, hi - lo))
+                except (KeyError, solve.Unsupported):
+                    pass
         return s
 
 
@@ -135,11 +142,16 @@ def interface(search):
             tested |= set(sx.fields_of.get(d, ()))
     if tested:
         read &= tested | {f for _, f in sx.feeders(tested)}
+    # (where an item is in storage: a record that redefines another,
+    # and the records of one file, are one place)
+    def place(root):
+        return p.root.get(root, root)
     want = []
     for f in read:
         r = sx.ranges({"f": f})
         for x in ([r] if r and isinstance(r[0], int) else r or []):
-            want.append((x[0], x[1], x[2], f))
+            if place(x[0]) in p.sizes and x[2] <= p.sizes[place(x[0])]:
+                want.append((place(x[0]), x[1], x[2], f))
     iface, sizes = {}, []
     Answers.fids = {}
     for label, _, _, rng in sx.performs:
@@ -147,7 +159,7 @@ def interface(search):
             continue
         w = sx.range_writes(rng)
         got = sorted({(root, lo, hi, f) for root, lo, hi, f in want
-                      if any(root == r2 and lo < h2 and l2 < hi
+                      if any(root == place(r2) and lo < h2 and l2 < hi
                              for r2, l2, h2 in w)})
         iface[rng] = [x[:3] for x in got]
         Answers.fids[rng] = [x[3] for x in got]
@@ -179,17 +191,20 @@ def measure(search, seconds, source, n):
         if not dg.get("end"):
             continue
         at = dg.get("asked_at") or ()
-        tail = 0
+        tail = own_tail = 0
         for i, x in enumerate(dg.get("externals", ())):
             if i < len(at) and x.get("_op") == "file" \
                     and " READ" in x.get("_cmd", "") and str(
                         (x.get("result") or {}).get("status", "00")
                     )[:1] != "0":
-                tail = len(dg.get("trail", ())) - at[i]
+                rest = list(dg.get("trail", ()))[at[i]:]
+                tail = len(rest)
+                own_tail = sum(1 for d, _ in rest if g.is_goal(d))
                 break
-        rows.append((tail, len(rows), w, dg))
-    rows.sort(key=lambda r: (-r[0], r[1]))
-    for tail, _, w, dg in rows[:n]:
+        rows.append((own_tail, tail, len(rows), w, dg))
+    # (those that decide most of the program's own after it)
+    rows.sort(key=lambda r: (-r[0], r[2]))
+    for _, tail, _, w, dg in rows[:n]:
         if time.time() > g.deadline:
             break
         real = [tuple(x) for x in dg.get("trail", ())]
@@ -217,7 +232,10 @@ def measure(search, seconds, source, n):
             except FL.Departed:
                 why = " (it left the run)"
             except Exception as e:      # noqa: BLE001
-                why = f" ({type(e).__name__})"
+                import traceback
+                at = traceback.extract_tb(e.__traceback__)[-1]
+                why = f" ({type(e).__name__} at " \
+                    f"{at.filename.rsplit('/', 1)[-1]}:{at.lineno})"
             t1 = time.time()
             got = [(d, v) for d, _, v in m.trail]
             try:
