@@ -1676,6 +1676,23 @@ def _requests(search, t_begin, whole=None):
                     # run; nothing to make a tape of)
                     n["answers_of_nothing"] = n.get(
                         "answers_of_nothing", 0) + 1
+                    # (either it goes that way as the run is, or the
+                    # solver and the model work it out differently:
+                    # that one is an error, and is said)
+                    goal = next((x[1] for x in ma.goals if x[2] == d
+                                 and x[3] == way and x[4] == ti), None)
+                    try:
+                        so = "nothing is known of it" if goal is None else \
+                            "in the model it goes that way as it is" \
+                            if ma.ev(goal) else \
+                            "the solver says it goes that way as it is, " \
+                            "the model that it does not"
+                    except Exception as e:      # noqa: BLE001
+                        so = f"not worked out ({type(e).__name__})"
+                    log(f"requests: w{w.id or 0:04d}: decision {d} (line "
+                        f"{search.line.get(d)}) "
+                        f"{'true' if way else 'false'}: an answer that "
+                        f"changes nothing; {so}")
                     continue
                 if len(keys) > PARTS:
                     continue
