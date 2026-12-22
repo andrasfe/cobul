@@ -767,6 +767,9 @@ def value(roots, inputs) -> dict:
 WIDTH = 72          # bits of a whole number in the solver: 18 digits, signed
 
 
+FLAT = 64           # parts of one conjunction that are said in one
+
+
 class ToZ3:
     def __init__(self, z3, ctx):
         self.z3, self.ctx = z3, ctx
@@ -812,7 +815,11 @@ class ToZ3:
             if op == "and":
                 parts = []
                 for x in a:
-                    if type(x) is N and x.id in chain:
+                    if type(x) is N and len(parts) + len(
+                            chain.get(x.id, FLAT * (None,))) < FLAT:
+                        # (a long one is one part of this: two that share
+                        # a chain would each hold all of it, and what is
+                        # made of the two hold it twice)
                         parts += chain[x.id]
                     else:
                         parts.append(t(x))
