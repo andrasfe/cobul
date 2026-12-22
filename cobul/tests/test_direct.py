@@ -1014,6 +1014,25 @@ def test_a_request_that_reads_a_group_of_records(tmp_path_factory):
     assert rep["stats"]["real_mismatch"] == 0
 
 
+def test_a_run_past_a_gate_is_led_out_of_the_loop_it_stays_in(
+        tmp_path_factory):
+    """programs/FERRY.cbl asks for everything through a routine of its
+    own, a hundred times before it looks for the boat; without the boat
+    there is no day.  With it the run stays in a loop that ends only when
+    the last answer of a round says so, and once the cards are at their
+    end every answer is blank.  --method units takes the gate from the
+    storage a run had there, keeps the run that does not end, and asks
+    its loop for the way out."""
+    pytest.importorskip("z3")
+    out, rep = search(tmp_path_factory, "ferry", own_program("FERRY"),
+                      method="units", seconds=120,
+                      more=("--skip-paragraphs",
+                            "^(NEXT-CARD|SEEK-CARD|ASK-.*)$"))
+    assert rep["goal_outcomes_possible"] == 26
+    assert rep["goal_outcomes_covered"] >= 14
+    assert rep["stats"]["real_mismatch"] == 0
+
+
 def test_units_of_a_proxy_do_what_the_program_does(tmp_path_factory, capsys):
     """cobc -fcobul-proxy: a second program from the same source, whose
     paragraphs are run one at a time (proxy.py).  From the states real
