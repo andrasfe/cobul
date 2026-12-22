@@ -1003,6 +1003,12 @@ class Relight(Unroll):
         self.first0 = None          # the first input that does not exist
         self.begun = 0              # ... the first the solver knows of
         super().__init__(*a, **k)
+        # (each decision goes one way here, and is steered by itself:
+        # both sides of a decision run and joined make every item
+        # written under it "this if ..., else what it was", round after
+        # round, and a routine with an EVALUATE of many names makes
+        # terms of tens of thousands of nodes for each record)
+        self.merge = False
         self.ways = {}              # decision -> the ways the run made it
         #                             after the end of its input
         for n, o in self.targets:
@@ -1075,7 +1081,7 @@ class Relight(Unroll):
         # (only those inputs are other than they are: all else is a
         # constant to this solver)
         lo = min(free)
-        conv = FL.Reduced(z3, self.zctx, self, lo, among=free)
+        conv = FL.Reduced(z3, self.zctx, self, lo, max(free), among=free)
         sv = z3.Solver(ctx=conv.ctx)
         sv.set("timeout", 1500)
         sv.set("solve_eqs.context_solve", False)
@@ -1086,8 +1092,9 @@ class Relight(Unroll):
             conv.add([c])
             return conv.one(c, "t")
         said = [zc(goal)]
+        hi = max(free)
         for c, v, _, _ in self.pc:
-            if self.top(c) >= lo and self.free_in(c, lo, among=free):
+            if self.top(c) >= lo and self.free_in(c, lo, hi, among=free):
                 said.append(zc(c if v else T.inv(c)))
         for i in free:
             x = self.lim.get(i)
