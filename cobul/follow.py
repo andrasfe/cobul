@@ -1183,6 +1183,8 @@ class Search:
         self.uwhy = {}              # how a pass ended -> times
         self.lwhy = {}              # how a run given the records it asks
         #                             for ended (relit()) -> times
+        self.lnotes = {}            # (how a decision of such a model did not
+        #                             go as it was to, the decision) -> times
         self.lgone = {}             # decision the run came to and its run
         #                             with those records did not -> times
         self.lstats = {"tried": 0, "records": 0, "questions": 0,
@@ -1502,6 +1504,8 @@ class Search:
         if dg2.get("end"):
             for n in came - {n for n, _ in dg2.get("cov", ())}:
                 self.lgone[n] = self.lgone.get(n, 0) + 1
+        for key, k in m.notes.items():
+            self.lnotes[key] = self.lnotes.get(key, 0) + k
         ls["tried"] += 1
         ls["records"] += len(m.phantoms)
         ls["questions"] += m.nq
@@ -2448,6 +2452,17 @@ class Search:
             log("follow: the model of such a run ended: " + "; ".join(
                 f"{n} {why}" for why, n in sorted(
                     self.lwhy.items(), key=lambda x: -x[1])[:8]))
+            if self.lnotes:
+                hows = {}
+                for (how, n), k in self.lnotes.items():
+                    hows.setdefault(how, []).append((k, n))
+                for how, at in sorted(hows.items(),
+                                      key=lambda x: -sum(k for k, _ in x[1])):
+                    log(f"follow: in such models {sum(k for k, _ in at)} "
+                        f"times a decision {how}: " + ", ".join(
+                            f"{n} (line {self.line.get(n)}) {k}"
+                            for k, n in sorted(at, reverse=True)[:8])
+                        + f"; {len(at)} decisions")
             if self.lgone:
                 log("follow: decisions the run came to and its run with "
                     "those records did not: " + ", ".join(

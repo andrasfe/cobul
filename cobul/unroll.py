@@ -903,6 +903,7 @@ class Relight(Unroll):
     def __init__(self, *a, is_goal, static=None, **k):
         self.is_goal = is_goal
         self.off = 0                # the run's own decisions not had as it made them
+        self.notes = {}             # (how, decision) -> times, for the log
         self.idle = 0               # records read since the last of them
         self.row = 0                # ... in a row
         self.static = static        # direct.py's Static, or None
@@ -916,6 +917,7 @@ class Relight(Unroll):
         #                             left, the arms that write what it tests)
         self.starts = []            # (first status byte, conditions so far) of
         #                             each record that does not exist
+        self.first0 = None          # the first input that does not exist
         self.begun = 0              # ... the first the solver knows of
         super().__init__(*a, **k)
         self.aim()
@@ -939,24 +941,83 @@ class Relight(Unroll):
                 self.why = "records are read and the run's next decision " \
                     "is not come to"
                 raise Stop
+            if self.first0 is None:
+                self.first0 = self.free0
             self.starts.append((m.status[0].a[0], len(self.pc)))
             if len(self.starts) - self.begun >= 2 * WINDOW:
                 # (not at every record: the solver is told again what
                 # the path says of the records it is left with)
                 self.begun = len(self.starts) - WINDOW
-                first, pc = self.starts[-WINDOW]
-                if first > self.free0:
+                if self.starts[-WINDOW][0] > self.free0:
                     # what was given before it is what it is from here on
-                    self.free0 = first
-                    # (a solver of its own for what is left; what the
-                    # conditions are to it is kept)
-                    self.solver = None
-                    self.kept, self.liked = [], []
-                    self.pinned, self.limited, self.zfree = set(), set(), set()
-                    for c, v, _, _ in self.pc[pc:]:
-                        if max(self.inputs_of(c), default=-1) >= first:
-                            self.say(c, v)
+                    self.renew()
         return got
+
+    def renew(self):
+        """A solver of its own for the records from the begun-th on:
+        told what the path says of them (what the conditions are to it
+        is kept).  What was given before them is what it is."""
+        first, pc = self.starts[self.begun]
+        self.free0 = first
+        self.solver = None
+        self.kept, self.liked = [], []
+        self.pinned, self.limited, self.zfree = set(), set(), set()
+        for c, v, _, _ in self.pc[pc:]:
+            if max(self.inputs_of(c), default=-1) >= first:
+                self.say(c, v)
+
+    def late(self, goal):
+        """repair(), for a goal that reads a record that does not exist
+        from before those the solver knows of: something a request was
+        answered with, kept, and tested later.  A solver of its own for
+        the inputs the goal reads there: told all the path says of
+        those, every other input being what it is.  (So what holds of
+        the path so far still holds: a condition that reads none of
+        them is not touched.)"""
+        if self.first0 is None or known(goal):
+            return False
+        own = set(self.inputs_of(goal))
+        free = {i for i in own if i >= self.first0}
+        if not any(i < self.free0 for i in free):
+            return False
+        if self.nq >= self.asked_most:
+            return False
+        z3 = self.z3
+        self.zs()
+        sv = z3.Solver(ctx=self.conv.ctx)
+        sv.set("timeout", 1500)
+        t0 = time.time()
+        self.nq += 1
+        said, other = [self.zc(goal)], set(own - free)
+        for c, v, _, _ in self.pc:
+            ins = self.inputs_of(c)
+            if not free.isdisjoint(ins):
+                said.append(self.zc(c if v else T.inv(c)))
+                other.update(i for i in ins if i not in free)
+        for i in free:
+            x = self.lim.get(i)
+            if x is not None:
+                said.append(self.zc(x))
+                other.update(j for j in self.inputs_of(x) if j not in free)
+        sv.add(*said)
+        sv.add(*[self.zvar(i) == self.conc[i] for i in other])
+        ok = str(sv.check()) == "sat"
+        if ok:
+            model, new = sv.model(), {}
+            for i in free:
+                v = model.eval(self.zvar(i), model_completion=True).as_long()
+                if v != self.conc[i]:
+                    new[i] = v
+            self.conc.update(new)
+            self.changed |= set(new)
+            base = self.base_id
+            self.val = {k: v for k, v in self.val.items() if k < base}
+            self.real = None
+            # (the solver of the last records took the old values for
+            # what they were)
+            self.renew()
+        self.t_ask += time.time() - t0
+        return ok
 
     def say(self, c, v):
         """(a condition of the path, to the solver)"""
@@ -1006,13 +1067,18 @@ class Relight(Unroll):
                     # (nothing to ask.  Not as it went, with a record
                     # where there was none: what it tests is written
                     # another way now, and that is as it should be)
+                    if v == want or self.late(goal):
+                        self.row = 0
+                    else:
+                        self.note("reads no input and goes another way", n)
                     return
-                if self.repair(goal):
+                if self.repair(goal) or self.late(goal):
                     self.row = 0
                     if self.merging:
                         self.must(goal, True)
                 else:
                     self.off += 1
+                    self.note("asked for and not to be had", n)
                     self.not_had()
                 return
         if self.merging or self.ti >= len(t) and self.had:
@@ -1035,6 +1101,7 @@ class Relight(Unroll):
                     break
             else:
                 self.off += 1
+                self.note("the run's next decisions are not come to from", n)
                 self.not_had()
                 return
         free = not known(c) and max(self.inputs_of(c),
@@ -1044,6 +1111,9 @@ class Relight(Unroll):
             # (nothing to choose.  A way that was to be gone and is not:
             # what writes the things it tests is gone toward from now
             # on, before it is come to again)
+            if keep is False and self.late(T.inv(c) if v else c):
+                self.balked.pop(n, None)
+                return
             if keep is False:
                 self.balked[n] = self.balked.get(n, 0) + 1
                 if self.balked[n] > AGAIN:
@@ -1095,6 +1165,7 @@ class Relight(Unroll):
                 pass                # (a writer not to be had here: as it is)
             else:
                 self.off += 1
+                self.note("on the way, its other way not to be had", n)
                 self.not_had()
         if went != v or keep:
             # (it went the way it was to: a loop that has to be gone
@@ -1102,6 +1173,10 @@ class Relight(Unroll):
             self.balked.pop(n, None)
         self.choices.append((k, n, went, v, not keep,
                              do if went == v else dv))
+
+    def note(self, how, n):
+        """(counted for the log: what did not go as it was to, where)"""
+        self.notes[how, n] = self.notes.get((how, n), 0) + 1
 
     def not_had(self):
         """One of the run's own decisions was not had as it made it.
