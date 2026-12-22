@@ -1185,6 +1185,8 @@ class Search:
         #                             for ended (relit()) -> times
         self.lnotes = {}            # (how a decision of such a model did not
         #                             go as it was to, the decision) -> times
+        self.lit_seen = set()       # decisions of the program that runs
+        #                             given records make where they have input
         self.lgone = {}             # decision the run came to and its run
         #                             with those records did not -> times
         self.lstats = {"tried": 0, "records": 0, "questions": 0,
@@ -1469,6 +1471,12 @@ class Search:
         f = w.clone()
         f.id, f.results, f.rules = w.id, as_given(dg), []
         real = [tuple(x) for x in dg.get("trail", ())]
+        # (not where all this run decides after the end of its input
+        # is decided by a run that was given records already: that
+        # one is asked about them)
+        after = {n for n, _ in real[dg["asked_at"][j]:] if g.is_goal(n)}
+        if after <= self.lit_seen:
+            return None
         t0 = time.time()
         try:
             got = U.relight(self, w, f, real, dg["asked_at"][j])
@@ -1484,14 +1492,24 @@ class Search:
         self.stats["runs"] += 1
         lost = len(took - set(dg2.get("cov", ()))) if dg2.get("end") else -1
         left2 = dark(dg2)[1] if dg2.get("end") else -1
-        # (Is it that run, with more of its input?  What the run was
-        # given before is as it was, so up to there it is.  After it,
-        # outcomes the run took because there was no record are not
-        # taken any more, and that is as it should be: it is that run
-        # if it comes to the decisions the run came to.)
+
+        def fed(d):
+            """(the READs of a run that got a record)"""
+            return sum(1 for x in d.get("externals", ())
+                       if x.get("_op") == "file"
+                       and " READ" in x.get("_cmd", "")
+                       and str((x.get("result") or {}).get("status", "00")
+                               )[:1] == "0")
+        # (more of its input: more records taken.  What is left of the
+        # run after them need not be less: a request that gets its
+        # record decides more than one that gets none.)
+        more = dg2.get("end") and fed(dg2) > fed(dg)
+        # (A run with more of its input: it takes more records, and it
+        # ends.  It need not come to all the run came to: what the run
+        # did because there was no record it does no more, and a run
+        # that ended for want of a record gets further.  Which of the
+        # run's decisions it does not come to is said in the log.)
         came = {n for n, _ in took}
-        gone = len(came - {n for n, _ in dg2.get("cov", ())})
-        far = gone > max(3, len(came) // 10)
         ls = self.lstats
         kind = str(m.why).split(":")[0]
         if m.at_loop is not None:
@@ -1514,10 +1532,8 @@ class Search:
         ls["off"] += m.off
         if not dg2.get("end"):
             ls["no_end"] += 1
-        elif left2 >= left:
+        elif not more:
             pass
-        elif far:
-            ls["lost"] += 1
         else:
             ls["taken"] += 1
             ls["end"] += left2 < DARK
@@ -1547,18 +1563,25 @@ class Search:
                   + (f"has {left2} left, takes {lost} of {len(took)} "
                      f"outcomes no more" if dg2.get("end")
                      else "does not end"))
-        if not dg2.get("end") or left2 >= left or far:
+        if not more:
             return None
+        # (what it decides where it has input: from where the run's
+        # input ended to where its own does)
+        j2, at2 = dark(dg2)[0], dg2.get("asked_at") or []
+        trail2 = [tuple(x) for x in dg2.get("trail", ())]
+        upto = at2[j2] if j2 is not None and j2 < len(at2) else len(trail2)
+        self.lit_seen |= {n for n, _ in trail2[dg["asked_at"][j]:upto]
+                          if g.is_goal(n)}
         if left2 >= DARK and again > 0 and time.time() < g.deadline \
                 and str(m.why) in ("its time was up", "too many questions"):
             # (the model did not get to the run's end: on from where
             # it got to, with the records it has by now)
             w3 = w2.clone(w2.origin)
             w3.id, w3.results, w3.rules = w.id, as_given(dg2), []
-            more = self.relit(w3, dg2, dark(dg2)[0], left2, took, few, dark,
-                              again - 1)
-            if more is not None:
-                return more
+            on = self.relit(w3, dg2, dark(dg2)[0], left2, took, few, dark,
+                            again - 1)
+            if on is not None:
+                return on
         return w2, dg2, lost, left2
 
     def lit_as(self, w, best):
@@ -2446,9 +2469,10 @@ class Search:
                 f"{self.stats.get('t_lit', 0.0):.1f} s; {ls['own']} of "
                 f"{ls['of']} of its decisions come to, {ls['off']} not had "
                 f"as it made them; its run taken {ls['taken']} times "
-                f"({ls['end']} with input to its end), {ls['lost']} times "
-                f"it did not come to the decisions the run came to, "
-                f"{ls['no_end']} times it did not end")
+                f"({ls['end']} with input to its end), "
+                f"{ls['tried'] - ls['taken'] - ls['no_end']} times it took "
+                f"no more records than the run, {ls['no_end']} times it "
+                f"did not end")
             log("follow: the model of such a run ended: " + "; ".join(
                 f"{n} {why}" for why, n in sorted(
                     self.lwhy.items(), key=lambda x: -x[1])[:8]))

@@ -918,8 +918,13 @@ class Relight(Unroll):
         self.starts = []            # (first status byte, conditions so far) of
         #                             each record that does not exist
         self.first0 = None          # the first input that does not exist
+        self.filing = False         # at a READ (steer_file)
         self.begun = 0              # ... the first the solver knows of
         super().__init__(*a, **k)
+        self.ways = {}              # decision -> the ways the run made it
+        #                             after the end of its input
+        for n, o in self.targets:
+            self.ways.setdefault(n, set()).add(o)
         self.aim()
 
     def aim(self):
@@ -1107,6 +1112,21 @@ class Relight(Unroll):
         free = not known(c) and max(self.inputs_of(c),
                                     default=-1) >= self.free0
         keep = self.as_values(av, ao, self.tnode)
+        # One of the run's own that is not where the run was next (the
+        # model is not always where it is taken to be: the run with
+        # records does more, and less).  What the run always made one
+        # way after the end of its input is made that way where the
+        # way on has nothing against it: not as bytes that do not
+        # exist happen to say.
+        same = self.ways.get(n, ()) if self.is_goal(n) else ()
+        same = next(iter(same)) if len(same) == 1 else None
+        if keep and same is not None and v != same:
+            if free:
+                keep = False
+            elif not self.late(c if same else T.inv(c)):
+                self.note("reads no input and goes another way", n)
+            else:
+                return
         if not free:
             # (nothing to choose.  A way that was to be gone and is not:
             # what writes the things it tests is gone toward from now
@@ -1148,7 +1168,7 @@ class Relight(Unroll):
                         self.distance(mine, True, tnode=arm)
                     if d < INF and (best is None or d < best[0]):
                         best = (d, other)
-        if keep and best is not None:
+        if keep and best is not None and same is None:
             # (only where the way on has nothing against it: a way
             # that the next decision of the run is not come to
             # forward by is not gone for what it writes)
@@ -1173,6 +1193,27 @@ class Relight(Unroll):
             self.balked.pop(n, None)
         self.choices.append((k, n, went, v, not keep,
                              do if went == v else dv))
+
+    def as_values(self, arm_v, arm_o, tnode):
+        """choose(), toward the place `tnode`: as the values say; but
+        not into a way from which it is not come to; not once more
+        round a loop where the other way comes to it without; and,
+        where neither way comes to it without going round a loop (it
+        is outside a loop that both ways are in: a request made in
+        every round of one), by the nearer way: the way out of the
+        loop within, not once more round that one.  (A READ gets its
+        record all the same: steer_file.)"""
+        dv = self.distance(arm_v, tnode=tnode)
+        do = self.distance(arm_o, tnode=tnode)
+        if dv >= INF:
+            return None if do >= INF else False
+        fv = self.distance(arm_v, True, tnode)
+        fo = self.distance(arm_o, True, tnode)
+        if fv >= INF and fo < INF:
+            return False
+        if fv >= INF and fo >= INF and do < dv and not self.filing:
+            return False
+        return True
 
     def note(self, how, n):
         """(counted for the log: what did not go as it was to, where)"""
@@ -1199,10 +1240,11 @@ class Relight(Unroll):
         there = self.there
         if over:
             self.there = False
+        self.filing = True
         try:
             super().steer_file(x, good, exc, s)
         finally:
-            self.there = there
+            self.there, self.filing = there, False
         if self.free0 is not None and self.there and not known(good) \
                 and max(self.inputs_of(good), default=-1) >= self.free0 \
                 and self.ev(good):
