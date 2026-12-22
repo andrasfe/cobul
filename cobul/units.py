@@ -43,6 +43,7 @@ LONG = 3.0              # ... for one question to the solver
 PASS = 6.0              # seconds for one table, the first time
 CUT = 4000              # events looked at of a run that does not end
 DEEP = 3                # loops one after the other such a run is led out of
+LEAST = 0.1             # of a turn's time, for each search
 RUNS = 40               # runs whose places are asked from, at one time
 SAME = 3                # times an outcome's answers did not take it
 
@@ -123,7 +124,6 @@ class Tables:
         self.n = collections.Counter()
         self.tm = collections.Counter()
         self.why = collections.Counter()
-        self.took = []
         self.places, self.places_at = {}, None
 
     def within(self, u):
@@ -353,6 +353,8 @@ class Tables:
         own = min(own, 4 * n)
         res = given[:first + own] + [{} for _ in range(n)] \
             + given[first + own:]
+        # (the terms of the table before are not needed any more)
+        T.reset()
         t0 = time.time()
         by = min(until, t0 + PASS * (1 << min(tries, 5)))
         g, p = self.g, self.p
@@ -553,27 +555,62 @@ class Tables:
 
 
 def run(g, seconds, source=None):
-    """--method units: direct.py's search, follow.py's and this one, in
-    turns, each from all the witnesses there are."""
+    """--method units: direct.py's search, follow.py's, this one and,
+    where the program is performed in part by code that is not counted
+    (--skip-paragraphs, --goal-lines), the one that asks for what such
+    code answers (answers.py), in turns, each from all the witnesses
+    there are.  A turn is the longer the more its search found in its
+    last turns; each has at least a part of the time (LEAST), and one
+    that has nothing to do leaves its time to the others."""
     from direct import Direct
     d, s = Direct(g), FL.Search(g)
     if not (d.begin(seconds) and s.begin(seconds, None, d)):
         return
     t = Tables(s)
+    steps = [("direct", lambda by: d.turns()), ("follow", s.turns),
+             ("units", t.turn)]
+    say = None
+    if AN.interface(s):
+        # (as in answers.requests(): a run it gave records to is that run
+        # to follow.py as well)
+        whole = s.lengthened
+        s.lengthened = lambda w, dg: s.lit.get(w.key()) or whole(w, dg)
+        ask, say = AN._requests(s, time.time(), whole)
+        steps.append(("requests", ask))
+    n = len(steps)
     end, idle = g.t0 + seconds, 0
-    turn = max(seconds / 12, 10.0)
+    part = n * max(seconds / 12, 10.0)
+    found, spent = [0.0] * n, [1.0] * n
+    total, took, dead = [0] * n, [0.0] * n, set()
     while time.time() < end and idle < 2:
-        had = len(g.covered)
-        for step in (lambda x: d.turns(), s.turns, t.turn):
-            g.deadline = min(end, time.time() + turn)
-            c, t0 = len(g.covered), time.time()
-            step(g.deadline)
-            t.took.append((len(g.covered) - c, time.time() - t0))
-        idle = 0 if len(g.covered) > had else idle + 1
+        had = len(g.covered), len(g.witnesses)
+        for i, (name, step) in enumerate(steps):
+            if i in dead or time.time() >= end:
+                continue
+            rate = [(f + 1) / sp for f, sp in zip(found, spent)]
+            share = max(LEAST, rate[i] / sum(rate))
+            t0, c = time.time(), len(g.covered)
+            g.deadline = min(end, t0 + part * share)
+            try:
+                step(g.deadline)
+            except Exception as e:      # noqa: BLE001
+                import traceback
+                at = traceback.extract_tb(e.__traceback__)[-1]
+                g.log(f"units: {name} is stopped by {type(e).__name__} at "
+                      f"{at.filename.rsplit('/', 1)[-1]}:{at.lineno}; the "
+                      f"others go on")
+                dead.add(i)
+            used, got = time.time() - t0, len(g.covered) - c
+            total[i] += got
+            took[i] += used
+            found[i] = found[i] / 2 + got
+            spent[i] = spent[i] / 2 + max(used, 0.05)
+        idle = 0 if (len(g.covered), len(g.witnesses)) != had else idle + 1
     g.deadline = end
     d.end()
     s.end()
-    for i, what in enumerate(("direct", "follow", "units")):
-        g.log(f"units: {what}: {sum(x for x, _ in t.took[i::3])} outcomes in "
-              f"{sum(x for _, x in t.took[i::3]):.0f} s")
+    for i, (name, _) in enumerate(steps):
+        g.log(f"units: {name}: {total[i]} outcomes in {took[i]:.0f} s")
+    if say is not None:
+        say()
     t.say()
