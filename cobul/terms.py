@@ -771,12 +771,19 @@ class ToZ3:
     def __init__(self, z3, ctx):
         self.z3, self.ctx = z3, ctx
         self.z = {}
+        # (a condition is often "this and this and this ...", a chain a
+        # field's bytes long: its parts are kept, and one And is made
+        # of them where the chain is used, not one for every link)
+        self.chain = {}             # "and" node not made yet -> its parts
         self.vars = {}              # input number -> its Z3 constant
         self.opaque = {}            # Opaque number -> its output constants
 
     def one(self, x, kind):
         if type(x) is N:
-            return self.z[x.id]
+            r = self.z.get(x.id)
+            if r is None:
+                r = self.z[x.id] = self.z3.And(*self.chain.pop(x.id))
+            return r
         if kind == "t":
             return self.z3.BoolVal(bool(x), self.ctx)
         return self.z3.BitVecVal(x, 8 if kind == "b" else WIDTH, self.ctx)
@@ -797,10 +804,20 @@ class ToZ3:
         def wide(x):
             return z3.ZeroExt(WIDTH - 8, b(x))
 
+        chain = self.chain
         for n in cone(roots, z):
-            if n.id in z:
+            if n.id in z or n.id in chain:
                 continue
             op, a = n.op, n.a
+            if op == "and":
+                parts = []
+                for x in a:
+                    if type(x) is N and x.id in chain:
+                        parts += chain[x.id]
+                    else:
+                        parts.append(t(x))
+                chain[n.id] = parts
+                continue
             if op == "var":
                 r = self.vars[a[0]] = z3.BitVec(f"v{a[0]}", 8, self.ctx)
             elif op == "pick":

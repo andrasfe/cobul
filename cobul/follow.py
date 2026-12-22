@@ -827,19 +827,26 @@ class Reduced(T.ToZ3):
     solver is given what the question is about, not the whole run with
     every other byte of it held by an equation."""
 
-    def __init__(self, z3, ctx, m, lo, hi=None, among=None):
+    def __init__(self, z3, ctx, m, lo, hi=None, among=None, share=None):
         super().__init__(z3, ctx)
         self.m, self.lo, self.among = m, lo, among
         self.hi = FAR if hi is None else hi
+        # share: what was made of the terms that read changeable bytes
+        # only, by every converter of this context that was given it
+        # (each a `lo` of its own, no `hi`, no `among`): a term all of
+        # whose bytes are from this one's `lo` on is to it what it was
+        # to the one that made it, and is not made again.
+        self.share = share if hi is None and among is None else None
 
     def add(self, roots):
         z, m, lo, hi, among = self.z, self.m, self.lo, self.hi, self.among
-        span, seen = m.span, set()
+        span, seen, share = m.span, set(), self.share
         stack = [r for r in roots if type(r) is N]
+        made = []
         while stack:
             n = stack.pop()
             k = n.id
-            if k in z or k in seen:
+            if k in z or k in seen or k in self.chain:
                 continue
             seen.add(k)
             a, b = span(n)
@@ -847,9 +854,19 @@ class Reduced(T.ToZ3):
                     and n.a[0] not in among:
                 v = m.ev(n)
                 z[k] = self.one(v & 255 if n.kind == "b" else v, n.kind)
+            elif share is not None and a >= lo and k in share:
+                z[k] = share[k]
+                if n.op == "var":
+                    self.vars[n.a[0]] = share[k]
             else:
+                if share is not None and a >= lo:
+                    made.append(k)
                 stack.extend(T._args(n))
-        return super().add(roots)
+        r = super().add(roots)
+        for k in made:
+            if k in z:              # (not a chain that is not made yet)
+                share[k] = z[k]
+        return r
 
 
 HIST = {}
@@ -1785,7 +1802,8 @@ class Search:
                   f"of its input; followed with {len(m.phantoms)} records "
                   f"that do not exist, {getattr(m, 'dropped', 0)} of them "
                   f"not given (read after the last decision it had as the "
-                  f"run made it) ({m.nq} questions, "
+                  f"run made it) ({m.nq} questions, {m.n_late} of them "
+                  f"of records the solver had let go in {m.t_late:.1f} s; "
                   f"{time.time() - t0:.1f} s, {m.why}; {m.ti} of "
                   f"{len(m.targets)} of its own decisions, {m.off} not as "
                   f"it made them): its run "

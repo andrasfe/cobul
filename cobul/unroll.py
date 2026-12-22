@@ -455,6 +455,7 @@ class Unroll(FL.Follow):
         self.liked = []             # what is liked, for the solver: (its
         #                             name there, the input it is of, it)
         self.conv = None
+        self.zshare = None          # (FL.Reduced: terms made for the solver)
         self.kept = []              # the path's conditions, for the solver
         super().__init__(program, start, results, entry, real)
         self.by = self.until_       # (Follow.along: also up to the records)
@@ -597,7 +598,10 @@ class Unroll(FL.Follow):
                 self.zctx = z3.Context()
             # (what was given before the first input that can still be
             # asked for is what it is: a constant to the solver)
-            self.conv = FL.Reduced(z3, self.zctx, self, self.free0)
+            if self.zshare is None:
+                self.zshare = {}
+            self.conv = FL.Reduced(z3, self.zctx, self, self.free0,
+                                   share=self.zshare)
             self.solver = None
         if self.solver is None:
             self.solver = self.z3.Solver(ctx=self.conv.ctx)
@@ -1012,6 +1016,7 @@ class Relight(Unroll):
         # written under it "this if ..., else what it was", round after
         # round, and a routine with an EVALUATE of many names makes
         # terms of tens of thousands of nodes for each record)
+        self.n_late, self.t_late = 0, 0.0   # late(): times, seconds
         self.firm = 0               # records read when it last had one of the
         #                             run's own decisions as the run made it
         self.merge = False
@@ -1093,13 +1098,17 @@ class Relight(Unroll):
         sv.set("solve_eqs.context_solve", False)
         t0 = time.time()
         self.nq += 1
+        self.n_late += 1
 
         def zc(c):
             conv.add([c])
             return conv.one(c, "t")
         said = [zc(goal)]
         hi = max(free)
-        for c, v, _, _ in self.pc:
+        # (a condition that reads one of them was made after the record
+        # it is of was read)
+        since = max((k for at, k in self.starts if at <= lo), default=0)
+        for c, v, _, _ in self.pc[since:]:
             if self.top(c) >= lo and self.free_in(c, lo, hi, among=free):
                 said.append(zc(c if v else T.inv(c)))
         for i in free:
@@ -1125,6 +1134,7 @@ class Relight(Unroll):
             # what they were)
             self.renew()
         self.t_ask += time.time() - t0
+        self.t_late += time.time() - t0
         return ok
 
     def say(self, c, v):
