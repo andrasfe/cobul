@@ -923,6 +923,37 @@ def test_a_run_is_given_the_records_each_of_its_steps_asks_for(
     assert max(len(w["results"]) for w in witnesses(out)) >= 100
 
 
+def test_a_run_whose_requests_seek_their_record_is_given_those(
+        tmp_path_factory):
+    """programs/LENDING.cbl asks for everything through a routine of
+    its own, which is not what is counted (--skip-paragraphs): a
+    request seeks the next record that bears its name in a loop that
+    is gone into once before anything is read, takes the notes that
+    follow it, and holds the record after those for the next request;
+    once the file's end was found it is not read again.  Sixty
+    requests come before the first decision of the program itself.  A
+    run that found the end at its first READ does all of that without
+    input.  Followed with the records its requests ask for
+    (unroll.py's Relight) it has input to its end: no request's loop
+    is taken for one that is not left, and what the program decides
+    reads input."""
+    pytest.importorskip("z3")
+    out, rep = search(tmp_path_factory, "lending", own_program("LENDING"),
+                      method="follow", seconds=60,
+                      more=("--skip-paragraphs",
+                            "^(NEXT-CARD|SEEK-CARD|TAKE-NOTES|ASK-.*)$"))
+    assert rep["goal_outcomes_possible"] == 24
+    assert rep["goal_outcomes_covered"] >= 18
+    assert rep["stats"]["real_mismatch"] == 0
+    log = (out / "logs" / "witgen.log").read_text()
+    ended = [x for x in log.splitlines()
+             if "the model of such a run ended" in x][-1]
+    assert "a loop is not left" not in ended
+    assert "the run ended" in ended
+    # (a record for each of the 180 requests, and those held)
+    assert max(len(w["results"]) for w in witnesses(out)) >= 180
+
+
 def test_a_write_outside_a_table_is_followed(tmp_path_factory, capsys):
     """programs/PIGEONS.cbl puts what it reads into the element of a
     table that the record names, and looks at that element again,
