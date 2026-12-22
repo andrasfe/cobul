@@ -443,6 +443,7 @@ class Unroll(FL.Follow):
         #                              gone toward) wanted and not to be had
         self.changed = set()
         self.phantoms = []          # (first status byte, first record byte, n)
+        self.st_was = {}            # first status byte -> the status it had
         self.why = "the run ended"
         self.until_ = time.time() + seconds
         self.pinned, self.limited, self.zfree = set(), set(), set()
@@ -519,9 +520,12 @@ class Unroll(FL.Follow):
             # (what was worked out of this READ's status before it was
             # known to be the first that can be asked for: ev())
             self.hot = [k for k in self.val if k >= self.base_id]
+        # (the status the READ had, before anything is asked of it)
+        was = (self.conc[st[0].a[0]], self.conc[st[1].a[0]])
         got = super().no_record(m, s, file, k)
         if got is not None:
             self.phantoms.append((st[0].a[0], *got))
+            self.st_was[st[0].a[0]] = was
         return got
 
     # ........................................................ the solver
@@ -1008,6 +1012,8 @@ class Relight(Unroll):
         # written under it "this if ..., else what it was", round after
         # round, and a routine with an EVALUATE of many names makes
         # terms of tens of thousands of nodes for each record)
+        self.firm = 0               # records read when it last had one of the
+        #                             run's own decisions as the run made it
         self.merge = False
         self.ways = {}              # decision -> the ways the run made it
         #                             after the end of its input
@@ -1169,12 +1175,12 @@ class Relight(Unroll):
                     # where there was none: what it tests is written
                     # another way now, and that is as it should be)
                     if v == want or self.late(goal):
-                        self.row = 0
+                        self.row, self.firm = 0, len(self.phantoms)
                     else:
                         self.note("reads no input and goes another way", n)
                     return
                 if self.repair(goal) or self.late(goal):
-                    self.row = 0
+                    self.row, self.firm = 0, len(self.phantoms)
                     if self.merging:
                         self.must(goal, True)
                 else:
@@ -1258,8 +1264,13 @@ class Relight(Unroll):
         # where that one did not go the way it was to (the nearest such
         # way, if the run's next own decision is still come to by it);
         # else as the values say, unless that one is not come to so.
+        # (a writer is gone toward for a decision that has not gone its
+        # way yet, and no longer once it has: else every record after
+        # that is one more for what was wanted once)
         best = None
-        for arms in self.writers.values():
+        for wn, arms in self.writers.items():
+            if wn not in self.balked:
+                continue
             for arm, back in arms:
                 for mine, d_t, other in ((av, dv, False), (ao, do, True)):
                     if d_t >= INF:
@@ -1272,6 +1283,8 @@ class Relight(Unroll):
             # (only where the way on has nothing against it: a way
             # that the next decision of the run is not come to
             # forward by is not gone for what it writes)
+            if keep == best[1]:
+                self.note("goes toward what writes what a decision tests", n)
             keep = not best[1]
         if self.nq >= self.asked_most:
             self.why = "too many questions"
@@ -1394,6 +1407,18 @@ def relight(search, w, f, real, at, until=None):
         m.why = f"{type(e).__name__}: {e}"
     if not m.phantoms or not m.changed:
         return None
+    if m.why != "the run ended":
+        # The model stopped on its way.  The records it read after the
+        # last decision of the run's own that it had as the run made
+        # it are not given: nothing was asked of them yet, they hold
+        # what no program wrote, and the run that reads them goes
+        # where the run never went.  The READ finds the end there, as
+        # it did in the run, and the run goes on as it did.
+        for st, _, _ in m.phantoms[m.firm:]:
+            m.conc[st], m.conc[st + 1] = m.st_was[st]
+        m.dropped = len(m.phantoms) - m.firm
+        if not m.firm:
+            return None
     f2 = f
     if m.cut is not None:
         f2 = f.clone()

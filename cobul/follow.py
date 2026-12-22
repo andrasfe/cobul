@@ -1783,7 +1783,9 @@ class Search:
                         took - set(dg2.get("cov", ())))[:16]))
             g.log(f"follow: w{w.id or 0:04d}: {left} decisions after the end "
                   f"of its input; followed with {len(m.phantoms)} records "
-                  f"that do not exist ({m.nq} questions, "
+                  f"that do not exist, {getattr(m, 'dropped', 0)} of them "
+                  f"not given (read after the last decision it had as the "
+                  f"run made it) ({m.nq} questions, "
                   f"{time.time() - t0:.1f} s, {m.why}; {m.ti} of "
                   f"{len(m.targets)} of its own decisions, {m.off} not as "
                   f"it made them): its run "
