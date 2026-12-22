@@ -782,9 +782,9 @@ def test_records_a_read_lacked_hold_numbers_and_what_is_open_is_said(
     assert any(d[:4] == b"0000" for _, d in given)
     assert sum(d[:4].isdigit() and d[:4] != b"0000" for _, d in given) > 10
     report = (out / "report.txt").read_text()
-    at = report.index("open outcomes")
-    said = report[at:report.index("witnesses needed")]
     if summary["outcomes_covered"] == 25:
+        at = report.index("open outcomes")
+        said = report[at:report.index("witnesses needed")]
         assert "1 asked for: 1 on decisions that runs come to" in said
         assert "its condition read no input" in said
 

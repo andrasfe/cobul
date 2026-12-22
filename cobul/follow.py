@@ -37,6 +37,7 @@ Numbers and lines only; nothing is added to the witnesses.
 """
 from __future__ import annotations
 
+import bisect
 import os
 import time
 
@@ -155,6 +156,7 @@ class Follow(solve.Machine):
         self.pc = []            # (condition, how it went, decision or None)
         self.nres = 0
         self.vars_of = {}
+        self.spans = {}         # node id -> (first, last input byte it reads)
         self.goals = []         # (conditions before it, what to make true,
         #                          decision, way, place in the trail or None)
         self.merging = 0        # inside a decision both sides of which are run
@@ -741,6 +743,104 @@ class Follow(solve.Machine):
                 n.a[0] for n in T.cone([c]) if n.op == "var")
         return got
 
+    def span(self, root):
+        """(the first, the last) input byte a term reads; (FAR, -1)
+        where it reads none.  Worked out once for every node, from
+        those of its arguments: a term that is a thousand records deep
+        is not gone through again for each condition made of it."""
+        sp = self.spans
+        got = sp.get(root.id)
+        if got is not None:
+            return got
+        stack = [root]
+        while stack:
+            n = stack[-1]
+            if n.id in sp:
+                stack.pop()
+                continue
+            if n.op == "var":
+                sp[n.id] = (n.a[0], n.a[0])
+                stack.pop()
+                continue
+            lo, hi, ready = FAR, -1, True
+            for x in T._args(n):
+                at = sp.get(x.id)
+                if at is None:
+                    stack.append(x)
+                    ready = False
+                elif ready:
+                    if at[0] < lo:
+                        lo = at[0]
+                    if at[1] > hi:
+                        hi = at[1]
+            if ready:
+                sp[n.id] = (lo, hi)
+                stack.pop()
+        return sp[root.id]
+
+    def top(self, c):
+        """The last input byte a term reads, or -1: max(inputs_of(c),
+        default=-1)"""
+        return -1 if known(c) else self.span(c)[1]
+
+    def free_in(self, root, lo, hi=None, among=None):
+        """The input bytes from lo to hi (and in `among`, if given)
+        that a term reads.  What reads none of them is not gone into."""
+        hi = FAR if hi is None else hi
+        out, seen, stack = set(), set(), [root]
+        span = self.span
+        while stack:
+            n = stack.pop()
+            if type(n) is not N or n.id in seen:
+                continue
+            seen.add(n.id)
+            if n.op == "var":
+                i = n.a[0]
+                if lo <= i <= hi and (among is None or i in among):
+                    out.add(i)
+                continue
+            a, b = span(n)
+            if b < lo or a > hi:
+                continue
+            stack.extend(T._args(n))
+        return out
+
+
+FAR = 1 << 60
+
+
+class Reduced(T.ToZ3):
+    """Nodes as Z3 expressions for a question in which only some of the
+    input bytes may be other than they are in the run: those from `lo`
+    on (to `hi`; only those in `among`, if given).  What reads none of
+    them is its value in the run, a constant, and is not gone into: the
+    solver is given what the question is about, not the whole run with
+    every other byte of it held by an equation."""
+
+    def __init__(self, z3, ctx, m, lo, hi=None, among=None):
+        super().__init__(z3, ctx)
+        self.m, self.lo, self.among = m, lo, among
+        self.hi = FAR if hi is None else hi
+
+    def add(self, roots):
+        z, m, lo, hi, among = self.z, self.m, self.lo, self.hi, self.among
+        span, seen = m.span, set()
+        stack = [r for r in roots if type(r) is N]
+        while stack:
+            n = stack.pop()
+            k = n.id
+            if k in z or k in seen:
+                continue
+            seen.add(k)
+            a, b = span(n)
+            if b < lo or a > hi or n.op == "var" and among is not None \
+                    and n.a[0] not in among:
+                v = m.ev(n)
+                z[k] = self.one(v & 255 if n.kind == "b" else v, n.kind)
+            else:
+                stack.extend(T._args(n))
+        return super().add(roots)
+
 
 HIST = {}
 LET_GO = 3          # times the earlier conditions in the way are let go
@@ -774,6 +874,21 @@ MERGES = int(os.environ.get("FOLLOW_MERGES", 32))
 # a run where that read no input (Search.written), and of all outcomes
 WRITERS = 3
 WRITTEN = 16
+# is a record put in before the one a decision read, where what an
+# outcome tests is written under a way the run did not go
+# (Search.put_in)?  (1: only under a way the run had no record for)
+PUT_IN = int(os.environ.get("FOLLOW_PUT_IN", 2))
+# (the READs after the record put in that gave the run none: 0 as
+# unrolls() has them, more records each pass; 1 as many as a first
+# pass gives; 2 none)
+PUT_ONLY = int(os.environ.get("FOLLOW_PUT_ONLY", 1))
+# (measurement: 0 looks at the twelve arms nearest above a writer only,
+# as it was)
+ABOVE_ALL = int(os.environ.get("FOLLOW_ABOVE_ALL", 1))
+# (measurement: is a run that went a way which writes what an open
+# outcome on it tests, and that no run followed went, followed before
+# others that are alike?  Search.writes_new)
+PICK_WRITTEN = int(os.environ.get("FOLLOW_PICK_WRITTEN", 0))
 UNENDED = 64        # runs that did not end, made again when nothing is left
 BATCH = 32          # answers of one run that are run at a time
 ONE = 10.0          # seconds one run is followed for, at least
@@ -810,22 +925,84 @@ class Asker:
                       "live": 0, "pinned": 0, "let_go": 0}
         self.times, self.sizes = [], []
         self.prefix = [(d if w else T.inv(d)) for d, w, _, _ in m.pc]
-        self._reads = None
+        self._dead = (None, None)
+        self._convs = {}            # the bytes that may change -> Reduced
         self.digits = True          # numbers hold digits (Follow.numerals)
         self.softened = False       # ... and a question said so
 
-    @property
-    def reads(self):
-        """input byte -> the conditions that read it (made when a
-        question with the path kept is asked: it is the whole run)"""
-        if self._reads is None:
-            m = self.m
-            self.pvars = [m.inputs_of(d) for d in self.prefix]
-            self._reads = {}
-            for i, vs in enumerate(self.pvars):
-                for v in vs:
-                    self._reads.setdefault(v, []).append(i)
-        return self._reads
+    def before(self, k, free):
+        """The first k conditions of the path that read one of the
+        input bytes `free`, by number.  (Whether a node reads one is
+        worked out once for a set of bytes, from its arguments, and
+        only as far in as it can read one of them: Follow.span.)"""
+        if not k or not free:
+            return []
+        m, prefix = self.m, self.prefix
+        lo, hi = min(free), max(free)
+        key = (len(free), lo, hi, hash(frozenset(free)))
+        if self._dead[0] != key:
+            self._dead = (key, {})
+        memo = self._dead[1]        # node -> does it read one of them?
+        span, args, out = m.span, T._args, []
+        for i in range(k):
+            d = prefix[i]
+            if type(d) is not N:
+                continue
+            got = memo.get(d.id)
+            if got is None:
+                stack = [d]
+                while stack:
+                    n = stack[-1]
+                    if n.id in memo:
+                        stack.pop()
+                        continue
+                    if n.op == "var":
+                        memo[n.id] = n.a[0] in free
+                        stack.pop()
+                        continue
+                    a, b = span(n)
+                    if b < lo or a > hi:
+                        memo[n.id] = False
+                        stack.pop()
+                        continue
+                    hit, wait, at = False, False, len(stack) - 1
+                    for x in args(n):
+                        r = memo.get(x.id)
+                        if r:
+                            hit = True
+                            break
+                        if r is None:
+                            stack.append(x)
+                            wait = True
+                    if hit:
+                        memo[n.id] = True
+                        del stack[at:]
+                    elif not wait:
+                        memo[n.id] = False
+                        stack.pop()
+                got = memo[d.id]
+            if got:
+                out.append(i)
+        return out
+
+    def own(self, goal):
+        """(all the input bytes a goal reads)"""
+        return set(self.m.inputs_of(goal))
+
+    def only(self, goal, free):
+        """Does the goal read no input byte but those of `free`?"""
+        seen, stack = set(), [goal]
+        while stack:
+            n = stack.pop()
+            if type(n) is not N or n.id in seen:
+                continue
+            seen.add(n.id)
+            if n.op == "var":
+                if n.a[0] not in free:
+                    return False
+            else:
+                stack.extend(T._args(n))
+        return True
 
     def z(self, c):
         self.conv.add([c])
@@ -847,14 +1024,18 @@ class Asker:
     def solver(self):
         s = self.z3.Solver(ctx=self.ctx)
         s.set("timeout", int(self.seconds * 1000))
+        # (equalities under choices are not solved for before the
+        # search: on a term that is a choice inside a choice, a
+        # thousand deep, that step alone takes minutes, and the time
+        # above does not end it)
+        s.set("solve_eqs.context_solve", False)
         return s
 
     def around(self, k, own, free):
         """(the earlier conditions that read a byte that may change,
         what those bytes can be, the bytes that stay)"""
         m = self.m
-        idx = sorted({i for v in free for i in self.reads.get(v, ())
-                      if i < k}) if k else []
+        idx = self.before(k, free)
         lims = {}
         for i in free:
             x = m.lim.get(i)
@@ -864,27 +1045,37 @@ class Asker:
             if x is not None:
                 lims[id(x)] = x
                 self.softened = True
-        there = set(own)
-        for i in idx:
-            there |= self.pvars[i]
-        for x in lims.values():
-            there |= m.inputs_of(x)
-        self.sizes.append((len(idx), len(there)))
-        return idx, [self.z(x) for x in lims.values()], \
-            [self.zvar(i) == m.conc[i] for i in there - free]
+        self.sizes.append((len(idx), len(free)))
+        # (the bytes that stay are what they are: constants to the
+        # solver, in what is said from here on; see Reduced)
+        key = (len(free), min(free, default=FAR), max(free, default=-1),
+               hash(frozenset(free)))
+        self.conv = self._convs.pop(key, None)
+        if self.conv is None:
+            self.conv = Reduced(self.z3, self.ctx, m, key[1], key[2], free)
+            if len(self._convs) >= 8:
+                del self._convs[next(iter(self._convs))]
+        # (kept for the next question about the same bytes: what was
+        # said of them to the solver need not be made again)
+        self._convs[key] = self.conv
+        return idx, [self.z(x) for x in lims.values()], []
 
     def quick(self, goal):
         """(sat or not, {input byte: value})"""
         m, z3 = self.m, self.z3
         t0 = time.time()
-        own = set(m.inputs_of(goal))
         live = m.live(goal)
+        # (all it reads is gone through only where the bytes its value
+        # comes from are not enough: a term may read the whole run)
+        own = live if live and self.only(goal, live) else None
         r, new = "unsat", None
         # (with digits in the numbers; with any bytes where that has no
         # answer: a test of what a number holds wants them)
         for self.digits in (True, False):
             self.softened = False
-            for free in ([live, own] if live and live != own else [own]):
+            for free in ([live, None] if live and own is not live else [None]):
+                if free is None:
+                    own = free = self.own(goal) if own is None else own
                 _, lims, pins = self.around(0, own, free)
                 s = self.solver()
                 s.add(z3.And(self.z(goal), *lims, *pins))
@@ -916,15 +1107,16 @@ class Asker:
     def exact_(self, k, goal):
         m, z3 = self.m, self.z3
         z, prefix = self.z, self.prefix
-        own = set(m.inputs_of(goal))
         live = m.live(goal)
-        if live and live != own:
+        own = live if live and self.only(goal, live) else None
+        if live and own is not live:
             idx, lims, pins = self.around(k, own, live)
             s = self.solver()
             s.add(z3.And(z(goal), *lims, *pins, *[z(prefix[i]) for i in idx]))
             if str(s.check()) == "sat":
                 self.stats["live"] += 1
                 return "sat", self.answer(s, live), False
+        own = self.own(goal) if own is None else own
         idx, lims, pins = self.around(k, own, own)
         s = self.solver()
         s.add(z3.And(z(goal), *lims, *pins))
@@ -1194,6 +1386,9 @@ class Search:
                        "lost": 0, "no_end": 0}
         self.lit = {}               # tape -> (the witness with more input,
         #                             its run), or None (lengthened())
+        self.to_put = []            # (outcome, READ, arms): see put_in()
+        self.gone = set()           # the ways the runs followed went
+        self.set_of = {}            # decision -> Static.set_arms, as a set
         self.asked_at = {}          # tape -> where among its decisions the
         #                             run asked for each thing it was given
         self.done = set()           # the tapes that were run
@@ -1274,6 +1469,10 @@ class Search:
                             ("set", "what sets it asked {} times"),
                             ("set_ran", "{} such answers run"),
                             ("set_took", "{} of them took it"),
+                            ("put", "a record put in before the one that "
+                                    "says what sets it {} times"),
+                            ("put_ran", "{} such answers run"),
+                            ("put_took", "{} of them took it"),
                             ("asked", "asked {} times"),
                             ("none", "{} without an answer"),
                             ("same", "{} with an answer that was run before"),
@@ -1908,32 +2107,117 @@ class Search:
                 w2 = U.unroll(self, w1, f1, real1, x, log, until, put)
                 if put is not None:
                     st["puts"] += 1
-                if w2 is None or w2.key() in self.done:
-                    continue
-                self.done.add(w2.key())
-                t0 = time.time()
-                dg = self.plays([w2])[0]
-                st["t_run"] += time.time() - t0
-                st["runs"] += 1
-                trail = [tuple(y) for y in dg.get("trail", ())]
-                st["took"] += x in trail
-                if log:
-                    log(f"unroll: the answer's run: {len(trail)} decisions, "
-                        f"{len(dg.get('externals', ()))} results; the "
-                        f"outcome {'taken' if x in trail else 'not taken'}")
-                if dg.get("end") and g.shows_new(dg) and g.consider(
-                        w2, dg, ("followed past its records" if put is None
-                                 else f"a record put in before what READ "
-                                 f"{put} had") + f" toward decision "
-                        f"{x[0]} (line {self.line.get(x[0])}) "
-                        f"{'true' if x[1] else 'false'} from the run of "
-                        f"w{w1.id or 0:04d}", how="follow") is not None:
-                    st["kept"] += 1
-                    st["put_kept"] += put is not None
-                    w2.depth = 0
-                    w2.flipset = self.flipped(w2)
-                    self.new.append(w2)
+                self.ran_past(w1, x, put, w2, log)
         return bool(self.new)
+
+    def ran_past(self, w1, x, put, w2, log):
+        """(unrolls(), put_in(): the answer of a run followed past its
+        records toward the outcome x is run.  Did it take the outcome?)"""
+        g, st = self.g, self.ustats
+        if w2 is None or w2.key() in self.done:
+            return False
+        self.done.add(w2.key())
+        t0 = time.time()
+        dg = self.plays([w2])[0]
+        st["t_run"] += time.time() - t0
+        st["runs"] += 1
+        trail = [tuple(y) for y in dg.get("trail", ())]
+        st["took"] += x in trail
+        if log:
+            log(f"unroll: the answer's run: {len(trail)} decisions, "
+                f"{len(dg.get('externals', ()))} results; the "
+                f"outcome {'taken' if x in trail else 'not taken'}")
+        if dg.get("end") and g.shows_new(dg) and g.consider(
+                w2, dg, ("followed past its records" if put is None
+                         else f"a record put in before what READ "
+                         f"{put} had") + f" toward decision "
+                f"{x[0]} (line {self.line.get(x[0])}) "
+                f"{'true' if x[1] else 'false'} from the run of "
+                f"w{w1.id or 0:04d}", how="follow") is not None:
+            st["kept"] += 1
+            st["put_kept"] += put is not None
+            w2.depth = 0
+            w2.flipset = self.flipped(w2)
+            self.new.append(w2)
+        return x in trail
+
+    def read_by(self, m, f, c):
+        """The READ that gave the record a condition of the followed
+        run read (the last of them, where it read several): its number
+        among the things the run was given, or None."""
+        r = max((m.what[i][0] for i in m.inputs_of(c)), default=-1)
+        if 0 <= r < len(f.results):
+            had = f.results[r]
+            if " READ" in had.get("_cmd", "") \
+                    and str(had.get("status", "00"))[:1] == "0":
+                return r
+        return None
+
+    def put_at(self, m, f, key, ways, by, where):
+        """written(): the READs before which a record is put in for the
+        outcome `key` (put_in()), as (outcome, READ, arms to go toward).
+
+        ways: the ways the run did not go that lead to an arm which
+        writes what the outcome waits for (the arm itself, or the
+        nearest way above it that the run came to), each with the arms
+        to be had from there and the decision the last write is for.
+        The run came to the decision of such a way, time after time,
+        on what a READ gave it, and went the other way.  Changing that
+        record takes from the run what the record gave it; a record
+        put in before it is read by the same READ and comes to that
+        decision in its place, and the run has both.  The time that is
+        nearest before the decision the write is for is the place
+        (what is written there is still as it was written when it is
+        tested); of the ways, the few that are nearest so."""
+        out = []
+        for (a, way), (chain, anchor) in ways.items():
+            marks, best = where.get(anchor, ()), None
+            for x in by.get(a, ()):
+                i = bisect.bisect_right(marks, x[4])
+                if x[3] == way and i < len(marks) and (
+                        best is None or marks[i] - x[4] < best[0]):
+                    best = (marks[i] - x[4], x)
+            r = self.read_by(m, f, best[1][1]) if best is not None else None
+            if r is not None:
+                out.append((best[0], len(out), key, r, chain))
+        return [x[2:] for x in sorted(out)[:WRITERS]]
+
+    def put_in(self, w, f, real, puts, until):
+        """written(): what an outcome tests is written under a way the
+        run did not go.  Its decision, or the nearest above it that the
+        run came to, went the other way on what a READ gave it, and
+        changing that record takes from the run a record it had (what
+        it did with it is not done any more).  So a record that does
+        not exist is put in before it (unroll.unroll, put): it is read
+        by the same READ and comes to that decision in the other's
+        place, and it is asked to go toward the arm that writes, and
+        then to the outcome; what the run was given comes after it, as
+        it was.  puts: (outcome, the READ, the arms to go toward)."""
+        import unroll as U
+        g, st = self.g, self.ustats
+        if not puts:
+            return
+        if self.graph is None:
+            self.graph = U.Graph(self.p, g.ends)
+        log = g.log if os.environ.get("FOLLOW_TRACE") else None
+        for key, put, chain in puts:
+            # (of the time that runs followed past their records have)
+            if time.time() > until - 1 or st["t_pass"] + st["t_run"] \
+                    > U_SHARE * (time.time() - self.began) + 1:
+                break
+            if key in g.covered or (w.key(), key, put, chain) in self.udone \
+                    or key[0] not in self.graph.test:
+                continue
+            self.udone.add((w.key(), key, put, chain))
+            self.tell(key, "put")
+            st["gates"] += 1
+            st["puts"] += 1
+            w2 = U.unroll(self, w, f, real, key, log, until, put, [chain],
+                          only=PUT_ONLY)
+            if w2 is not None:
+                self.tell(key, "put_ran")
+            if self.ran_past(w, key, put, w2, log):
+                self.tell(key, "put_took")
 
     def ask(self, w, f, m, answers, until=None):
         """The answers for the run of w (f: as it was given) are run:
@@ -2032,9 +2316,10 @@ class Search:
         if sx is None:
             return
         can = {(x[2], x[3]) for x in m.goals}
-        at, by = {}, {}
+        at, by, where = {}, {}, {}
         for i, x in enumerate(real):
             at.setdefault(x, i)
+            where.setdefault(x[0], []).append(i)
         for x in m.goals:
             if x[4] is not None:
                 by.setdefault(x[2], []).append(x)
@@ -2046,7 +2331,7 @@ class Search:
         dull.sort(key=lambda k: (not g.is_goal(k[0]),
                                  self.told.get(k, {}).get("set", 0), k))
         ak, kids, done = Asker(m, self.z3, 0.5), [], set()
-        tried = []
+        tried, nearest = [], {}
         for key in dull:
             if time.time() > until or len(ak.times) >= WRITTEN:
                 break
@@ -2062,21 +2347,47 @@ class Search:
             # (what such a decision tests may have been set in its turn:
             # where nothing can be asked of it on this run either, the
             # ones before it)
-            under = set(sx.set_under(key[0]))
-            for d in list(under):
+            # (each arm with the arms to go toward from it, in the order
+            # they are to be had, the one that writes what the outcome's
+            # decision tests last; and the decision what it writes is
+            # for: the outcome's, or the one before it on this run)
+            via = {}
+            for arm in sx.set_arms(key[0]):
+                via.setdefault(arm, ((arm,), key[0]))
+            for arm in list(via):
+                d = arm[0]
                 if d not in by and ((d, True) in at or (d, False) in at):
-                    under |= sx.set_under(d)
+                    for arm2 in sx.set_arms(d):
+                        via.setdefault(arm2, ((arm2, *via[arm][0]), d))
+            under = {arm[0] for arm in via}
             # (and one that the run did not come to at all: the way to
             # it, at the nearest decision around it that the run did
             # come to and went the other way at)
-            toward = set()
-            for d in under:
+            toward = {}
+            for arm in via:
+                d = arm[0]
                 if (d, True) in at or (d, False) in at:
                     continue
-                for a, way in sx.above(d)[:12]:
-                    if (a, not way) in at:
-                        toward.add((a, way))
-                        break
+                if d not in nearest:
+                    # (however many are around it that the run did not
+                    # come to: a WHEN is under the other side of every
+                    # WHEN before it.  Once for the run.)
+                    nearest[d] = next(
+                        ((a, way) for a, way in (
+                            sx.above(d) if ABOVE_ALL else sx.above(d)[:12])
+                         if (a, not way) in at), None)
+                if nearest[d] is not None:
+                    toward.setdefault(nearest[d], via[arm])
+            if PUT_IN:
+                # (a record put in: toward an arm the run had no record
+                # for, and beside the record with which it went the
+                # other way at an arm's decision)
+                ways = dict(toward)
+                if PUT_IN > 1:
+                    for arm in via:
+                        if arm[0] in by:
+                            ways.setdefault(arm, via[arm])
+                self.to_put += self.put_at(m, f, key, ways, by, where)
             cands = sorted(
                 [x for d in under for x in by.get(d, ()) if x[4] < t]
                 + [x for a, way in toward for x in by.get(a, ())
@@ -2279,13 +2590,15 @@ class Search:
         g = self.g
         stale = {k for k, n in HIST.items() if n >= STALE}
         goal = {x for x in open_ if g.is_goal(x[0])}
-        fresh, best, top = open_ - stale, None, (0, 0, 0)
+        fresh, best, top = open_ - stale, None, (0, 0, 0, 0)
         for w in queue:
             if w.depth:
                 continue
             fl = w.flipset
-            score = (len(fl & goal & fresh), len(fl & fresh), len(fl & open_))
-            if score > (0, 0, 0) and (score > top or score == top and len(
+            score = (len(fl & goal & fresh),
+                     self.writes_new(w, fl & goal) if PICK_WRITTEN else 0,
+                     len(fl & fresh), len(fl & open_))
+            if score > (0, 0, 0, 0) and (score > top or score == top and len(
                     w.trail) <= len(best.trail)):
                 best, top = w, score
         on = next((w for w in reversed(queue)
@@ -2295,6 +2608,28 @@ class Search:
                 best is None or self.stats["t_on"] < SHARE * spent):
             return on
         return best
+
+    def writes_new(self, w, keys):
+        """(pick(), a measurement: FOLLOW_PICK_WRITTEN)  How many of
+        these open outcomes test something that is written under a way
+        the run of w went and no run followed so far did: on such a
+        run what the outcome's decision tests may read input, where on
+        the runs followed it did not."""
+        if self.static is None:
+            return 0
+        arms = getattr(w, "arms", None)
+        if arms is None:
+            arms = w.arms = frozenset(w.trail)
+        novel = arms - self.gone
+        if not novel:
+            return 0
+        n = 0
+        for d, _ in keys:
+            sa = self.set_of.get(d)
+            if sa is None:
+                sa = self.set_of[d] = frozenset(self.static.set_arms(d))
+            n += not sa.isdisjoint(novel)
+        return n
 
     def run(self, seconds, source=None):
         if self.begin(seconds, source):
@@ -2394,6 +2729,7 @@ class Search:
                 self.stats["not_followed"] += 1
                 continue
             m, f, real = got
+            self.gone |= set(real)
             was = dict(self.stats)
             self.met(m, real, open_)
             self.longer(w, f, m)
@@ -2441,8 +2777,11 @@ class Search:
                 f"{len(self.new)} to go on from; {len(g.covered)} outcomes")
             if w.depth:
                 self.stats["t_on"] += time.time() - t_run
-            if U_EACH and not w.depth:
+            puts, self.to_put = self.to_put, []
+            if puts or U_EACH and not w.depth:
                 del m, ak               # (their terms are gone after this)
+                self.put_in(w, f, real, puts, until)
+            if U_EACH and not w.depth:
                 self.unrolls(w, f, real, until)
             self.queue.extend(self.new)
             self.new = []

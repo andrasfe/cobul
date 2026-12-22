@@ -54,6 +54,9 @@ import follow as FL
 import solve
 
 INF = 10 ** 9
+ROUND = 10 ** 6         # what once more round a loop costs where the ways
+#                         are weighed by that first (Graph.cost: fwd=WEIGH)
+WEIGH = 2
 RECORDS = 24            # records that do not exist, a pass
 MOST = 4096             # ... where those were too few: twice as many
 #                         each time, up to this
@@ -346,7 +349,7 @@ class Graph:
             best = INF
             if n == goal:
                 best = 0
-            elif n == stop or n == avoid or fwd and n in self.backs:
+            elif n == stop or n == avoid or fwd is True and n in self.backs:
                 pass
             else:
                 c = self.call.get(n)
@@ -362,6 +365,10 @@ class Graph:
                             out = [(r, w)]
                 else:
                     out = self.succ[n]
+                    if fwd == WEIGH and n in self.backs:
+                        # (round a loop again: what it costs is counted
+                        # before the decisions)
+                        out = [(b, w + ROUND) for b, w in out]
                 for b, w in out:
                     if b in table:
                         best = min(best, w + table[b])
@@ -439,6 +446,11 @@ class Unroll(FL.Follow):
         self.why = "the run ended"
         self.until_ = time.time() + seconds
         self.pinned, self.limited, self.zfree = set(), set(), set()
+        self.zdone = set()          # inputs whose limits the solver was told
+        self.zpin = {}              # input -> (its value, that it has it)
+        self.zctx = None
+        self.hot = []               # ids of the values worked out that read
+        #                             an input that can still be asked for
         self.liked = []             # what is liked, for the solver: (its
         #                             name there, the input it is of, it)
         self.conv = None
@@ -504,6 +516,9 @@ class Unroll(FL.Follow):
             self.free0 = st[0].a[0]
             self.base_id = st[0].id
             self.solver = None
+            # (what was worked out of this READ's status before it was
+            # known to be the first that can be asked for: ev())
+            self.hot = [k for k in self.val if k >= self.base_id]
         got = super().no_record(m, s, file, k)
         if got is not None:
             self.phantoms.append((st[0].a[0], *got))
@@ -545,14 +560,45 @@ class Unroll(FL.Follow):
             acc += r
         return best
 
+    def ev(self, root):
+        """(Follow.ev; the values that an answer of the solver may
+        change are noted: only those are worked out again after one)"""
+        if known(root):
+            return root
+        val = self.val
+        if root.id in val:
+            return val[root.id]
+        seen, stack = {}, [root]
+        while stack:
+            n = stack.pop()
+            if n.id in seen or n.id in val:
+                continue
+            seen[n.id] = n
+            stack.extend(T._args(n))
+
+        def g(x):
+            return val[x.id] if type(x) is FL.N else x
+        conc, hot, f0, span = self.conc, self.hot, self.free0, self.span
+        for i in sorted(seen):
+            n = seen[i]
+            val[i] = conc[n.a[0]] if n.op == "var" else FL.node_value(n, g)
+            if f0 is not None and span(n)[1] >= f0:
+                hot.append(i)
+        return val[root.id]
+
     def zs(self):
         if self.conv is None:
             z3 = self.z3
-            self.conv = T.ToZ3(z3, z3.Context())
+            if self.zctx is None:
+                self.zctx = z3.Context()
+            # (what was given before the first input that can still be
+            # asked for is what it is: a constant to the solver)
+            self.conv = FL.Reduced(z3, self.zctx, self, self.free0)
             self.solver = None
         if self.solver is None:
             self.solver = self.z3.Solver(ctx=self.conv.ctx)
             self.solver.set("timeout", 1500)
+            self.solver.set("solve_eqs.context_solve", False)
         return self.solver
 
     def zc(self, c):
@@ -569,30 +615,28 @@ class Unroll(FL.Follow):
         exist are what they are, those that do not are what such an
         input can be"""
         s, out = self.zs(), []
-        for i in self.inputs_of(c):
-            if i < self.free0:
-                if i not in self.pinned:
-                    self.pinned.add(i)
-                    out.append(self.zvar(i) == self.conc[i])
-            else:
-                self.zfree.add(i)
-                x = self.lim.get(i)
-                if x is not None and id(x) not in self.limited:
-                    self.limited.add(id(x))
-                    for j in self.inputs_of(x):
-                        self.zfree.add(j)
-                    out.append(self.zc(x))
-                x = self.soft.get(i) if x is None else None
-                if x is not None and id(x) not in self.limited:
-                    # (digits, in a number: as long as that is to be
-                    # had.  The same byte may be part of a name where
-                    # the record is laid out another way)
-                    self.limited.add(id(x))
-                    for j in self.inputs_of(x):
-                        self.zfree.add(j)
-                    b = self.z3.Bool(f"d{i}", self.conv.ctx)
-                    out.append(self.z3.Implies(b, self.zc(x)))
-                    self.liked.append((f"d{i}", i, b))
+        f0 = self.free0
+        # (the inputs before f0 are constants to the solver: zs())
+        for i in sorted(self.free_in(c, f0)):
+            if i in self.zfree and i in self.zdone:
+                continue
+            self.zdone.add(i)
+            self.zfree.add(i)
+            x = self.lim.get(i)
+            if x is not None and id(x) not in self.limited:
+                self.limited.add(id(x))
+                self.zfree |= self.free_in(x, f0)
+                out.append(self.zc(x))
+            x = self.soft.get(i) if x is None else None
+            if x is not None and id(x) not in self.limited:
+                # (digits, in a number: as long as that is to be
+                # had.  The same byte may be part of a name where
+                # the record is laid out another way)
+                self.limited.add(id(x))
+                self.zfree |= self.free_in(x, f0)
+                b = self.z3.Bool(f"d{i}", self.conv.ctx)
+                out.append(self.z3.Implies(b, self.zc(x)))
+                self.liked.append((f"d{i}", i, b))
         if out:
             s.add(*out)
 
@@ -622,7 +666,7 @@ class Unroll(FL.Follow):
         if known(c):
             return
         self.pc.append((c, bool(v), n, len(self.trail) - 1))
-        if self.free0 is not None and max(self.inputs_of(c), default=-1) \
+        if self.free0 is not None and self.top(c) \
                 >= self.free0:
             s = self.zs()
             self.around(c)
@@ -638,31 +682,40 @@ class Unroll(FL.Follow):
             return bool(goal)
         if self.ev(goal):
             return True
-        own = self.inputs_of(goal)
-        if self.free0 is None or max(own, default=-1) < self.free0:
+        if self.free0 is None or self.top(goal) < self.free0:
             return False
         z3, s = self.z3, self.zs()
         t0 = time.time()
         self.nq += 1
         self.around(goal)
         zg = self.zc(goal)
-        free = {i for i in own if i >= self.free0}
+        free = self.free_in(goal, self.free0)
         s.push()
         try:
             s.add(zg)
             s.push()
-            s.add(*[self.zvar(i) == self.conc[i] for i in self.zfree - free])
+            # (the other inputs as they are: what says so is made once
+            # for a value of an input, not for every question)
+            pins, conc, held = [], self.conc, self.zpin
+            for i in self.zfree - free:
+                p = held.get(i)
+                if p is None or p[0] != conc[i]:
+                    p = held[i] = (conc[i], self.zvar(i) == conc[i])
+                pins.append(p[1])
+            s.add(*pins)
+            asked = free
             if not self.goes(s, free):
                 s.pop()
                 self.nq += 1
                 if not self.goes(s, free):
                     return False
                 model = s.model()
+                asked = self.zfree
             else:
                 model = s.model()
                 s.pop()
             new = {}
-            for i in self.zfree:
+            for i in asked:
                 v = model.eval(self.zvar(i), model_completion=True).as_long()
                 if v != self.conc[i]:
                     new[i] = v
@@ -671,8 +724,13 @@ class Unroll(FL.Follow):
             self.t_ask += time.time() - t0
         self.conc.update(new)
         self.changed |= set(new)
-        base = self.base_id
-        self.val = {k: v for k, v in self.val.items() if k < base}
+        if new:
+            # (the values that read an input that can still be asked
+            # for: ev())
+            val = self.val
+            for k in self.hot:
+                val.pop(k, None)
+            self.hot = []
         self.real = None            # (another run than the witness's now)
         return True
 
@@ -749,6 +807,13 @@ class Unroll(FL.Follow):
         if self.distance(arm_v, True, tnode) >= INF \
                 and self.distance(arm_o, True, tnode) < INF:
             return False
+        # Neither way comes to it without going round a loop again (it
+        # is outside a loop that both are in, or it is that loop's own
+        # test): then not round one loop more than the other way needs.
+        rv = self.distance(arm_v, WEIGH, tnode)
+        ro = self.distance(arm_o, WEIGH, tnode)
+        if ro < INF and rv // ROUND > ro // ROUND:
+            return False
         return True
 
     def steer(self, n, c, s):
@@ -769,7 +834,7 @@ class Unroll(FL.Follow):
         v = bool(self.ev(c))
         k = len(self.choices)
         keep, dv, do = self.choose(g.arm.get((n, v)), g.arm.get((n, not v)))
-        if known(c) or max(self.inputs_of(c), default=-1) < self.free0:
+        if known(c) or self.top(c) < self.free0:
             # (nothing to choose: but a way that would have been chosen
             # and is not to be had is what the next pass begins with)
             if keep is False:
@@ -784,6 +849,11 @@ class Unroll(FL.Follow):
                 self.why = f"decision {self.target[0]} is not come to " \
                     f"from decision {n}"
                 raise Stop
+            # (it went this way: the times it did not go it, when
+            # it was to, are over.  A loop that is gone into once
+            # before a record lets it be left is left each time)
+            self.again.pop((n, not v), None)
+            self.had_after(n, v)
             return
         if self.nq >= self.asked_most:
             self.why = "too many questions"
@@ -801,8 +871,19 @@ class Unroll(FL.Follow):
                 if dv >= INF:
                     self.why = f"no way on at decision {n}"
                     raise Stop
+        self.again.pop((n, not went), None)
+        self.had_after(n, went)
         self.choices.append((k, n, went, v, not keep,
                              do if went == v else dv))
+
+    def had_after(self, n, went):
+        """A way that was wanted at a decision and not to be had there
+        (failed) is had after all when the decision goes that way the
+        next time it is come to: it is not what the pass lacked, and
+        the next passes are not for it."""
+        if self.failed:
+            self.failed = [x for x in self.failed
+                           if x[1] != n or x[2] != went]
 
     def steer_file(self, x, good, exc, s):
         if self.free0 is None:
@@ -812,7 +893,7 @@ class Unroll(FL.Follow):
                 and not known(exc):
             if self.arrive(exc if self.target[1] else T.inv(exc), True):
                 return
-        if known(good) or max(self.inputs_of(good), default=-1) < self.free0:
+        if known(good) or self.top(good) < self.free0:
             return
         g = self.graph
         ok, on = g.farm.get(id(x), (None, None))
@@ -918,7 +999,6 @@ class Relight(Unroll):
         self.starts = []            # (first status byte, conditions so far) of
         #                             each record that does not exist
         self.first0 = None          # the first input that does not exist
-        self.filing = False         # at a READ (steer_file)
         self.begun = 0              # ... the first the solver knows of
         super().__init__(*a, **k)
         self.ways = {}              # decision -> the ways the run made it
@@ -964,11 +1044,12 @@ class Relight(Unroll):
         is kept).  What was given before them is what it is."""
         first, pc = self.starts[self.begun]
         self.free0 = first
-        self.solver = None
+        self.solver = self.conv = None
         self.kept, self.liked = [], []
         self.pinned, self.limited, self.zfree = set(), set(), set()
+        self.zdone, self.zpin = set(), {}
         for c, v, _, _ in self.pc[pc:]:
-            if max(self.inputs_of(c), default=-1) >= first:
+            if self.top(c) >= first:
                 self.say(c, v)
 
     def late(self, goal):
@@ -979,38 +1060,45 @@ class Relight(Unroll):
         those, every other input being what it is.  (So what holds of
         the path so far still holds: a condition that reads none of
         them is not touched.)"""
-        if self.first0 is None or known(goal):
+        if self.first0 is None or known(goal) \
+                or self.top(goal) < self.first0:
             return False
-        own = set(self.inputs_of(goal))
-        free = {i for i in own if i >= self.first0}
-        if not any(i < self.free0 for i in free):
+        free = self.free_in(goal, self.first0)
+        if not free or min(free) >= self.free0:
             return False
         if self.nq >= self.asked_most:
             return False
         z3 = self.z3
         self.zs()
-        sv = z3.Solver(ctx=self.conv.ctx)
+        # (only those inputs are other than they are: all else is a
+        # constant to this solver)
+        lo = min(free)
+        conv = FL.Reduced(z3, self.zctx, self, lo, among=free)
+        sv = z3.Solver(ctx=conv.ctx)
         sv.set("timeout", 1500)
+        sv.set("solve_eqs.context_solve", False)
         t0 = time.time()
         self.nq += 1
-        said, other = [self.zc(goal)], set(own - free)
+
+        def zc(c):
+            conv.add([c])
+            return conv.one(c, "t")
+        said = [zc(goal)]
         for c, v, _, _ in self.pc:
-            ins = self.inputs_of(c)
-            if not free.isdisjoint(ins):
-                said.append(self.zc(c if v else T.inv(c)))
-                other.update(i for i in ins if i not in free)
+            if self.top(c) >= lo and self.free_in(c, lo, among=free):
+                said.append(zc(c if v else T.inv(c)))
         for i in free:
             x = self.lim.get(i)
             if x is not None:
-                said.append(self.zc(x))
-                other.update(j for j in self.inputs_of(x) if j not in free)
+                said.append(zc(x))
         sv.add(*said)
-        sv.add(*[self.zvar(i) == self.conc[i] for i in other])
         ok = str(sv.check()) == "sat"
         if ok:
             model, new = sv.model(), {}
             for i in free:
-                v = model.eval(self.zvar(i), model_completion=True).as_long()
+                if i not in conv.vars:
+                    continue
+                v = model.eval(conv.vars[i], model_completion=True).as_long()
                 if v != self.conc[i]:
                     new[i] = v
             self.conc.update(new)
@@ -1067,8 +1155,7 @@ class Relight(Unroll):
                 goal = c if want else T.inv(c)
                 if self.merging:
                     goal = T.both(s.guard, goal)
-                if known(goal) or max(self.inputs_of(goal),
-                                      default=-1) < self.free0:
+                if known(goal) or self.top(goal) < self.free0:
                     # (nothing to ask.  Not as it went, with a record
                     # where there was none: what it tests is written
                     # another way now, and that is as it should be)
@@ -1109,8 +1196,7 @@ class Relight(Unroll):
                 self.note("the run's next decisions are not come to from", n)
                 self.not_had()
                 return
-        free = not known(c) and max(self.inputs_of(c),
-                                    default=-1) >= self.free0
+        free = not known(c) and self.top(c) >= self.free0
         keep = self.as_values(av, ao, self.tnode)
         # One of the run's own that is not where the run was next (the
         # model is not always where it is taken to be: the run with
@@ -1194,27 +1280,6 @@ class Relight(Unroll):
         self.choices.append((k, n, went, v, not keep,
                              do if went == v else dv))
 
-    def as_values(self, arm_v, arm_o, tnode):
-        """choose(), toward the place `tnode`: as the values say; but
-        not into a way from which it is not come to; not once more
-        round a loop where the other way comes to it without; and,
-        where neither way comes to it without going round a loop (it
-        is outside a loop that both ways are in: a request made in
-        every round of one), by the nearer way: the way out of the
-        loop within, not once more round that one.  (A READ gets its
-        record all the same: steer_file.)"""
-        dv = self.distance(arm_v, tnode=tnode)
-        do = self.distance(arm_o, tnode=tnode)
-        if dv >= INF:
-            return None if do >= INF else False
-        fv = self.distance(arm_v, True, tnode)
-        fo = self.distance(arm_o, True, tnode)
-        if fv >= INF and fo < INF:
-            return False
-        if fv >= INF and fo >= INF and do < dv and not self.filing:
-            return False
-        return True
-
     def note(self, how, n):
         """(counted for the log: what did not go as it was to, where)"""
         self.notes[how, n] = self.notes.get((how, n), 0) + 1
@@ -1240,13 +1305,12 @@ class Relight(Unroll):
         there = self.there
         if over:
             self.there = False
-        self.filing = True
         try:
             super().steer_file(x, good, exc, s)
         finally:
-            self.there, self.filing = there, False
+            self.there = there
         if self.free0 is not None and self.there and not known(good) \
-                and max(self.inputs_of(good), default=-1) >= self.free0 \
+                and self.top(good) >= self.free0 \
                 and self.ev(good):
             # (the record is there, and stays: what is asked for later
             # is not had by taking it away again)
@@ -1315,9 +1379,17 @@ def relight(search, w, f, real, at, until=None):
     return FL.child_of(p, m, f2, m.answer()), m
 
 
-def unroll(search, w, f, real, target, log=None, until=None, put=None):
+def unroll(search, w, f, real, target, log=None, until=None, put=None,
+           first=(), only=False):
     """The run of w followed toward `target` (decision, way) past its
     records.  Gives the witness to run, or None; search.ustats counts.
+
+    first: ways to go toward before the target, known beforehand (the
+    arms that write what it tests, in the order they are to be had:
+    Search.written): the pass with those is made before any other.
+    only: the READs after the record put in that gave the run no record
+    are given as many records as a first pass gives, and no more (1);
+    none at all (2).
 
     put: the number, among the things the run was given, of a READ.  A
     record that does not exist is put in before the one that READ had,
@@ -1357,9 +1429,18 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None):
         had = had[:put] + ["10"] + had[put:]
         modes = [True]
     # (the passes to make, those of the first list first)
-    qs = [[(t, [target], RECORDS) for t in modes], [], [], [], []]
+    some = 1 if only == 2 else RECORDS
+    qs = [[(t, [target], some) for t in modes], [], [], [], []]
     seen, n_pass = {(target,)}, 0
     why, ways, grown = {}, search.uways, set()
+    for chain in reversed(first):
+        new = [*chain, target]
+        if all(graph.test.get(a[0]) is not None for a in new) \
+                and len(new) <= DEEP and (True, *new) not in seen:
+            seen.add((True, *new))
+            for arm, nxt in zip(new, new[1:]):
+                why.setdefault(arm, nxt[0])
+            qs[0].insert(0, (True, new, some))
     began = time.time()
     # (a pass follows the run up to its records first: in a large
     # program that alone takes a while, so the times are a part of the
@@ -1447,7 +1528,7 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None):
             events.append((m.missed[0], m.missed[1][0], m.missed[1], None))
         events.sort(key=lambda x: x[0])
         events = events[:2]
-        if m.more <= 0 and records < MOST \
+        if m.more <= 0 and records < MOST and not only \
                 and (there, records, *targets) not in grown:
             # (it had no more records to give: once more with twice as
             # many; after what else there is to try, unless nothing else
