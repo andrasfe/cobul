@@ -983,6 +983,37 @@ def test_requests_without_uncounted_code_is_the_follow_search(
     assert "the search is follow.py's" in log
 
 
+def test_a_request_that_reads_one_record_and_keeps_nothing(tmp_path_factory):
+    """programs/BRIDGE.cbl: the routine that is not counted reads one
+    record for each request and holds nothing for the next; when the
+    file is at its end it is not read again.  What a request is to
+    return is asked of the routine itself, gone through from the
+    storage the run had (answers.realize), and a run whose input ended
+    is given a record for each request after it (answers.Chain):
+    nothing is taken of how a routine reads."""
+    pytest.importorskip("z3")
+    out, rep = search(tmp_path_factory, "bridge", own_program("BRIDGE"),
+                      method="requests", seconds=60,
+                      more=("--skip-paragraphs",
+                            "^(GET-TICKET|CHECK-TICKET)$"))
+    assert rep["goal_outcomes_possible"] == 40
+    assert rep["goal_outcomes_covered"] >= 38
+    assert rep["stats"]["real_mismatch"] == 0
+
+
+def test_a_request_that_reads_a_group_of_records(tmp_path_factory):
+    """programs/TILLROLL.cbl: each request reads the lines of one
+    basket, as many as there are up to the line that closes it, and
+    returns a count and sums of them."""
+    pytest.importorskip("z3")
+    out, rep = search(tmp_path_factory, "tillroll", own_program("TILLROLL"),
+                      method="requests", seconds=90,
+                      more=("--skip-paragraphs", "^(TAKE-BASKET|ONE-LINE)$"))
+    assert rep["goal_outcomes_possible"] == 34
+    assert rep["goal_outcomes_covered"] >= 27
+    assert rep["stats"]["real_mismatch"] == 0
+
+
 def test_a_write_outside_a_table_is_followed(tmp_path_factory, capsys):
     """programs/PIGEONS.cbl puts what it reads into the element of a
     table that the record names, and looks at that element again,
