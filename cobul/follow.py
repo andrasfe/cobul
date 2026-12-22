@@ -1548,10 +1548,15 @@ class Search:
             for i, x in reads:
                 if i < len(at) and not got(x) \
                         and i > last.get(x.get("_name"), -1):
-                    return i, len(d.get("trail", ())) - at[i]
+                    # (the decisions that are asked for: a run may go
+                    # on for long in code that is not counted, and that
+                    # is not the program going on without input)
+                    return i, sum(1 for n, _ in list(
+                        d.get("trail", ()))[at[i]:] if g.is_goal(n))
             return None, 0
         j, left = dark(dg)
-        if j is None or left < DARK or left * 4 < len(dg.get("trail", ())):
+        if j is None or left < DARK or left * 4 < sum(
+                1 for n, _ in dg.get("trail", ()) if g.is_goal(n)):
             return w, dg
         base = as_given(dg)
         took = {x for x in dg.get("cov", ()) if g.is_goal(x[0])}
