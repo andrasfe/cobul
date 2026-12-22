@@ -1183,6 +1183,8 @@ class Search:
         self.uwhy = {}              # how a pass ended -> times
         self.lwhy = {}              # how a run given the records it asks
         #                             for ended (relit()) -> times
+        self.lgone = {}             # decision the run came to and its run
+        #                             with those records did not -> times
         self.lstats = {"tried": 0, "records": 0, "questions": 0,
                        "own": 0, "of": 0, "off": 0, "taken": 0, "end": 0,
                        "lost": 0, "no_end": 0}
@@ -1487,11 +1489,17 @@ class Search:
         gone = len(came - {n for n, _ in dg2.get("cov", ())})
         far = gone > max(3, len(came) // 10)
         ls = self.lstats
-        kind = "".join("N" if c.isdigit() else c
-                       for c in str(m.why).split(":")[0])
-        while "NN" in kind:
-            kind = kind.replace("NN", "N")
+        kind = str(m.why).split(":")[0]
+        if m.at_loop is not None:
+            n, arms = m.at_loop
+            kind += f" (line {self.line.get(n)}; what it tests is written " \
+                f"under " + (", ".join(
+                    f"{d} {'true' if o else 'false'} (line {self.line.get(d)})"
+                    for d, o in arms) or "no decision") + ")"
         self.lwhy[kind] = self.lwhy.get(kind, 0) + 1
+        if dg2.get("end"):
+            for n in came - {n for n, _ in dg2.get("cov", ())}:
+                self.lgone[n] = self.lgone.get(n, 0) + 1
         ls["tried"] += 1
         ls["records"] += len(m.phantoms)
         ls["questions"] += m.nq
@@ -1536,7 +1544,7 @@ class Search:
         if not dg2.get("end") or left2 >= left or far:
             return None
         if left2 >= DARK and again > 0 and time.time() < g.deadline \
-                and m.ti * 4 >= len(m.phantoms):
+                and str(m.why) in ("its time was up", "too many questions"):
             # (the model did not get to the run's end: on from where
             # it got to, with the records it has by now)
             w3 = w2.clone(w2.origin)
@@ -2438,6 +2446,13 @@ class Search:
             log("follow: the model of such a run ended: " + "; ".join(
                 f"{n} {why}" for why, n in sorted(
                     self.lwhy.items(), key=lambda x: -x[1])[:8]))
+            if self.lgone:
+                log("follow: decisions the run came to and its run with "
+                    "those records did not: " + ", ".join(
+                        f"{n} (line {self.line.get(n)}) {k} times"
+                        for n, k in sorted(self.lgone.items(),
+                                           key=lambda x: -x[1])[:10])
+                    + f"; {len(self.lgone)} in all")
         u = self.ustats
         if u["passes"]:
             log(f"unroll: {u['gates']} times a run was followed past its "

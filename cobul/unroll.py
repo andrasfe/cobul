@@ -860,6 +860,10 @@ WINDOW = 4              # records that do not exist whose bytes can still be
 #                         ones before them are what they are
 LIT = 20000             # questions, for a run given input to its end
 LOST = 40               # ... of its own decisions not had, in a row: its end
+IDLE = 512              # ... records read without coming to its next one
+STAYS = 3               # times a loop is not left before the READ in it
+#                         is let find the end, where that writes what the
+#                         loop tests
 
 
 class Relight(Unroll):
@@ -899,12 +903,17 @@ class Relight(Unroll):
     def __init__(self, *a, is_goal, static=None, **k):
         self.is_goal = is_goal
         self.off = 0                # the run's own decisions not had as it made them
+        self.idle = 0               # records read since the last of them
         self.row = 0                # ... in a row
         self.static = static        # direct.py's Static, or None
         self.balked = {}             # decision that reads no input and did
         #                             not go the way it was to -> times
         self.writers = {}           # ... -> [(the place of an arm that
         #                             writes what it tests, its own place)]
+        self.enders = {}            # ... -> the places of the READs' "no
+        #                             record" that write what it tests
+        self.at_loop = None         # (the decision of a loop that was not
+        #                             left, the arms that write what it tests)
         self.starts = []            # (first status byte, conditions so far) of
         #                             each record that does not exist
         self.begun = 0              # ... the first the solver knows of
@@ -912,6 +921,7 @@ class Relight(Unroll):
         self.aim()
 
     def aim(self):
+        self.idle = 0
         if self.ti < len(self.targets):
             self.target = self.targets[self.ti]
             self.tnode = self.graph.test.get(self.target[0])
@@ -924,6 +934,11 @@ class Relight(Unroll):
     def no_record(self, m, s, file, k):
         got = super().no_record(m, s, file, k)
         if got is not None:
+            self.idle += 1
+            if self.idle > IDLE:
+                self.why = "records are read and the run's next decision " \
+                    "is not come to"
+                raise Stop
             self.starts.append((m.status[0].a[0], len(self.pc)))
             if len(self.starts) - self.begun >= 2 * WINDOW:
                 # (not at every record: the solver is told again what
@@ -1034,12 +1049,18 @@ class Relight(Unroll):
                 if self.balked[n] > AGAIN:
                     self.why = f"a loop is not left at decision {n}"
                     self.loops = True
+                    self.at_loop = (n, [a for a in self.static.set_arms(n)[:8]]
+                                    if self.static is not None else [])
                     raise Stop
                 if n not in self.writers and self.static is not None:
-                    self.writers[n] = [
-                        (g.arm[a], g.test.get(n))
-                        for a in self.static.set_arms(n)[:8]
-                        if a in g.arm and a[0] not in g.fdec]
+                    arms = [a for a in self.static.set_arms(n)[:8]
+                            if a in g.arm]
+                    self.writers[n] = [(g.arm[a], g.test.get(n))
+                                       for a in arms if a[0] not in g.fdec]
+                    # (a READ's "no record" may be what writes it: a
+                    # loop over a file, left at its end)
+                    self.enders[n] = {g.arm[a] for a in arms
+                                      if a[0] in g.fdec}
             else:
                 self.balked.pop(n, None)
             return
@@ -1075,6 +1096,10 @@ class Relight(Unroll):
             else:
                 self.off += 1
                 self.not_had()
+        if went != v or keep:
+            # (it went the way it was to: a loop that has to be gone
+            # into once before a record lets it be left is left)
+            self.balked.pop(n, None)
         self.choices.append((k, n, went, v, not keep,
                              do if went == v else dv))
 
@@ -1089,7 +1114,20 @@ class Relight(Unroll):
             raise Stop
 
     def steer_file(self, x, good, exc, s):
-        super().steer_file(x, good, exc, s)
+        # A loop that is not left though it is given records, and whose
+        # test reads what this READ writes when it finds no record: it
+        # is a loop over the file, and the end of the file is its end.
+        end = self.graph.farm.get(id(x), (None, None))[1]
+        over = end is not None and any(
+            k >= STAYS and end in self.enders.get(n, ())
+            for n, k in self.balked.items())
+        there = self.there
+        if over:
+            self.there = False
+        try:
+            super().steer_file(x, good, exc, s)
+        finally:
+            self.there = there
         if self.free0 is not None and self.there and not known(good) \
                 and max(self.inputs_of(good), default=-1) >= self.free0 \
                 and self.ev(good):
