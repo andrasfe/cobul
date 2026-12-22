@@ -1662,8 +1662,21 @@ def _requests(search, t_begin, whole=None):
             for ti, d, way, new in out_a:
                 if tries.get((d, way), 0) >= TRIES:
                     continue
+                if any(not (isinstance(ma.what[i][0], tuple)
+                            and ma.what[i][0][0] == "ans") for i in new):
+                    # (bytes of the tape itself, read by the program's
+                    # own code: follow.py's turn asks about those)
+                    n["answers_of_bytes"] = n.get("answers_of_bytes", 0) + 1
+                    continue
                 keys = sorted({(ma.what[i][0][1], *ma.what[i][1])
                                for i in new}, reverse=True)
+                if not keys:
+                    # (an answer that changes nothing no request gave:
+                    # the model has the decision another way than the
+                    # run; nothing to make a tape of)
+                    n["answers_of_nothing"] = n.get(
+                        "answers_of_nothing", 0) + 1
+                    continue
                 if len(keys) > PARTS:
                     continue
                 plan[d, way] = [(k, base, lo, [new.get(i, ma.conc[i])
