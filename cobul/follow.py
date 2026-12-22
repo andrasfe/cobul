@@ -869,6 +869,77 @@ class Reduced(T.ToZ3):
         return r
 
 
+class Computed:
+    """What a question reads that has no formula (terms.Opaque: NUMVAL-C,
+    a MOVE to an edited item): the runtime computes it.  To the solver its
+    result is any bytes at all until it is told: results of inputs that
+    are usual for it, first, and after each answer the true result of the
+    inputs of that answer, where the solver took another (wrong())."""
+
+    def __init__(self, z3, conv, roots):
+        self.z3, self.conv = z3, conv
+        self.ops = sorted({n.a[0] for n in T.cone(roots)
+                           if n.op == "opaque"})
+
+    def same(self, i, data):
+        o, conv, z3 = T.Opaque.made[i], self.conv, self.z3
+        conv.add([x for x in o.inputs if type(x) is N])
+        return z3.And(*[conv.one(x, "b") == d for x, d in zip(
+            o.inputs, data) if type(x) is N], z3.BoolVal(True, conv.ctx))
+
+    def told(self, i, data):
+        o, z3 = T.Opaque.made[i], self.z3
+        res = o(data)
+        return z3.Implies(self.same(i, data), z3.And(
+            *[z == res[j] for j, z in self.conv.opaque.get(i, {}).items()],
+            z3.BoolVal(True, self.conv.ctx)))
+
+    def usual(self):
+        """(what is told before anything is asked)"""
+        out = []
+        for i in self.ops:
+            o = T.Opaque.made[i]
+            for data in dict.fromkeys([*solve.typical(o.what, o),
+                                       *list(o.results)[-30:]]):
+                if len(data) == len(o.inputs) and all(
+                        type(x) is N or x & 255 == d
+                        for x, d in zip(o.inputs, data)):
+                    out.append(self.told(i, data))
+        return out
+
+    def wrong(self, model, m, new):
+        """What the solver is to be told after an answer: nothing where
+        every result it took is the true one."""
+        if not self.ops:
+            return []
+        out, conc, val = [], m.conc, m.val
+        m.conc, m.val = dict(conc), {}
+        m.conc.update(new)
+        try:
+            for i in self.ops:
+                o = T.Opaque.made[i]
+                outs = self.conv.opaque.get(i, {})
+                data = bytes((m.ev(x) if type(x) is N else x) & 255
+                             for x in o.inputs)
+                took = {j: model.eval(z, model_completion=True).as_long()
+                        for j, z in outs.items()}
+                res = o(data)
+                if all(res[j] == v for j, v in took.items()):
+                    continue
+                out.append(self.told(i, data))
+                if o.back:
+                    # (the result it would like: what could give that?)
+                    d = o.back(bytes(took.get(j, 0) for j in range(o.n)),
+                               data)
+                    if d is not None and all(type(x) is N or x & 255 == y
+                                             for x, y in zip(o.inputs, d)):
+                        out.append(self.told(i, d))
+        finally:
+            m.conc, m.val = conc, val
+        return out
+
+
+TOLD = 16           # times a question is asked again for what it computes
 HIST = {}
 LET_GO = 3          # times the earlier conditions in the way are let go
 WIDE = 4096         # bytes of an item a CALL could have set, at most
@@ -1048,6 +1119,23 @@ class Asker:
                 new[i] = v
         return new
 
+    def asked(self, s, free, roots, on=()):
+        """A question, and again with what the runtime computes for its
+        answer, until that is what the answer took: (sat or not, {input
+        byte: value})"""
+        c, first = Computed(self.z3, self.conv, roots), True
+        for _ in range(TOLD):
+            r = str(s.check(*on))
+            if r != "sat":
+                return r, None
+            new = self.answer(s, free)
+            say = c.wrong(s.model(), self.m, new)
+            if not say:
+                return r, new
+            s.add(*say, *(c.usual() if first else ()))
+            first = False
+        return "unknown", None
+
     def solver(self):
         s = self.z3.Solver(ctx=self.ctx)
         s.set("timeout", int(self.seconds * 1000))
@@ -1106,9 +1194,8 @@ class Asker:
                 _, lims, pins = self.around(0, own, free)
                 s = self.solver()
                 s.add(z3.And(self.z(goal), *lims, *pins))
-                r = str(s.check())
+                r, new = self.asked(s, free, [goal])
                 if r == "sat":
-                    new = self.answer(s, free)
                     self.stats["quick"] += 1
                     break
             if r == "sat" or not self.softened:
@@ -1140,9 +1227,10 @@ class Asker:
             idx, lims, pins = self.around(k, own, live)
             s = self.solver()
             s.add(z3.And(z(goal), *lims, *pins, *[z(prefix[i]) for i in idx]))
-            if str(s.check()) == "sat":
+            got, new = self.asked(s, live, [goal, *[prefix[i] for i in idx]])
+            if got == "sat":
                 self.stats["live"] += 1
-                return "sat", self.answer(s, live), False
+                return "sat", new, False
         own = self.own(goal) if own is None else own
         idx, lims, pins = self.around(k, own, own)
         s = self.solver()
@@ -1154,10 +1242,11 @@ class Asker:
             on[i] = b
         r = "unsat"
         for n_ in range(LET_GO + 1):
-            r = str(s.check(*on.values()))
+            r, new = self.asked(s, own, [goal, *[prefix[i] for i in idx]],
+                                on.values())
             if r == "sat":
                 self.stats["let_go" if n_ else "pinned"] += 1
-                return r, self.answer(s, own), n_ > 0
+                return r, new, n_ > 0
             core = [int(str(b)[1:]) for b in s.unsat_core()] \
                 if r == "unsat" else []
             if not core:

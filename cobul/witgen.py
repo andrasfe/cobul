@@ -3224,7 +3224,8 @@ def main(argv=None) -> int:
                     help="the decisions of paragraphs whose name matches "
                     "do not count and are not aimed at")
     ap.add_argument("--method", choices=("paragraph", "direct", "both",
-                                         "follow", "all", "requests"),
+                                         "follow", "all", "requests",
+                                         "units"),
                     default="paragraph",
                     help="how to search: paragraph (fuzz a paragraph, then "
                     "find the inputs that give it those values), direct "
@@ -3370,6 +3371,10 @@ def main(argv=None) -> int:
                 import follow
                 g.find_unreachable(a.seconds)
                 answers.requests(follow.Search(g), a.seconds, a.follow_from)
+            elif a.method == "units":
+                import units
+                g.find_unreachable(a.seconds)
+                units.run(g, a.seconds)
             elif a.method == "all":
                 import follow
                 from direct import Direct

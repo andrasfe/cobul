@@ -438,6 +438,26 @@ def solved(z3, mr, out, hard, note=lambda *a: None):
             sv.add(z3.Implies(b, z3.And(*[conv.one(c, "t")
                                           for c in soft.values()],
                                         z3.BoolVal(True, ctx))))
+    comp, first = FL.Computed(z3, conv, [*conv.told, *roots]), True
+    for _ in range(FL.TOLD):
+        new = asked_for(z3, mr, sv, liked, slots, zv, note)
+        if new is None:
+            return None
+        say = comp.wrong(sv.model(), mr, new)
+        if not say:
+            return new
+        # (what the runtime computes for that answer is another result
+        # than the solver took: it is told, and asked again)
+        note("gate_computed")
+        sv.add(*say, *(comp.usual() if first else ()))
+        first = False
+    return None
+
+
+def asked_for(z3, mr, sv, liked, slots, zv, note):
+    """(solved(): the question, and what is let go until it has an
+    answer)"""
+    ctx, free = sv.ctx, sorted(mr.loose)
     r = "unsat"
     for _ in range(LIKED):
         note("gate_asked")
