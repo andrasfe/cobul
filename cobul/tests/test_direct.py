@@ -954,6 +954,35 @@ def test_a_run_whose_requests_seek_their_record_is_given_those(
     assert max(len(w["results"]) for w in witnesses(out)) >= 180
 
 
+def test_decisions_asked_in_terms_of_what_requests_answer(tmp_path_factory):
+    """--method requests on programs/LENDING.cbl: the program's own
+    decisions are asked in terms of what each PERFORM of the routine
+    that is not counted answers (answers.py), and each answer is made
+    a tape at that request (a record changed, or one put in).  All of
+    the program's outcomes, without the search over tape bytes."""
+    pytest.importorskip("z3")
+    out, rep = search(tmp_path_factory, "lending2", own_program("LENDING"),
+                      method="requests", seconds=60,
+                      more=("--skip-paragraphs",
+                            "^(NEXT-CARD|SEEK-CARD|TAKE-NOTES|ASK-.*)$"))
+    assert rep["goal_outcomes_covered"] == rep["goal_outcomes_possible"] == 24
+    assert rep["stats"]["real_mismatch"] == 0
+    log = (out / "logs" / "witgen.log").read_text()
+    assert "requests: 24 counted outcomes" in log
+
+
+def test_requests_without_uncounted_code_is_the_follow_search(
+        tmp_path_factory):
+    """--method requests where all code is counted: there is no
+    request to ask about, and the search is follow.py's."""
+    pytest.importorskip("z3")
+    out, rep = search(tmp_path_factory, "bakery2", own_program("BAKERY"),
+                      method="requests", seconds=40)
+    assert rep["outcomes_covered"] == rep["outcomes_possible"] == 46
+    log = (out / "logs" / "witgen.log").read_text()
+    assert "the search is follow.py's" in log
+
+
 def test_a_write_outside_a_table_is_followed(tmp_path_factory, capsys):
     """programs/PIGEONS.cbl puts what it reads into the element of a
     table that the record names, and looks at that element again,

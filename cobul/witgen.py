@@ -3206,7 +3206,7 @@ def main(argv=None) -> int:
                     help="the decisions of paragraphs whose name matches "
                     "do not count and are not aimed at")
     ap.add_argument("--method", choices=("paragraph", "direct", "both",
-                                         "follow", "all"),
+                                         "follow", "all", "requests"),
                     default="paragraph",
                     help="how to search: paragraph (fuzz a paragraph, then "
                     "find the inputs that give it those values), direct "
@@ -3219,7 +3219,11 @@ def main(argv=None) -> int:
                     "are worked out and run; follow.py.  Starts from the "
                     "witnesses of --from when given.  Needs z3), or all "
                     "(direct and follow in turns, each from all the "
-                    "witnesses there are)")
+                    "witnesses there are), or requests (an experiment, "
+                    "for a program with code that is not counted: its "
+                    "own decisions are asked in terms of what each "
+                    "PERFORM of such code answers, and each answer is "
+                    "made a tape there; then follow.  answers.py)")
     ap.add_argument("--ends", action="append", default=[], metavar="NAME",
                     help="a program whose CALL does not return, like an "
                     "abend routine (may be repeated; CEE3ABD and ILBOABN0 "
@@ -3323,7 +3327,7 @@ def main(argv=None) -> int:
         return 0
     try:
         try:
-            if a.follow_from and a.method != "follow":
+            if a.follow_from and a.method not in ("follow", "requests"):
                 g.given(a.follow_from)
             if a.method in ("direct", "both"):
                 from direct import Direct
@@ -3343,6 +3347,11 @@ def main(argv=None) -> int:
                 import follow
                 g.find_unreachable(a.seconds)
                 follow.Search(g).run(a.seconds, a.follow_from)
+            elif a.method == "requests":
+                import answers
+                import follow
+                g.find_unreachable(a.seconds)
+                answers.requests(follow.Search(g), a.seconds, a.follow_from)
             elif a.method == "all":
                 import follow
                 from direct import Direct
