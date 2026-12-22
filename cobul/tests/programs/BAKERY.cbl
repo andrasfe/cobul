@@ -4,9 +4,10 @@
       * the day's slips twice: for the flour slip that bears the
       * batch's number, and then for the reading of the oven the batch
       * goes into.  The two are told apart in different ways, and a
-      * slip that is not the one looked for is passed over.  When the
-      * slips are at their end the batch is baked as usual, and so is
-      * every batch after it.
+      * slip that is not the one looked for is passed over (that the
+      * oven's reading was found is said by a paragraph of its own).
+      * When the slips are at their end the batch is baked as usual,
+      * and so is every batch after it.
        ENVIRONMENT DIVISION.
        INPUT-OUTPUT SECTION.
        FILE-CONTROL.
@@ -41,6 +42,7 @@
        01  DOOR                PIC X VALUE 'S'.
        01  RYE-BATCHES         PIC 9(3) VALUE 0.
        01  HOT-BATCHES         PIC 9(3) VALUE 0.
+       01  OVENS-READ          PIC 9(3) VALUE 0.
        PROCEDURE DIVISION.
        MAIN-PARA.
            OPEN INPUT SLIP-FILE
@@ -123,7 +125,7 @@
                     MOVE 'Y' TO NO-MORE
                  NOT AT END
                     IF OV-TAG = 'OVEN' AND OV-LETTER = OVEN-LETTER
-                       MOVE 'Y' TO FOUND-IT
+                       PERFORM OVEN-FOUND
                        MOVE OV-DOOR TO DOOR
                        IF OV-HEAT IS NUMERIC
                           MOVE OV-HEAT TO HEAT
@@ -131,3 +133,7 @@
                     END-IF
               END-READ
            END-PERFORM.
+       OVEN-FOUND.
+           ADD 1 TO OVENS-READ
+           DISPLAY 'READING OF OVEN ' OVEN-LETTER
+           MOVE 'Y' TO FOUND-IT.

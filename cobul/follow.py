@@ -1449,7 +1449,7 @@ class Search:
             best = lit
         return self.lit_as(w, best)
 
-    def relit(self, w, dg, j, left, took, few, dark, again=3):
+    def relit(self, w, dg, j, left, took, few, dark, again=12):
         """lengthened(): the run with the records it asks for after the
         end of its input, as far as the model gets (unroll.relight).
         (witness, run, outcomes asked for that it takes no more, what
@@ -1457,7 +1457,8 @@ class Search:
         import unroll as U
         g = self.g
         spent = time.time() - self.began
-        if self.stats.get("t_lit", 0.0) > 0.3 * spent + 20:
+        if self.stats.get("t_lit", 0.0) > 0.3 * spent + 2 * max(
+                U.PASS_SECONDS, self.seconds / 30):
             return None
         f = w.clone()
         f.id, f.results, f.rules = w.id, as_given(dg), []
@@ -1477,6 +1478,14 @@ class Search:
         self.stats["runs"] += 1
         lost = len(took - set(dg2.get("cov", ()))) if dg2.get("end") else -1
         left2 = dark(dg2)[1] if dg2.get("end") else -1
+        # (Is it that run, with more of its input?  What the run was
+        # given before is as it was, so up to there it is.  After it,
+        # outcomes the run took because there was no record are not
+        # taken any more, and that is as it should be: it is that run
+        # if it comes to the decisions the run came to.)
+        came = {n for n, _ in took}
+        gone = len(came - {n for n, _ in dg2.get("cov", ())})
+        far = gone > max(3, len(came) // 10)
         ls = self.lstats
         kind = "".join("N" if c.isdigit() else c
                        for c in str(m.why).split(":")[0])
@@ -1493,7 +1502,7 @@ class Search:
             ls["no_end"] += 1
         elif left2 >= left:
             pass
-        elif lost > max(few, len(took) // 3):
+        elif far:
             ls["lost"] += 1
         else:
             ls["taken"] += 1
@@ -1524,15 +1533,10 @@ class Search:
                   + (f"has {left2} left, takes {lost} of {len(took)} "
                      f"outcomes no more" if dg2.get("end")
                      else "does not end"))
-        # (Each record was asked for so that the run's own decisions
-        # go as they went, and the ones before it are as they were: it
-        # is that run.  What it takes no more is what the run took
-        # because there was no record; a third of all it took is more
-        # than that.)
-        if not dg2.get("end") or left2 >= left \
-                or lost > max(few, len(took) // 3):
+        if not dg2.get("end") or left2 >= left or far:
             return None
-        if left2 >= DARK and again > 0 and time.time() < g.deadline:
+        if left2 >= DARK and again > 0 and time.time() < g.deadline \
+                and m.ti * 4 >= len(m.phantoms):
             # (the model did not get to the run's end: on from where
             # it got to, with the records it has by now)
             w3 = w2.clone(w2.origin)
@@ -2429,7 +2433,7 @@ class Search:
                 f"{ls['of']} of its decisions come to, {ls['off']} not had "
                 f"as it made them; its run taken {ls['taken']} times "
                 f"({ls['end']} with input to its end), {ls['lost']} times "
-                f"it took too few of the outcomes the run took, "
+                f"it did not come to the decisions the run came to, "
                 f"{ls['no_end']} times it did not end")
             log("follow: the model of such a run ended: " + "; ".join(
                 f"{n} {why}" for why, n in sorted(

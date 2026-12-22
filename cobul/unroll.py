@@ -439,7 +439,8 @@ class Unroll(FL.Follow):
         self.why = "the run ended"
         self.until_ = time.time() + seconds
         self.pinned, self.limited, self.zfree = set(), set(), set()
-        self.liked = []
+        self.liked = []             # what is liked, for the solver: (its
+        #                             name there, the input it is of, it)
         self.conv = None
         self.kept = []              # the path's conditions, for the solver
         super().__init__(program, start, results, entry, real)
@@ -548,7 +549,9 @@ class Unroll(FL.Follow):
         if self.conv is None:
             z3 = self.z3
             self.conv = T.ToZ3(z3, z3.Context())
-            self.solver = z3.Solver(ctx=self.conv.ctx)
+            self.solver = None
+        if self.solver is None:
+            self.solver = self.z3.Solver(ctx=self.conv.ctx)
             self.solver.set("timeout", 1500)
         return self.solver
 
@@ -587,27 +590,28 @@ class Unroll(FL.Follow):
                     self.limited.add(id(x))
                     for j in self.inputs_of(x):
                         self.zfree.add(j)
-                    b = self.z3.Bool(f"d{len(self.liked)}", self.conv.ctx)
+                    b = self.z3.Bool(f"d{i}", self.conv.ctx)
                     out.append(self.z3.Implies(b, self.zc(x)))
-                    self.liked.append(b)
+                    self.liked.append((f"d{i}", i, b))
         if out:
             s.add(*out)
 
-    def goes(self, s):
+    def goes(self, s, own=()):
         """Is what the solver was told to be had?  With what is only
-        liked (around()) as far as that goes: what stands against it is
-        left out, then all of it."""
-        liked = list(self.liked)
-        for _ in range(4):
+        liked (around()) as far as that goes: where it is not, without
+        what is liked of the inputs asked about (own) and what the
+        solver says stands against it; then without any of it."""
+        liked = self.liked
+        for _ in range(3):
             if not liked:
                 break
-            if str(s.check(*self.kept, *liked)) == "sat":
+            if str(s.check(*self.kept, *[b for _, _, b in liked])) == "sat":
                 # (what was left out is not to be had from here on:
                 # the path is one on which it does not hold)
                 self.liked = liked
                 return True
             core = {str(b) for b in s.unsat_core()}
-            fewer = [b for b in liked if str(b) not in core]
+            fewer = [x for x in liked if x[0] not in core and x[1] not in own]
             if len(fewer) == len(liked):
                 return False        # (not for what is liked)
             liked = fewer
@@ -648,10 +652,10 @@ class Unroll(FL.Follow):
             s.add(zg)
             s.push()
             s.add(*[self.zvar(i) == self.conc[i] for i in self.zfree - free])
-            if not self.goes(s):
+            if not self.goes(s, free):
                 s.pop()
                 self.nq += 1
-                if not self.goes(s):
+                if not self.goes(s, free):
                     return False
                 model = s.model()
             else:
@@ -896,7 +900,7 @@ class Relight(Unroll):
         self.off = 0                # the run's own decisions not had as it made them
         self.row = 0                # ... in a row
         self.static = static        # direct.py's Static, or None
-        self.stuck = {}             # decision that reads no input and did
+        self.balked = {}             # decision that reads no input and did
         #                             not go the way it was to -> times
         self.writers = {}           # ... -> [(the place of an arm that
         #                             writes what it tests, its own place)]
@@ -924,7 +928,9 @@ class Relight(Unroll):
                 if first > self.free0:
                     # what was given before it is what it is from here on
                     self.free0 = first
-                    self.conv = self.solver = None
+                    # (a solver of its own for what is left; what the
+                    # conditions are to it is kept)
+                    self.solver = None
                     self.kept, self.liked = [], []
                     self.pinned, self.limited, self.zfree = set(), set(), set()
                     for c, v, _, _ in self.pc[pc:]:
@@ -1019,8 +1025,8 @@ class Relight(Unroll):
             # what writes the things it tests is gone toward from now
             # on, before it is come to again)
             if keep is False:
-                self.stuck[n] = self.stuck.get(n, 0) + 1
-                if self.stuck[n] > AGAIN:
+                self.balked[n] = self.balked.get(n, 0) + 1
+                if self.balked[n] > AGAIN:
                     self.why = f"a loop is not left at decision {n}"
                     self.loops = True
                     raise Stop
@@ -1030,7 +1036,7 @@ class Relight(Unroll):
                         for a in self.static.set_arms(n)[:8]
                         if a in g.arm and a[0] not in g.fdec]
             else:
-                self.stuck.pop(n, None)
+                self.balked.pop(n, None)
             return
         # Toward a way that writes what a decision further on tests,
         # where that one did not go the way it was to (the nearest such
@@ -1046,7 +1052,10 @@ class Relight(Unroll):
                         self.distance(mine, True, tnode=arm)
                     if d < INF and (best is None or d < best[0]):
                         best = (d, other)
-        if best is not None:
+        if keep and best is not None:
+            # (only where the way on has nothing against it: a way
+            # that the next decision of the run is not come to
+            # forward by is not gone for what it writes)
             keep = not best[1]
         if self.nq >= self.asked_most:
             self.why = "too many questions"

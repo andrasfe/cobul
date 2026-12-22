@@ -905,8 +905,10 @@ def test_a_run_is_given_the_records_each_of_its_steps_asks_for(
     """programs/BAKERY.cbl looks through its file twice at each of
     fifty steps, for two kinds of record that are told apart in
     different ways (a letter and a number; a word and a letter, where
-    the number of the other kind is), and takes the end of the file as
-    nothing special.  No one rule says what the records are to hold.
+    the number of the other kind is; that one was found is said in the
+    statement that finds it, or by a paragraph performed there), and
+    takes the end of the file as nothing special.  No one rule says
+    what the records are to hold.
     The run is followed with a record at each READ that got none, each
     asked for so that what the run did after the end of its input goes
     as it went (unroll.py's Relight): then all it does reads input."""
