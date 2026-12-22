@@ -1458,8 +1458,10 @@ class Search:
         is left of the run after its input) or None."""
         import unroll as U
         g = self.g
-        spent = time.time() - self.began
-        if self.stats.get("t_lit", 0.0) > 0.3 * spent + 2 * max(
+        # (a share of the search's time, and early: what a run with
+        # input to its end shows is what the rest of the search asks
+        # about)
+        if self.stats.get("t_lit", 0.0) > 0.3 * self.seconds + 2 * max(
                 U.PASS_SECONDS, self.seconds / 30):
             return None
         f = w.clone()

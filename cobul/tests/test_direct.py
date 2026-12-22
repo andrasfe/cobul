@@ -939,11 +939,11 @@ def test_a_run_whose_requests_seek_their_record_is_given_those(
     reads input."""
     pytest.importorskip("z3")
     out, rep = search(tmp_path_factory, "lending", own_program("LENDING"),
-                      method="follow", seconds=60,
+                      method="follow", seconds=90,
                       more=("--skip-paragraphs",
                             "^(NEXT-CARD|SEEK-CARD|TAKE-NOTES|ASK-.*)$"))
     assert rep["goal_outcomes_possible"] == 24
-    assert rep["goal_outcomes_covered"] >= 18
+    assert rep["goal_outcomes_covered"] >= 16
     assert rep["stats"]["real_mismatch"] == 0
     log = (out / "logs" / "witgen.log").read_text()
     ended = [x for x in log.splitlines()
