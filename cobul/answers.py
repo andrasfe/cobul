@@ -32,10 +32,9 @@ import solve
 import terms as T
 import unroll as U
 
-SEEDS = 8               # witnesses the search of requests begins with
 TRIES = 3               # times an outcome's answer is made a tape
 PARTS = 12              # requests an answer may name, at most
-SHARE = 0.9             # of the search's time, before follow.py's own
+LEAST = 0.15            # of a turn's time, for the search that finds less
 
 
 class Answers(FL.Follow):
@@ -360,7 +359,7 @@ def put_toward(search, w, f, real, put, targets):
 
 def requests(search, seconds, source=None):
     """--method requests: a search with REQUESTS as the inputs of the
-    program's own code, then follow.py's own.
+    program's own code, taking turns with follow.py's own.
 
     Where --skip-paragraphs / --goal-lines leave code that is not
     counted, a counted decision is asked in terms of what the requests
@@ -384,21 +383,33 @@ def requests(search, seconds, source=None):
     witness and is followed in its turn (most open outcomes first).  A
     run is first given the records it asks for after the end of its
     input (Search.lengthened): a request that got no record has no
-    READ to put one in at.  With no code that is not counted, and when
-    the runs to go on from are done, the search is follow.py's."""
+    READ to put one in at.  With no code that is not counted the search
+    is follow.py's; else the two take turns, each with the witnesses
+    of both (see below)."""
     g, p, log = search.g, search.p, search.g.log
     if not search.begin(seconds, source):
         return
     t_begin = time.time()
     until = g.t0 + seconds
     sizes = interface(search)
-    if sizes:
-        sizes.sort()
-        log(f"requests: {len(sizes)} kinds of request; the items one may "
-            f"set that open decisions test: least {sizes[0]}, median "
-            f"{sizes[len(sizes) // 2]}, most {sizes[-1]}")
+    if not sizes:
+        log("requests: no code that is not counted is performed from code "
+            "that is: the search is follow.py's")
+        search.turns(until)
+        search.end()
+        return
+    sizes.sort()
+    log(f"requests: {len(sizes)} kinds of request; the items one may "
+        f"set that open decisions test: least {sizes[0]}, median "
+        f"{sizes[len(sizes) // 2]}, most {sizes[-1]}")
+    go, say = _requests(search, t_begin)
+
+    def count():
+        return sum(1 for x in g.covered if g.is_goal(x[0]))
+
+    def mine(stop):
         try:
-            _requests(search, min(until, t_begin + SHARE * seconds), t_begin)
+            go(stop)
         except Exception as e:      # noqa: BLE001
             # (an experiment: what it could not do is said, and the
             # search goes on as follow.py's)
@@ -407,15 +418,44 @@ def requests(search, seconds, source=None):
             log(f"requests: stopped by {type(e).__name__} at "
                 f"{at.filename.rsplit('/', 1)[-1]}:{at.lineno}; the search "
                 f"goes on as follow.py's")
-    else:
-        log("requests: no code that is not counted is performed from code "
-            "that is: the search is follow.py's")
-    if time.time() < until:
-        search.turns(until)
+            dead.append(1)
+    # The two searches take turns, each with the witnesses of both: a
+    # run this one cannot ask anything of (it comes to nothing that is
+    # counted) may lead follow.py to one it can, and a request made to
+    # answer gives follow.py a run whose decisions read input.  The
+    # time of a turn goes by what each found in its turns so far, the
+    # last ones counting most (LEAST of it at least); one that had
+    # nothing to do leaves its time to the other.
+    steps = (mine, search.turns)
+    found, spent, dead = [0.0, 0.0], [1.0, 1.0], []
+    part = max(seconds / 10, 4.0)
+    while time.time() < until:
+        c0, w0, early = count(), len(g.witnesses), 0
+        for i in (0, 1):
+            now = time.time()
+            if now >= until or (i == 0 and dead):
+                early += 1
+                continue
+            rate = [(found[j] + 1) / spent[j] for j in (0, 1)]
+            share = 1.0 if dead else min(1 - LEAST, max(
+                LEAST, rate[i] / (rate[0] + rate[1])))
+            stop = min(until, now + part * share)
+            c1 = count()
+            steps[i](stop)
+            used = time.time() - now
+            found[i] = found[i] / 2 + count() - c1
+            spent[i] = spent[i] / 2 + max(used, 0.01)
+            early += time.time() < stop - 0.5
+        if not any(g.is_goal(d) for d, _ in search.open()):
+            break
+        if early == 2 and count() == c0 and len(g.witnesses) == w0:
+            break                   # (neither has a run to go on from)
+    say()
     search.end()
 
 
-def _requests(search, until, t_begin):
+def _requests(search, t_begin):
+    """(a turn of the search of requests, until a time; what it did)"""
     g, p, log = search.g, search.p, search.g.log
     sx, z3 = search.static, search.z3
     if search.graph is None:
@@ -428,7 +468,7 @@ def _requests(search, until, t_begin):
               run=0.0, put=0.0)
     n = dict(followed=0, asked=0, answers=0, parts=0, from_tape=0,
              to_put=0, tapes=0, took=0, kept=0, puts=0, put_ok=0, runs=0,
-             as_before=0, as_before_took=0)
+             as_before=0, as_before_took=0, not_followed=0)
     tries, templ, shapes = {}, {}, {}
     loose_arms = sorted(a for a in set(sx.own_w) | set(sx.own_p)
                         if not g.is_goal(a[0]) and a[0] in graph.test)
@@ -440,13 +480,31 @@ def _requests(search, until, t_begin):
         n["runs"] += 1
         return dg2
 
-    queue, done = [], set()
+    done, lit_ = set(), {}          # (lit_: runs made here -> their digest)
+    pend, seen = [], [0]            # witnesses not gone on from yet
 
     def keep(w2, dg2, why):
         if dg2.get("end") and g.shows_new(dg2) and g.consider(
                 w2, dg2, why, how="follow") is not None:
             n["kept"] += 1
-            queue.append((w2, dg2, True))
+            lit_[w2.key()] = dg2
+
+    def pick(op):
+        """The run to go on from: of the witnesses (those of follow.py
+        too) the one with most open outcomes that are asked for on the
+        decisions it comes to, those that had no answer on other runs
+        last."""
+        for w in g.witnesses[seen[0]:]:
+            pend.append((w, w.key(), search.flipped(w)))
+        seen[0] = len(g.witnesses)
+        pend[:] = [r for r in pend if r[1] not in done]
+        fresh = op - {k for k, c in FL.HIST.items() if c >= FL.STALE}
+        best, top = None, (0, 0)
+        for r in pend:
+            score = (len(r[2] & fresh), len(r[2] & op))
+            if score > top:
+                best, top = r, score
+        return best
 
     def goals():
         return {x for x in search.open() if g.is_goal(x[0])}
@@ -504,234 +562,236 @@ def _requests(search, until, t_begin):
             out.append(new)
         return out
 
-    # the runs to begin with: those that take most of what is asked for
-    for w in g.witnesses[:SEEDS]:
-        if time.time() > until:
-            break
-        dg = play(w)
-        if dg.get("end"):
-            queue.append((w, dg, False))
-    while queue and time.time() < until:
-        op = goals()
-        if not op:
-            break
-        queue.sort(key=lambda r: -len({(d, not v) for d, v in r[1].get(
-            "cov", ())} & op))
-        w, dg, lit = queue.pop(0)
-        if w.key() in done:
-            continue
-        done.add(w.key())
-        if not lit:
-            # (a request that got no record has no READ to put one in at)
+    def go(until):
+        while time.time() < until:
+            op = goals()
+            r = pick(op) if op else None
+            if r is None:
+                return
+            w, key, _ = r
+            done.add(key)
+            lit = key in lit_
+            dg = lit_.pop(key, None)
+            if dg is None:
+                dg = play(w)
+                if not dg.get("end"):
+                    continue
+            if not lit:
+                # (a request that got no record has no READ to put one in at)
+                t0 = time.time()
+                w, dg = search.lengthened(w, dg)
+                tm["lit"] += time.time() - t0
+                done.add(w.key())
+            n["followed"] += 1
+            # requests as inputs
             t0 = time.time()
-            w, dg = search.lengthened(w, dg)
-            tm["lit"] += time.time() - t0
-            done.add(w.key())
-        n["followed"] += 1
-        # requests as inputs
-        t0 = time.time()
-        ma, f, real = followed(search, Answers, w, dg)
-        if ma is None:
-            continue
-        t1 = time.time()
-        try:
-            _, _, _, out_a = FL.flips(ma, z3, 2.0, lambda *a: None, op,
-                                      until=until)
-        except Exception:           # noqa: BLE001
-            out_a = []
-        out_a = [(ti, d, way, fewer(ma, ti, d, way, new))
-                 for ti, d, way, new, _ in out_a]
-        tm["follow_a"] += t1 - t0
-        tm["ask_a"] += time.time() - t1
-        n["asked"] += len({(x[2], x[3]) for x in ma.goals} & op)
-        n["answers"] += len(out_a)
-        at, spans = dg.get("asked_at") or (), list(ma.req_at)
-        where = {}                  # (request, record, from) -> its bytes
-        for i, q in enumerate(ma.what):
-            if q[0] and isinstance(q[0], tuple) and q[0][0] == "ans":
-                where.setdefault((q[0][1], *q[1]), []).append(i)
-        plan = {}
-        for ti, d, way, new in out_a:
-            if tries.get((d, way), 0) >= TRIES:
+            ma, f, real = followed(search, Answers, w, dg)
+            if ma is None:
+                n["not_followed"] += 1
                 continue
-            keys = sorted({(ma.what[i][0][1], *ma.what[i][1]) for i in new},
-                          reverse=True)
-            if len(keys) > PARTS:
+            t1 = time.time()
+            try:
+                _, _, _, out_a = FL.flips(ma, z3, 2.0, lambda *a: None, op,
+                                          until=until)
+            except Exception:           # noqa: BLE001
+                out_a = []
+            out_a = [(ti, d, way, fewer(ma, ti, d, way, new))
+                     for ti, d, way, new, _ in out_a]
+            tm["follow_a"] += t1 - t0
+            tm["ask_a"] += time.time() - t1
+            n["asked"] += len({(x[2], x[3]) for x in ma.goals} & op)
+            n["answers"] += len(out_a)
+            at, spans = dg.get("asked_at") or (), list(ma.req_at)
+            where = {}                  # (request, record, from) -> its bytes
+            for i, q in enumerate(ma.what):
+                if q[0] and isinstance(q[0], tuple) and q[0][0] == "ans":
+                    where.setdefault((q[0][1], *q[1]), []).append(i)
+            plan = {}
+            for ti, d, way, new in out_a:
+                if tries.get((d, way), 0) >= TRIES:
+                    continue
+                keys = sorted({(ma.what[i][0][1], *ma.what[i][1])
+                               for i in new}, reverse=True)
+                if len(keys) > PARTS:
+                    continue
+                plan[d, way] = [(k, base, lo, [new.get(i, ma.conc[i])
+                                               for i in where[k, base, lo]])
+                                for k, base, lo in keys]
+            if not plan:
                 continue
-            plan[d, way] = [(k, base, lo, [new.get(i, ma.conc[i])
-                                           for i in where[k, base, lo]])
-                            for k, base, lo in keys]
-        if not plan:
-            continue
-        # bytes as inputs, nothing asked
-        t0 = time.time()
-        mb, f, real = followed(search, Bytes, w, dg)
-        tm["follow_b"] += time.time() - t0
-        if mb is None:
-            continue
-        t0 = time.time()
-        ak = FL.Asker(mb, z3, 1.0)
-        how = {x: gives(mb, ak, parts) for x, parts in plan.items()}
-        tm["give"] += time.time() - t0
-
-        def reads_of(k, f=f, at=at, spans=spans):
-            a, b = spans[k]
-            return [j for j in range(len(f.results) - 1, -1, -1)
-                    if j < len(at) and a <= at[j] <= b
-                    and " READ" in f.results[j].get("_cmd", "")]
-
-        def arms_of(base, lo, size):
-            return [a for a in loose_arms
-                    if sx.touches(a, [(base, lo, lo + size)], True)]
-
-        # the answers made tapes
-        for (d, way), parts in sorted(plan.items(),
-                                      key=lambda x: len(x[1])):
-            if (d, way) in g.covered or time.time() > until:
+            # bytes as inputs, nothing asked
+            t0 = time.time()
+            mb, f, real = followed(search, Bytes, w, dg)
+            tm["follow_b"] += time.time() - t0
+            if mb is None:
                 continue
-            tries[d, way] = tries.get((d, way), 0) + 1
-            got = how[d, way]
-            n["parts"] += len(parts)
-            n["from_tape"] += sum(1 for x in got if x is not None)
-            n["to_put"] += sum(1 for x in got if x is None)
-            wc, dgc, fc, realc, mc = w, dg, f, real, mb
-            if any(x is None for x in got):
-                # The records that made a request give an item before
-                # (templ: arm -> the record, the places in it the item
-                # comes from) are put in as they were, with the bytes
-                # wanted now: no question and nothing followed; the
-                # real run says whether it is so.
-                made, base_new = [], {}
-                for (k, base, lo, val), x in zip(parts, got):
-                    if x is not None:
-                        base_new.update(x)
+            t0 = time.time()
+            ak = FL.Asker(mb, z3, 1.0)
+            how = {x: gives(mb, ak, parts) for x, parts in plan.items()}
+            tm["give"] += time.time() - t0
+
+            def reads_of(k, f=f, at=at, spans=spans):
+                a, b = spans[k]
+                return [j for j in range(len(f.results) - 1, -1, -1)
+                        if j < len(at) and a <= at[j] <= b
+                        and " READ" in f.results[j].get("_cmd", "")]
+
+            def arms_of(base, lo, size):
+                return [a for a in loose_arms
+                        if sx.touches(a, [(base, lo, lo + size)], True)]
+
+            # the answers made tapes
+            for (d, way), parts in sorted(plan.items(),
+                                          key=lambda x: len(x[1])):
+                if (d, way) in g.covered or time.time() > until:
+                    continue
+                tries[d, way] = tries.get((d, way), 0) + 1
+                got = how[d, way]
+                n["parts"] += len(parts)
+                n["from_tape"] += sum(1 for x in got if x is not None)
+                n["to_put"] += sum(1 for x in got if x is None)
+                wc, dgc, fc, realc, mc = w, dg, f, real, mb
+                if any(x is None for x in got):
+                    # The records that made a request give an item before
+                    # (templ: arm -> the record, the places in it the item
+                    # comes from) are put in as they were, with the bytes
+                    # wanted now: no question and nothing followed; the
+                    # real run says whether it is so.
+                    made, base_new = [], {}
+                    for (k, base, lo, val), x in zip(parts, got):
+                        if x is not None:
+                            base_new.update(x)
+                            continue
+                        rs = reads_of(k)[:1]
+                        t = next((templ[a] for a in arms_of(base, lo, len(val))
+                                  if a in templ), None) if rs else None
+                        if t is None or len(t[2]) < len(val):
+                            made = None
+                            break
+                        rec = bytearray(bytes.fromhex(t[1]))
+                        for j, v in zip(t[2], val):
+                            rec[j] = v & 255
+                        made.append((rs[0], {**{a: b for a, b in f.results[
+                            rs[0]].items() if a[:1] == "_"}, "status": "00",
+                            "fields": {t[0]: {"hex": rec.hex()}}}))
+                    if made:
+                        w2 = FL.child_of(p, mb, f, base_new) if base_new \
+                            else f.clone(origin="follow")
+                        res = list(w2.results)
+                        for put, r in sorted(made, key=lambda x: -x[0]):
+                            res.insert(put, r)
+                        w2.results = res
+                        dg2 = play(w2)
+                        n["as_before"] += 1
+                        hit = (d, way) in set(map(tuple, dg2.get("trail", ())))
+                        n["as_before_took"] += hit
+                        keep(w2, dg2, f"decision {d} (line "
+                             f"{search.line.get(d)}) made to go "
+                             f"{'true' if way else 'false'} by what "
+                             f"{len(parts)} requests give (records as they "
+                             f"were made before), from the run of "
+                             f"w{w.id or 0:04d}")
+                        if hit:
+                            n["took"] += 1
+                            continue
+                if any(x is None for x in got):
+                    # records put in, the last request first (what is
+                    # before it stays where it is)
+                    ok, learn = True, []
+                    for (k, base, lo, val), x in zip(parts, got):
+                        if x is not None:
+                            continue
+                        # (the last request first: what is before a put
+                        # is where it was in the run gone on from)
+                        rs = reads_of(k)[:1]
+                        arms = arms_of(base, lo, len(val))[:2] if rs else []
+                        w2 = None
+                        # (toward the arm, and then on to the first counted
+                        # decision the run made after the request, as the
+                        # run made it: the run is to go on as it went)
+                        nxt = next((realc[i] for i in range(
+                            spans[k][1], len(realc))
+                            if g.is_goal(realc[i][0])
+                            and realc[i][0] in graph.test), None)
+                        arm = put = None
+                        for put, arm in [(j, a) for j in rs for a in arms]:
+                            t0 = time.time()
+                            w2 = put_toward(search, wc, fc, realc, put,
+                                            [arm] + ([nxt] if nxt else []))
+                            tm["put"] += time.time() - t0
+                            n["puts"] += 1
+                            dg2 = play(w2) if w2 is not None else {}
+                            if dg2.get("end"):
+                                break
+                            w2 = None
+                        if w2 is None:
+                            ok = False
+                            break
+                        n["put_ok"] += 1
+                        learn.append((arm, put, (k, base, lo)))
+                        wc, dgc = w2, dg2
+                        fc = wc.clone()
+                        fc.id, fc.results, fc.rules = wc.id, \
+                            FL.as_given(dgc), []
+                        realc = [tuple(y) for y in dgc.get("trail", ())]
+                    if not ok:
                         continue
-                    rs = reads_of(k)[:1]
-                    t = next((templ[a] for a in arms_of(base, lo, len(val))
-                              if a in templ), None) if rs else None
-                    if t is None or len(t[2]) < len(val):
-                        made = None
-                        break
-                    rec = bytearray(bytes.fromhex(t[1]))
-                    for j, v in zip(t[2], val):
-                        rec[j] = v & 255
-                    made.append((rs[0], {**{a: b for a, b in f.results[
-                        rs[0]].items() if a[:1] == "_"}, "status": "00",
-                        "fields": {t[0]: {"hex": rec.hex()}}}))
-                if made:
-                    w2 = FL.child_of(p, mb, f, base_new) if base_new \
-                        else f.clone(origin="follow")
-                    res = list(w2.results)
-                    for put, r in sorted(made, key=lambda x: -x[0]):
-                        res.insert(put, r)
-                    w2.results = res
-                    dg2 = play(w2)
-                    n["as_before"] += 1
-                    hit = (d, way) in set(map(tuple, dg2.get("trail", ())))
-                    n["as_before_took"] += hit
-                    keep(w2, dg2, f"decision {d} (line "
-                         f"{search.line.get(d)}) made to go "
-                         f"{'true' if way else 'false'} by what "
-                         f"{len(parts)} requests give (records as they "
-                         f"were made before), from the run of "
+                    keep(wc, dgc, f"records put in toward decision {d} (line "
+                         f"{search.line.get(d)}) "
+                         f"{'true' if way else 'false'} from the run of "
                          f"w{w.id or 0:04d}")
-                    if hit:
+                    if (d, way) in g.covered:
                         n["took"] += 1
                         continue
-            if any(x is None for x in got):
-                # records put in, the last request first (what is
-                # before it stays where it is)
-                ok, learn = True, []
-                for (k, base, lo, val), x in zip(parts, got):
-                    if x is not None:
+                    t0 = time.time()
+                    mc, fc, realc = followed(search, Bytes, wc, dgc)
+                    tm["follow_b"] += time.time() - t0
+                    if mc is None:
                         continue
-                    rs = reads_of(k, fc, dgc.get("asked_at") or (),
-                                  spans)[:1] if wc is w else reads_of(k)[:1]
-                    arms = arms_of(base, lo, len(val))[:2] if rs else []
-                    w2 = None
-                    # (toward the arm, and then on to the first counted
-                    # decision the run made after the request, as the
-                    # run made it: the run is to go on as it went)
-                    nxt = next((realc[i] for i in range(
-                        spans[k][1], len(realc))
-                        if g.is_goal(realc[i][0])
-                        and realc[i][0] in graph.test), None)
-                    arm = put = None
-                    for put, arm in [(j, a) for j in rs for a in arms]:
-                        t0 = time.time()
-                        w2 = put_toward(search, wc, fc, realc, put,
-                                        [arm] + ([nxt] if nxt else []))
-                        tm["put"] += time.time() - t0
-                        n["puts"] += 1
-                        dg2 = play(w2) if w2 is not None else {}
-                        if dg2.get("end"):
-                            break
-                        w2 = None
-                    if w2 is None:
-                        ok = False
-                        break
-                    n["put_ok"] += 1
-                    learn.append((arm, put, (k, base, lo)))
-                    wc, dgc = w2, dg2
-                    fc = wc.clone()
-                    fc.id, fc.results, fc.rules = wc.id, \
-                        FL.as_given(dgc), []
-                    realc = [tuple(y) for y in dgc.get("trail", ())]
-                if not ok:
+                    t0 = time.time()
+                    got = gives(mc, FL.Asker(mc, z3, 1.0), parts)
+                    tm["give"] += time.time() - t0
+                    # (what was put in, as the tape has it now, is a record
+                    # for that arm from now on, where the item comes from
+                    # its bytes as they are.  The puts were made the last
+                    # request first, so each is where it was put plus the
+                    # puts before it in the tape.)
+                    puts = sorted(x[1] for x in learn)
+                    for arm, put, key in learn:
+                        at2 = put + sum(1 for q in puts if q < put)
+                        sh = shapes.get(key)
+                        fs = (fc.results[at2].get("fields") or {}) \
+                            if at2 < len(fc.results) else {}
+                        if sh and len(fs) == 1 and all(
+                                q[0] == at2 for q in sh):
+                            (name, v), = fs.items()
+                            if isinstance(v, dict) and v.get("hex"):
+                                templ.setdefault(arm, (name, v["hex"],
+                                                       [q[2] for q in sh]))
+                    if any(x is None for x in got):
+                        continue
+                new = {}
+                for x in got:
+                    new.update(x)
+                if not new:
                     continue
-                keep(wc, dgc, f"records put in toward decision {d} (line "
-                     f"{search.line.get(d)}) "
-                     f"{'true' if way else 'false'} from the run of "
+                w2 = FL.child_of(p, mc, fc, new)
+                dg2 = play(w2)
+                n["tapes"] += 1
+                hit = (d, way) in set(map(tuple, dg2.get("trail", ())))
+                n["took"] += hit
+                keep(w2, dg2, f"decision {d} (line {search.line.get(d)}) made "
+                     f"to go {'true' if way else 'false'} by what "
+                     f"{len(parts)} requests give, from the run of "
                      f"w{w.id or 0:04d}")
-                if (d, way) in g.covered:
-                    n["took"] += 1
-                    continue
-                t0 = time.time()
-                mc, fc, realc = followed(search, Bytes, wc, dgc)
-                tm["follow_b"] += time.time() - t0
-                if mc is None:
-                    continue
-                t0 = time.time()
-                got = gives(mc, FL.Asker(mc, z3, 1.0), parts)
-                tm["give"] += time.time() - t0
-                # (what was put in, as the tape has it now, is a record
-                # for that arm from now on, where the item comes from
-                # its bytes as they are.  The puts were made the last
-                # request first, so each is where it was put plus the
-                # puts before it in the tape.)
-                puts = sorted(x[1] for x in learn)
-                for arm, put, key in learn:
-                    at2 = put + sum(1 for q in puts if q < put)
-                    sh = shapes.get(key)
-                    fs = (fc.results[at2].get("fields") or {}) \
-                        if at2 < len(fc.results) else {}
-                    if sh and len(fs) == 1 and all(q[0] == at2 for q in sh):
-                        (name, v), = fs.items()
-                        if isinstance(v, dict) and v.get("hex"):
-                            templ.setdefault(arm, (name, v["hex"],
-                                                   [q[2] for q in sh]))
-                if any(x is None for x in got):
-                    continue
-            new = {}
-            for x in got:
-                new.update(x)
-            if not new:
-                continue
-            w2 = FL.child_of(p, mc, fc, new)
-            dg2 = play(w2)
-            n["tapes"] += 1
-            hit = (d, way) in set(map(tuple, dg2.get("trail", ())))
-            n["took"] += hit
-            keep(w2, dg2, f"decision {d} (line {search.line.get(d)}) made "
-                 f"to go {'true' if way else 'false'} by what "
-                 f"{len(parts)} requests give, from the run of "
-                 f"w{w.id or 0:04d}")
-        log(f"requests: w{w.id or 0:04d} followed: {count()} counted "
-            f"outcomes at {time.time() - t_begin:.1f} s; {len(queue)} runs "
-            f"to go on from")
-    log(f"requests: {count()} counted outcomes after "
-        f"{time.time() - t_begin:.1f} s: " + ", ".join(
-            f"{k} {v:.1f} s" for k, v in tm.items()) + "; " + ", ".join(
-            f"{k} {v}" for k, v in n.items())
-        + f"; {len(templ)} records kept for the arms they were made for")
+            log(f"requests: w{w.id or 0:04d} followed: {count()} counted "
+                f"outcomes at {time.time() - t_begin:.1f} s; {len(pend)} runs "
+                f"not gone on from yet")
 
+    def say():
+        log(f"requests: {count()} counted outcomes after "
+            f"{time.time() - t_begin:.1f} s: " + ", ".join(
+                f"{k} {v:.1f} s" for k, v in tm.items()) + "; " + ", ".join(
+                f"{k} {v}" for k, v in n.items())
+            + f"; {len(templ)} records kept for the arms they were made for")
+    return go, say
