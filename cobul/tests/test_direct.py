@@ -1033,6 +1033,22 @@ def test_a_run_past_a_gate_is_led_out_of_the_loop_it_stays_in(
     assert rep["stats"]["real_mismatch"] == 0
 
 
+def test_what_sets_a_flag_is_cleared_out_of_the_way_in_one_run(
+        tmp_path_factory):
+    """programs/PERMIT.cbl looks at sixteen fields one after the other,
+    sets one flag for whichever is wrong and gives a message for the
+    first.  A field put right by itself changes nothing that can be
+    seen; what waits for no field to be wrong is had by all of them put
+    right in one run, and a later field's message by all before it
+    (clear.py)."""
+    pytest.importorskip("z3")
+    out, rep = search(tmp_path_factory, "permit", own_program("PERMIT"),
+                      method="units", seconds=60)
+    assert rep["outcomes_possible"] == 58
+    assert rep["outcomes_covered"] >= 56
+    assert rep["stats"]["real_mismatch"] == 0
+
+
 def test_units_of_a_proxy_do_what_the_program_does(tmp_path_factory, capsys):
     """cobc -fcobul-proxy: a second program from the same source, whose
     paragraphs are run one at a time (proxy.py).  From the states real

@@ -2033,6 +2033,27 @@ of measuring in copies (`scan.py`, `trials`); a comparison of two
 prototypes on four programs had the solver ahead (24 of 34 open outcomes
 against 1).
 
+### Every search in turns (`--method units`, `units.py`, `clear.py`)
+
+`--method units` runs `direct`, `follow`, the tables of `units.py` (a part
+of the program from the storage a real run had there, every way through it
+at once), `clear.py` and, where the program is performed in part by code
+that is not counted (`--skip-paragraphs`, `--goal-lines`), `answers.py`,
+in turns. Each goes on from all the witnesses there are, and the one that
+finds more has more of the time.
+
+`clear.py` is for a decision that tests what the program itself has set,
+under many decisions before it: a form whose fields are looked at one
+after the other and set one flag, of which only the first gives the
+message. One field put right changes nothing that can be seen, so a
+search that goes by what a run shows has nothing to go on. Here the
+places of the run that set what the decision tests are found
+(`Static.writers`), each is asked to go the other way with the run up to
+it kept, and the answers are put into one run. That run is gone on from
+while fewer places are in the way or the first of them comes later.
+`programs/PERMIT.cbl` (sixteen fields), 30 seconds from nothing: 41 of 58
+outcomes without it, 58 with it.
+
 ### Programs it was not made on (`sweep.py`)
 
 What witgen does with a program it has never seen is what it is worth.
