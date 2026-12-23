@@ -1382,6 +1382,8 @@ def _requests(search, t_begin, whole=None):
     done, lit_ = set(), {}          # (lit_: runs made here -> their digest)
     pend, seen = [], [0]            # witnesses not gone on from yet
     first = []                      # ... those to go on from at once
+    vain = [0, 0]                   # runs lengthened in a row that showed
+    #                                 nothing new, runs not lengthened since
 
     def keep(w2, dg2, why):
         if dg2.get("end") and g.shows_new(dg2) and g.consider(
@@ -1479,6 +1481,14 @@ def _requests(search, t_begin, whole=None):
         run is gone on from next."""
         if chain is None or chain.first is None or time.time() > until:
             return
+        # (it takes many times what it takes to ask about a run: where
+        # it showed nothing new on run after run, more and more of them
+        # are asked about without it)
+        if vain[1] < (1 << min(vain[0] // 2, 4)) - 1:
+            vain[1] += 1
+            note("not_lengthened")
+            return
+        vain[1], had = 0, n["kept"]
         dark = len(ma.req_in) - chain.first
         t0 = time.time()
         res, lit = chain.made({}, until)
@@ -1511,6 +1521,7 @@ def _requests(search, t_begin, whole=None):
             f"its {len(own)} counted decisions as they were ({len(was)})")
         keep(w2, dg2, f"w{w.id or 0:04d} with records for its requests "
              f"after the end of its input")
+        vain[0] = 0 if n["kept"] > had else vain[0] + 1
         if lit == dark and dg2.get("end") and not was_lit:
             search.lit[w.key()] = (w2, dg2)
         if chain.dead is not None and whole is not None and not was_lit \
