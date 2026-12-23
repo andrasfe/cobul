@@ -131,6 +131,10 @@ class Static:
             r = self.exact(f.get("status"))
             if r is not None:
                 self.status[f["name"]] = r[:3]
+        self.sets = []          # every write: (range, what a MOVE brings,
+        #                         arm it is right under, label, its place)
+        self._site_above = {}
+        self._set_at = {}       # decision -> set_at()
         self.copies = []        # (record, from, to) <- (record, from, size, item)
         self.loops = set()      # decisions that end a loop (UNTIL)
         # copies into an element of a table that is chosen at run time:
@@ -444,10 +448,12 @@ class Static:
                 self.items_in(v, out)
         return out
 
-    def wrote(self, operand, stack, label):
+    def wrote(self, operand, stack, label, what=None):
         r = self.ranges(operand)
         if r is None:
             return
+        self.sets.append((r, what, stack[-1] if stack else None, label,
+                          self._n))
         self.label_w[label].add(r)
         for arm in stack:
             self.arm_w.setdefault(arm, set()).add(r)
@@ -568,7 +574,8 @@ class Static:
                                          wide[5]["id"],
                                          stack[-1] if stack else None,
                                          self._feed))
-                self.wrote(o, stack, label)
+                self.wrote(o, stack, label, repr(b.get("from"))
+                           if b["op"] == "move" else None)
                 r = self.ranges(o)
                 if r is not None:
                     self.defs.append((r, reads | self.items_in(
@@ -966,6 +973,25 @@ class Static:
             self._set_under[d] = got
         return got
 
+    def set_at(self, d):
+        """Where something a decision tests is written, all over the
+        program: [(what a MOVE brings or None, the arm it is right
+        under or None, its label, the arms it is come to under)]"""
+        got = self._set_at.get(d)
+        if got is None:
+            rs = [r for r in (self.ranges({"f": f})
+                              for f in self.fields_of.get(d, ())) if r]
+            got = self._set_at[d] = []
+            for (root, lo, hi), what, arm, label, n in self.sets:
+                if any(root == r and lo < h2 and l2 < hi
+                       for r, l2, h2 in rs):
+                    at = self._site_above.get((arm, label, n))
+                    if at is None:
+                        at = self._site_above[arm, label, n] = self.above_(
+                            None, (arm, label, n))
+                    got.append((what, arm, label, at))
+        return got
+
     def within(self, d, arm):
         """Is a decision somewhere under an arm (in its paragraph)?"""
         a, n = self.parent.get(d), 0
@@ -1015,12 +1041,13 @@ class Static:
             got = self._above[d] = self.above_(d)
         return got
 
-    def above_(self, d):
+    def above_(self, d, site=None):
         """See above().  The arms around it; then, paragraph by
         paragraph outwards: the other side of every decision before it
         that has a GO TO or the end of the program under it (also in a
         paragraph performed before it), and the arms around the places
-        the paragraph is performed or jumped to from."""
+        the paragraph is performed or jumped to from.  site: the arm,
+        the label and the place of a statement, in place of a decision."""
         out, seen = [], set()
 
         def add(arm):
@@ -1037,11 +1064,11 @@ class Static:
                 top = arm[0]
                 arm = self.parent.get(top)
             return top
-        top = climb(self.parent.get(d))
+        arm, label, n = site or (self.parent.get(d), self.label_of.get(d), 0)
+        top = climb(arm)
         if top is None:
             top = d
-        todo = collections.deque(
-            [(self.label_of.get(d), self.seq.get(top, 0), top)])
+        todo = collections.deque([(label, self.seq.get(top, n), top)])
         places = set()
         while todo and len(places) < 400:
             lab, place, top = todo.popleft()

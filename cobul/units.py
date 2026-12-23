@@ -280,7 +280,7 @@ class Tables:
         Gives how many witnesses were kept."""
         g, had = self.g, self.n["kept"]
         while time.time() < until:
-            open_ = {x for x in self.search.open() if g.is_goal(x[0])}
+            open_ = self.search.wanted()
             if not open_:
                 break
             if self.odd:
@@ -292,6 +292,13 @@ class Tables:
             self.ask(*job, open_, until)
         return self.n["kept"] - had
 
+    def ahead(self, u, open_):
+        """How many turns a place has before others: the more that wait
+        behind an outcome in it (Search.wanted) the more"""
+        top = max((n for (d, _), n in open_.items() if d in self.inner(u)),
+                  default=1)
+        return top.bit_length() // 2
+
     def next(self, open_):
         """(place, run, arrival): of the places runs came to with an open
         outcome further on in them, the one asked fewest times so far; of
@@ -302,14 +309,15 @@ class Tables:
             self.places_at = (len(self.g.witnesses), len(ds))
             self.places = {}
             rows = sorted(self.g.witnesses, key=lambda w: -len(
-                {(d, not v) for d, v in w.cov} & open_))
+                {(d, not v) for d, v in w.cov} & open_.keys()))
             for w in rows[:RUNS]:
                 for r in self.arrivals(w)[0]:
                     if self.inner(r[1]) & ds:
                         self.places.setdefault(r[1], []).append((w, r))
+        ahead = {u: self.ahead(u, open_) for u in self.places}
         best = None
         for u, rows in self.places.items():
-            key = (self.tried[u], len(self.inner(u)), u[0])
+            key = (self.tried[u] - ahead[u], len(self.inner(u)), u[0])
             if best is None or key < best[0]:
                 best = (key, u)
         while best is not None:
@@ -325,7 +333,7 @@ class Tables:
                 self.seen.add((u, w.key(), r[0]))
                 return u, w, r
             del self.places[u]
-            best = min((((self.tried[v], len(self.inner(v)), v[0]), v)
+            best = min((((self.tried[v] - ahead[v], len(self.inner(v)), v[0]), v)
                         for v in self.places), default=None)
         return None
 
@@ -396,7 +404,8 @@ class Tables:
         for (_, goal, d, want, _), at in zip(m.goals, m.where_at):
             if (d, want) in (only or open_):
                 by[d, want].append((goal, at))
-        for key in sorted(by, key=lambda x: (self.fail[x], x)):
+        for key in sorted(by, key=lambda x: (
+                self.fail[x], -(open_.get(x, 0) if open_ else 0), x)):
             if time.time() > until:
                 break
             if key in self.g.covered and not only or \

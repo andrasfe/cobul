@@ -943,6 +943,7 @@ TOLD = 16           # times a question is asked again for what it computes
 HIST = {}
 LET_GO = 3          # times the earlier conditions in the way are let go
 WIDE = 4096         # bytes of an item a CALL could have set, at most
+ELSEWHERE = 3       # times what a way waits for is looked for elsewhere
 STALE = 4           # an outcome that had no answer so often comes last
 DEPTH = 12          # runs gone on from in a row that showed nothing new
 SHARE = 0.25        # ... and of the time, for all of them
@@ -1488,7 +1489,7 @@ class Search:
         self.behind = {}            # decision no run comes to -> the way
         #                             it waits behind (above_open()), or None
         self.behind_at = -1         # ... worked out with so many outcomes
-        self.ways, self.ways_at = (), -1    # see led_through()
+        self.ways, self.ways_at = {}, -1    # see led_through()
         self.static = None          # direct.py's Static
         # runs followed past their records (unroll.py)
         self.graph = None
@@ -2636,17 +2637,67 @@ class Search:
 
     def led_through(self, open_):
         """The ways no run has gone that outcomes asked for wait behind
-        (above_open()).  Empty where everything is asked for."""
+        (above_open()), and how many wait behind each."""
         g = self.g
-        if g.goals is None or self.static is None:
-            return ()
+        if self.static is None:
+            return {}
         if self.ways_at != len(g.covered):
-            come = {d for d, _ in g.covered}
-            self.ways = {a for a in (
-                self.above_open(d, come) for d, _ in open_
-                if d not in come and g.is_goal(d)) if a is not None}
+            come, ways = {d for d, _ in g.covered}, {}
+            for d, _ in open_:
+                if d not in come and g.is_goal(d):
+                    a = self.above_open(d, come)
+                    if a is not None:
+                        ways[a] = ways.get(a, 0) + 1
+            self.ways = self.set_elsewhere(ways, come)
             self.ways_at = len(g.covered)
         return self.ways
+
+    def set_elsewhere(self, ways, come):
+        """A way that no run has gone may wait for a value that is set
+        only where no run has come to: a routine is told by its caller
+        what to do, the callers that runs come to all tell it the same,
+        and no input changes that.  Then what waits behind the way waits
+        behind the ways that lead to the other places that set it, too.
+        (A place that brings what one come to brings is no other.)"""
+        g, sx = self.g, self.static
+        here = {sx.label_of.get(d) for d in come}
+        out, now = dict(ways), dict(ways)
+        for _ in range(ELSEWHERE):
+            more = {}
+            for a, n in now.items():
+                had, others = set(), []
+                for what, arm, label, at in sx.set_at(a[0]):
+                    if arm in g.covered if arm else label in here:
+                        had.add(what)
+                    else:
+                        others.append((what, at))
+                to = set()
+                for what, at in others:
+                    if what is None or what not in had:
+                        to.add(next((x for x in at if x[0] in come
+                                     and x not in g.covered), None))
+                to -= {None, a}
+                for x in to:
+                    if x not in out:
+                        more[x] = more.get(x, 0) + max(1, n // len(to))
+            if not more:
+                break
+            out.update(more)
+            now = more
+        return out
+
+    def wanted(self):
+        """What is asked for: {open outcome: what it is worth}.  An
+        outcome that counts is worth one; so is each that waits behind
+        a way no run has gone, to that way, whether or not the way
+        counts itself."""
+        g, open_ = self.g, self.open()
+        out = {x: 1 for x in open_ if g.is_goal(x[0])}
+        if out:
+            for a, n in self.led_through(open_).items():
+                if a in open_:
+                    out[a] = out.get(a, 0) + n
+        return out
 
     def retried(self, until):
         """(turns(): the runs that did not end, once more.  Is there a
@@ -2741,12 +2792,17 @@ class Search:
         g = self.g
         stale = {k for k, n in HIST.items() if n >= STALE}
         goal = {x for x in open_ if g.is_goal(x[0])}
+        # (what it is worth, less and less the more often it had no
+        # answer: a way that hundreds wait behind is asked on more runs
+        # than one outcome is before others are)
+        worth = {k: n >> min(HIST.get(k, 0) // STALE, 30)
+                 for k, n in self.wanted().items()}
         fresh, best, top = open_ - stale, None, (0, 0, 0, 0)
         for w in queue:
             if w.depth:
                 continue
             fl = w.flipset
-            score = (len(fl & goal & fresh),
+            score = (sum(worth.get(k, 0) for k in fl),
                      self.writes_new(w, fl & goal) if PICK_WRITTEN else 0,
                      len(fl & fresh), len(fl & open_))
             if score > (0, 0, 0, 0) and (score > top or score == top and len(

@@ -99,13 +99,14 @@ class Clear:
     def keys(self):
         """The outcomes to try, those with fewest failures first"""
         s, g = self.s, self.s.g
-        out = [k for k in s.open() if g.is_goal(k[0])
-               and self.failed.get(k, 0) < FAILS and s.static.writers(k[0])]
+        worth = s.wanted()
+        out = [k for k in worth if self.failed.get(k, 0) < FAILS
+               and s.static.writers(k[0])]
         if not out and len(g.witnesses) > self.known:
             # (there are runs that they were not tried from)
             self.failed = {k: FAILS - 1 for k in self.failed}
         self.known = len(g.witnesses)
-        out.sort(key=lambda k: (self.failed.get(k, 0),
+        out.sort(key=lambda k: (self.failed.get(k, 0), -worth[k],
                                 -s.told.get(k, {}).get("set", 0), k))
         return out
 

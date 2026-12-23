@@ -1049,6 +1049,35 @@ def test_what_sets_a_flag_is_cleared_out_of_the_way_in_one_run(
     assert rep["stats"]["real_mismatch"] == 0
 
 
+def test_what_waits_for_a_callers_word_waits_at_the_other_caller(
+        tmp_path, monkeypatch):
+    """programs/PORTER.cbl makes a note whichever way it goes, and each
+    caller says what kind.  The long note's outcomes wait behind a test
+    that is true on every run and reads no input.  The same number then
+    waits at the gate in front of the caller that asks for a long one
+    (Search.set_elsewhere)."""
+    pytest.importorskip("z3")
+    import follow
+    import witgen
+    seen = {}
+
+    def run(self, seconds, source=None):
+        assert self.begin(seconds)
+        code = self.static
+        seen["ways"] = dict(self.led_through(self.open()))
+        seen["line"] = {d: self.line[d] for d in code.label_of}
+        self.end()
+    monkeypatch.setattr(follow.Search, "run", run)
+    witgen.main(["--source", str(own_program("PORTER")), "--out",
+                 str(tmp_path / "out"), "--seconds", "10", "--method",
+                 "follow"])
+    source = own_program("PORTER").read_text().splitlines()
+    ways = {(source[seen["line"][d] - 1].strip(), way): n
+            for (d, way), n in seen["ways"].items()}
+    assert ways == {("IF KIND-OF-NOTE = SHORT-NOTE", False): 8,
+                    ("IF GATE-KEY = 4711", True): 8}
+
+
 def test_units_of_a_proxy_do_what_the_program_does(tmp_path_factory, capsys):
     """cobc -fcobul-proxy: a second program from the same source, whose
     paragraphs are run one at a time (proxy.py).  From the states real

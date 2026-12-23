@@ -1394,16 +1394,18 @@ def _requests(search, t_begin, whole=None):
             pend.append((w, w.key(), search.flipped(w)))
         seen[0] = len(g.witnesses)
         pend[:] = [r for r in pend if r[1] not in done]
-        fresh = op - {k for k, c in FL.HIST.items() if c >= FL.STALE}
+        worth = {k: v >> min(FL.HIST.get(k, 0) // FL.STALE, 30)
+                 for k, v in search.wanted().items()}
         best, top = None, (0, 0)
         for r in pend:
-            score = (len(r[2] & fresh), len(r[2] & op))
+            score = (sum(worth.get(k, 0) for k in r[2]), len(r[2] & op))
             if score > top:
                 best, top = r, score
         return best
 
     def goals():
-        return {x for x in search.open() if g.is_goal(x[0])}
+        # (with the ways that outcomes asked for wait behind)
+        return set(search.wanted())
 
     def gives(mb, ak, parts):
         """For each (request, record, from, the bytes wanted): the
