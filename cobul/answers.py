@@ -1367,6 +1367,8 @@ def _requests(search, t_begin, whole=None):
     def note(what):
         n[what] = n.get(what, 0) + 1
     tries, templ, shapes = {}, {}, {}
+    mute = {}                       # open outcome -> runs taken for it that
+    #                                 had nothing to ask about it (pick())
     loose_arms = sorted(a for a in set(sx.own_w) | set(sx.own_p)
                         if not g.is_goal(a[0]) and a[0] in graph.test)
 
@@ -1396,7 +1398,11 @@ def _requests(search, t_begin, whole=None):
             pend.append((w, w.key(), search.flipped(w)))
         seen[0] = len(g.witnesses)
         pend[:] = [r for r in pend if r[1] not in done]
-        worth = {k: v >> min(FL.HIST.get(k, 0) // FL.STALE, 30)
+        # (one that nothing could be asked about on the runs taken for it,
+        # as it read nothing a request gave there, is worth the less to
+        # the next: runs that are alike would be taken one by one)
+        worth = {k: (v >> min(FL.HIST.get(k, 0) // FL.STALE, 30))
+                 / (1 + mute.get(k, 0))
                  for k, v in search.wanted().items()}
         best, top = None, (0, 0)
         for r in pend:
@@ -1690,7 +1696,10 @@ def _requests(search, t_begin, whole=None):
                      for ti, d, way, new, _ in out_a]
             tm["follow_a"] += t1 - t0
             tm["ask_a"] += time.time() - t1
-            n["asked"] += len({(x[2], x[3]) for x in ma.goals} & op)
+            could = {(x[2], x[3]) for x in ma.goals}
+            n["asked"] += len(could & op)
+            for k in ((r[2] or search.flipped(w)) & op) - could:
+                mute[k] = mute.get(k, 0) + 1
             n["answers"] += len(out_a)
             at, spans = dg.get("asked_at") or (), list(ma.req_at)
             where = {}                  # (request, record, from) -> its bytes
