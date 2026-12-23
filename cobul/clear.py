@@ -24,6 +24,7 @@ import time
 STEPS = 60              # runs gone on from, one after the other
 AROUND = 6              # decisions around a place that are asked for it
 AT_ONCE = 40            # places asked of one run
+GOES_ON = 1 / 6         # of the search's time, for one outcome that gets nearer
 ABOVE = 200             # ways that lead to a decision looked at
 FAILS = 4               # runs an outcome is tried from
 
@@ -201,6 +202,11 @@ class Clear:
         self.tried.add((key, w.id))
         self.stats["tried"] += 1
         n0, n1, steps, seen = len(way.places), len(way.places), 0, set()
+        # (each step has fewer in the way than the one before: what is
+        # begun is not cut by the end of a turn, only to begin anew in
+        # the next; units.run() has the time given back)
+        until = max(until, min(g.t0 + s.seconds,
+                               time.time() + s.seconds * GOES_ON))
         while steps < STEPS and time.time() < until \
                 and time.time() + self.cost < g.t0 + s.seconds:
             t0 = time.time()
