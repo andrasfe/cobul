@@ -38,6 +38,7 @@ Numbers and lines only; nothing is added to the witnesses.
 from __future__ import annotations
 
 import bisect
+import heapq
 import os
 import time
 
@@ -943,7 +944,7 @@ TOLD = 16           # times a question is asked again for what it computes
 HIST = {}
 LET_GO = 3          # times the earlier conditions in the way are let go
 WIDE = 4096         # bytes of an item a CALL could have set, at most
-ELSEWHERE = 3       # times what a way waits for is looked for elsewhere
+ROUTES = 0.05       # of the time, for what has to be gone first (routes.py)
 STALE = 4           # an outcome that had no answer so often comes last
 DEPTH = 12          # runs gone on from in a row that showed nothing new
 SHARE = 0.25        # ... and of the time, for all of them
@@ -1490,6 +1491,10 @@ class Search:
         #                             it waits behind (above_open()), or None
         self.behind_at = -1         # ... worked out with so many outcomes
         self.ways, self.ways_at = {}, -1    # see led_through()
+        self.routes, self.t_routes = None, 0.0      # see first_of()
+        self.first = {}             # open outcome -> (cost, the way to go
+        #                             first or None, times that had failed)
+        self.led = 0, 0             # outcomes with such a way, and the ways
         self.static = None          # direct.py's Static
         # runs followed past their records (unroll.py)
         self.graph = None
@@ -1624,6 +1629,10 @@ class Search:
         if len(rows) > most:
             out.append(f"  ... and {len(rows) - most} more, "
                        f"{sum(v[1] for _, v in rows[most:])} behind them")
+        if self.led[0]:
+            out.append(f"  {self.led[0]} of them need another way gone first "
+                       f"({self.led[1]} such ways; worked out in "
+                       f"{self.t_routes:.0f} s)")
         return out
 
     def lengthened(self, w, dg):
@@ -2648,55 +2657,70 @@ class Search:
                     a = self.above_open(d, come)
                     if a is not None:
                         ways[a] = ways.get(a, 0) + 1
-            self.ways = self.set_elsewhere(ways, come)
+            self.ways = ways
             self.ways_at = len(g.covered)
         return self.ways
 
-    def set_elsewhere(self, ways, come):
-        """A way that no run has gone may wait for a value that is set
-        only where no run has come to: a routine is told by its caller
-        what to do, the callers that runs come to all tell it the same,
-        and no input changes that.  Then what waits behind the way waits
-        behind the ways that lead to the other places that set it, too.
-        (A place that brings what one come to brings is no other.)"""
-        g, sx = self.g, self.static
-        here = {sx.label_of.get(d) for d in come}
-        out, now = dict(ways), dict(ways)
-        for _ in range(ELSEWHERE):
-            more = {}
-            for a, n in now.items():
-                had, others = set(), []
-                for what, arm, label, at in sx.set_at(a[0]):
-                    if arm in g.covered if arm else label in here:
-                        had.add(what)
-                    else:
-                        others.append((what, at))
-                to = set()
-                for what, at in others:
-                    if what is None or what not in had:
-                        to.add(next((x for x in at if x[0] in come
-                                     and x not in g.covered), None))
-                to -= {None, a}
-                for x in to:
-                    if x not in out:
-                        more[x] = more.get(x, 0) + max(1, n // len(to))
-            if not more:
-                break
-            out.update(more)
-            now = more
-        return out
+    def first_of(self, x, until):
+        """The way that has to be gone before the open outcome x can be,
+        where routes.py finds one (else None): a routine is told by its
+        caller what to do, and the only caller that tells it that is
+        under a way no run has gone.  What was found holds until that
+        way is gone, or was asked for in vain some more times."""
+        g = self.g
+        got = self.first.get(x)
+        if got is not None:
+            cost, a, was = got
+            if a is None or a not in g.covered and was == \
+                    HIST.get(a, 0) // STALE:
+                return a
+        if time.time() > until:
+            return None
+        if self.routes is None:
+            import routes
+            self.routes = routes.Routes(
+                self.p, g.ends, self.start,
+                {x[1] for w in g.witnesses for x in started_with(
+                    g, self.p, w)})
+        t0 = time.time()
+        # (the way itself is no part of the route to its decision)
+        r = self.routes.first_for(x, g.covered, {
+            k: v // STALE for k, v in HIST.items() if v >= STALE})
+        self.t_routes += time.time() - t0
+        cost, a = (-1, None) if r is None else r
+        self.first[x] = cost, a, HIST.get(a, 0) // STALE
+        return a
 
     def wanted(self):
         """What is asked for: {open outcome: what it is worth}.  An
         outcome that counts is worth one; so is each that waits behind
         a way no run has gone, to that way, whether or not the way
-        counts itself."""
+        counts itself; and what a way is worth is what the first way on
+        the route to it is worth too (first_of())."""
         g, open_ = self.g, self.open()
         out = {x: 1 for x in open_ if g.is_goal(x[0])}
-        if out:
-            for a, n in self.led_through(open_).items():
-                if a in open_:
-                    out[a] = out.get(a, 0) + n
+        if not out:
+            return out
+        for a, n in self.led_through(open_).items():
+            if a in open_:
+                out[a] = out.get(a, 0) + n
+        come = {d for d, _ in g.covered}
+        # (a small part of the time: what is not worked out now is later)
+        now = time.time()
+        until = now + min(2.0, ROUTES * (now - g.t0 + 20) - self.t_routes)
+        seen = set()
+        todo = [(-n, a) for a, n in out.items() if a[0] in come]
+        heapq.heapify(todo)
+        while todo:
+            n, x = heapq.heappop(todo)
+            a = self.first_of(x, until)
+            if a is None or a == x or (x, a) in seen or a not in open_ \
+                    or a[0] not in come or len(seen) > 20000:
+                continue
+            seen.add((x, a))
+            out[a] = out.get(a, 0) - n
+            heapq.heappush(todo, (n, a))
+        self.led = len({x for x, _ in seen}), len({a for _, a in seen})
         return out
 
     def retried(self, until):

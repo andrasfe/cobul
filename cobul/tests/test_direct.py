@@ -1055,7 +1055,7 @@ def test_what_waits_for_a_callers_word_waits_at_the_other_caller(
     caller says what kind.  The long note's outcomes wait behind a test
     that is true on every run and reads no input.  The same number then
     waits at the gate in front of the caller that asks for a long one
-    (Search.set_elsewhere)."""
+    (routes.py)."""
     pytest.importorskip("z3")
     import follow
     import witgen
@@ -1064,7 +1064,7 @@ def test_what_waits_for_a_callers_word_waits_at_the_other_caller(
     def run(self, seconds, source=None):
         assert self.begin(seconds)
         code = self.static
-        seen["ways"] = dict(self.led_through(self.open()))
+        seen["ways"] = {a: n for a, n in self.wanted().items() if n > 1}
         seen["line"] = {d: self.line[d] for d in code.label_of}
         self.end()
     monkeypatch.setattr(follow.Search, "run", run)
@@ -1074,8 +1074,47 @@ def test_what_waits_for_a_callers_word_waits_at_the_other_caller(
     source = own_program("PORTER").read_text().splitlines()
     ways = {(source[seen["line"][d] - 1].strip(), way): n
             for (d, way), n in seen["ways"].items()}
-    assert ways == {("IF KIND-OF-NOTE = SHORT-NOTE", False): 8,
-                    ("IF GATE-KEY = 4711", True): 8}
+    assert ways == {("IF KIND-OF-NOTE = SHORT-NOTE", False): 9,
+                    ("IF GATE-KEY = 4711", True): 10}
+
+
+def test_a_word_passed_on_from_hand_to_hand_is_followed_to_its_start(
+        tmp_path, monkeypatch):
+    """programs/ERRANDS.cbl does its last work for a word that is moved
+    from item to item and said under a flag, that is set under a flag,
+    and so on four times.  Whatever waits for the word waits at the one
+    test that reads input; and the test for a word nobody ever says has
+    no route (routes.py)."""
+    pytest.importorskip("z3")
+    import follow
+    import witgen
+    import routes
+    seen = {}
+
+    def run(self, seconds, source=None):
+        assert self.begin(seconds)
+        r = routes.Routes(self.p, (), self.start)
+        text = own_program("ERRANDS").read_text().splitlines()
+        at = {text[self.line[d] - 1].strip(): d for d in r.g.cond}
+        # (what a run with one slip that says nothing goes)
+        gone = {(d, False) for d in r.g.test} | {
+            (d, True) for d in r.g.test if d not in r.g.cond}
+        for what in ('IF WORD-DONE = "FAR"', 'IF NOD-4 = "Y"',
+                     'IF NOD-1 = "Y"', 'IF SLIP-KEY = 4711',
+                     'IF WORD-DONE = "NONE"'):
+            got = r.first_for((at[what], True), gone)
+            seen[what] = got and (got[0] // routes.STEP, got[1] and (
+                text[self.line[got[1][0]] - 1].strip(), got[1][1]))
+        self.end()
+    monkeypatch.setattr(follow.Search, "run", run)
+    witgen.main(["--source", str(own_program("ERRANDS")), "--out",
+                 str(tmp_path / "out"), "--seconds", "10", "--method",
+                 "follow"])
+    gate = ("IF SLIP-KEY = 4711", True)
+    assert seen == {
+        'IF WORD-DONE = "FAR"': (5, gate), 'IF NOD-4 = "Y"': (4, gate),
+        'IF NOD-1 = "Y"': (1, gate), 'IF SLIP-KEY = 4711': (0, None),
+        'IF WORD-DONE = "NONE"': None}
 
 
 def test_a_program_that_sees_its_input_end_is_given_more(tmp_path_factory):
