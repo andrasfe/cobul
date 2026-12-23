@@ -1335,6 +1335,38 @@ def test_a_run_gone_on_from_in_rounds_before_is_worth_less():
     assert FL.Search.pick(s, list(runs), every | {(3, False)}) is runs[2]
 
 
+def test_a_round_leaves_no_search_out(monkeypatch):
+    """units.in_turns(): the search that found most in the round before
+    is first; one that took too much then waits, but not all the round."""
+    import types
+    import units
+    now, order = [0.0], []
+    monkeypatch.setattr(units, "time",
+                        types.SimpleNamespace(time=lambda: now[0]))
+    g = types.SimpleNamespace(t0=0.0, covered=set(), witnesses=[],
+                              deadline=0, log=print)
+
+    def finds(until):
+        order.append(("finds", now[0]))
+        g.covered.add(len(g.covered))
+        now[0] = until
+
+    def owes(until):
+        order.append(("owes", now[0]))
+        now[0] = until + 100            # (one question of it: 100 s)
+    steps = [("owes", owes), ("finds", finds)]
+    told = {"finds": [90, 10, 0], "owes": [0, 60, 500]}
+    total, took, paid = units.in_turns(g, steps, 600, told)
+    owed = [at for name, at in order if name == "owes"]
+    assert order[0] == ("finds", 0.0) and 200 <= owed[0] < 300, order
+    assert total[0] == 0 < total[1] and took[1] > took[0] >= 100
+    assert paid["owes"][2] > 0 == paid["finds"][2]
+    # (with nothing told, in the order given)
+    now[0], order[:] = 0.0, []
+    units.in_turns(g, steps, 600, {})
+    assert [x[0] for x in order[:2]] == ["owes", "finds"]
+
+
 def test_a_stall_report_says_nothing_of_the_program(tmp_path):
     """stalls.txt: what outcomes wait for and what was tried, with no
     word of the program in it; stalls.jsonl has the lines.  Rounds are

@@ -48,6 +48,7 @@ PASS = 6.0              # seconds for one table, the first time
 CUT = 4000              # events looked at of a run that does not end
 DEEP = 3                # loops one after the other such a run is led out of
 LEAST = 0.1             # of a turn's time, for each search
+OWES = 1 / 3            # of a round, a search may wait for what it owes
 RUNS = 40               # runs whose places are asked from, at one time
 SAME = 3                # times an outcome's answers did not take it
 
@@ -618,6 +619,73 @@ class Tables:
             g.log(f"units: {v} times: {k}")
 
 
+def in_turns(g, steps, seconds, paid):
+    """The searches [(name, a turn of it until a time)] in turns, until
+    the round's time is up or none finds anything: (outcomes each found,
+    seconds each had, what the next round is told: see kept.save()).
+    paid: what the round before told."""
+    n = len(steps)
+    end, idle = g.t0 + seconds, 0
+    part = n * max(seconds / 40, 4.0)
+    # (half of what the round before says: this one is to see for itself)
+    found, spent = [0.0] * n, [1.0] * n
+    over = [0.0] * n            # what its turns took too much, given back
+    for i, (name, _) in enumerate(steps):
+        got, by, late = paid.get(name, (0, 0, 0))
+        found[i], spent[i] = got / 2, max(by / 2, 1.0)
+        # (in the next round, if this one ends before that)
+        over[i] = min(late, seconds / 2)
+    total, took, dead = [0] * n, [0.0] * n, set()
+    dull = [0] * n              # turns in a row that found nothing
+    while time.time() < end and idle < 2:
+        had, waits = (len(g.covered), len(g.witnesses)), False
+        # (the one that found most for its time first: where a run takes
+        # seconds, the round may end before each has had a turn)
+        for i in sorted(range(n), key=lambda i: -found[i] / spent[i]):
+            name, step = steps[i]
+            if i in dead or time.time() >= end:
+                continue
+            rate = [(f + 1) / sp for f, sp in zip(found, spent)]
+            # (one that finds nothing turn after turn has less and less)
+            share = max(LEAST / (1 << min(dull[i] // 2, 3)),
+                        rate[i] / sum(rate))
+            t0, was, mine = time.time(), len(g.covered), part * share
+            if over[i] >= mine and not took[i] \
+                    and t0 > g.t0 + seconds * OWES:
+                # (what it owes from the round before is let go: none is
+                # left out of a round, there are new runs to look at)
+                over[i] = 0.0
+            if over[i] >= mine:
+                # (one question of it may take longer than a turn)
+                over[i] -= mine
+                waits = True
+                continue
+            mine -= over[i]
+            g.deadline = min(end, t0 + mine)
+            try:
+                step(g.deadline)
+            except Exception as e:      # noqa: BLE001
+                import traceback
+                at = traceback.extract_tb(e.__traceback__)[-1]
+                g.log(f"units: {name} is stopped by {type(e).__name__} at "
+                      f"{at.filename.rsplit('/', 1)[-1]}:{at.lineno}; the "
+                      f"others go on")
+                dead.add(i)
+            used, got = time.time() - t0, len(g.covered) - was
+            over[i] = max(0.0, used - mine)
+            dull[i] = 0 if got else dull[i] + 1
+            total[i] += got
+            took[i] += used
+            found[i] = found[i] / 2 + got
+            spent[i] = spent[i] / 2 + max(used, 0.05)
+        if waits or (len(g.covered), len(g.witnesses)) != had:
+            idle = 0
+        else:
+            idle += 1
+    return total, took, {name: [found[i], spent[i], over[i]]
+                         for i, (name, _) in enumerate(steps)}
+
+
 def run(g, seconds, source=None, context=True):
     """--method units: direct.py's search, follow.py's, this one and,
     where the program is performed in part by code that is not counted
@@ -648,64 +716,11 @@ def run(g, seconds, source=None, context=True):
         s.lengthened = lambda w, dg: s.lit.get(w.key()) or whole(w, dg)
         ask, say = AN._requests(s, time.time(), whole)
         steps.append(("requests", ask))
-    n = len(steps)
-    end, idle = g.t0 + seconds, 0
-    part = n * max(seconds / 40, 4.0)
-    # (half of what the round before says: this one is to see for itself)
-    found, spent = [0.0] * n, [1.0] * n
-    over = [0.0] * n            # what its turns took too much, given back
-    for i, (name, _) in enumerate(steps):
-        got, by, late = paid.get(name, (0, 0, 0))
-        found[i], spent[i] = got / 2, max(by / 2, 1.0)
-        # (in the next round, if this one ends before that)
-        over[i] = min(late, seconds / 2)
-    total, took, dead = [0] * n, [0.0] * n, set()
-    dull = [0] * n              # turns in a row that found nothing
-    while time.time() < end and idle < 2:
-        had, waits = (len(g.covered), len(g.witnesses)), False
-        # (the one that found most for its time first: where a run takes
-        # seconds, the round may end before each has had a turn)
-        for i in sorted(range(n), key=lambda i: -found[i] / spent[i]):
-            name, step = steps[i]
-            if i in dead or time.time() >= end:
-                continue
-            rate = [(f + 1) / sp for f, sp in zip(found, spent)]
-            # (one that finds nothing turn after turn has less and less)
-            share = max(LEAST / (1 << min(dull[i] // 2, 3)),
-                        rate[i] / sum(rate))
-            t0, was, mine = time.time(), len(g.covered), part * share
-            if over[i] >= mine:
-                # (one question of it may take longer than a turn)
-                over[i] -= mine
-                waits = True
-                continue
-            mine -= over[i]
-            g.deadline = min(end, t0 + mine)
-            try:
-                step(g.deadline)
-            except Exception as e:      # noqa: BLE001
-                import traceback
-                at = traceback.extract_tb(e.__traceback__)[-1]
-                g.log(f"units: {name} is stopped by {type(e).__name__} at "
-                      f"{at.filename.rsplit('/', 1)[-1]}:{at.lineno}; the "
-                      f"others go on")
-                dead.add(i)
-            used, got = time.time() - t0, len(g.covered) - was
-            over[i] = max(0.0, used - mine)
-            dull[i] = 0 if got else dull[i] + 1
-            total[i] += got
-            took[i] += used
-            found[i] = found[i] / 2 + got
-            spent[i] = spent[i] / 2 + max(used, 0.05)
-        if waits or (len(g.covered), len(g.witnesses)) != had:
-            idle = 0
-        else:
-            idle += 1
-    g.deadline = end
+    total, took, paid = in_turns(g, steps, seconds, paid)
+    g.deadline = g.t0 + seconds
     d.end()
     s.end()
-    kept.save(g, s, t, c, {name: [found[i], spent[i], over[i]]
-                           for i, (name, _) in enumerate(steps)})
+    kept.save(g, s, t, c, paid)
     for i, (name, _) in enumerate(steps):
         g.log(f"units: {name}: {total[i]} outcomes in {took[i]:.0f} s")
     if len(c) > 1:
