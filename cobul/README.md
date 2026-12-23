@@ -2074,6 +2074,14 @@ the input, and the run decides.
 One question has a limited time, putting it to the solver included; it
 gets more when its place is asked from again.
 
+A round leaves `memory.json` next to its `witnesses.jsonl`, and the round
+that is given those witnesses (`--from`) reads it (`kept.py`): what was
+asked in vain, which then comes later, and the runs that were on the way
+to an outcome. Such a run is no witness, for it shows nothing new yet; of
+the sixteen fields that have to be right it has nine. Without it every
+round began that way again at its start. Nothing in the file is taken for
+true, and without the file a round runs as before.
+
 ### Where a search stalls (`stalls.py`)
 
 Every round of `follow` and `units` ends with two files in its `--out`:

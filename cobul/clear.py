@@ -57,6 +57,10 @@ class Clear:
         self.failed = {}        # outcome -> runs it was tried from in vain
         self.turns = {}         # outcome -> times it was tried
         self.tried = set()      # (outcome, tape)
+        self.nearer = {}        # outcome -> (Way.rank(), the run that is
+        #                         nearest to it, what is in the way there):
+        #                         no witness, for it shows nothing yet
+        self.hard = set()       # ways that had no answer on this way to one
         self.known = 0          # witnesses there were at the last turn
         self.t = 0.0
         self.cost = 0.0         # seconds a step takes
@@ -118,7 +122,7 @@ class Clear:
         best, turn = [None, None], self.turns.get(key, 0)
         self.turns[key] = turn + 1
         for w in self.s.g.witnesses:
-            if (key, w.id) in self.tried:
+            if (key, w.key()) in self.tried:
                 continue
             at = self.at_.get(w.id)
             if at is None:
@@ -131,6 +135,22 @@ class Clear:
             if best[k] is None or r < best[k][0]:
                 best[k] = r, w, way
         got = best[turn & 1] or best[not turn & 1]
+        # (to go on from where it was left, not from the start again)
+        near = self.nearer.get(key)
+        if near is not None and near[0] is None:
+            dg = self.s.plays([near[1]])[0]
+            way = self.way(key, self.places(
+                [tuple(x) for x in dg.get("trail", ())]))
+            near = (way.rank(), near[1], way) if dg.get("end") \
+                and way.at is not None and not way.took else None
+            if near is None:
+                del self.nearer[key]
+            else:
+                self.nearer[key] = near
+        if near is not None and (key, near[1].key()) not in self.tried \
+                and (best[not near[2].there] is None
+                     or near[0] < best[not near[2].there][0]):
+            got = near
         return got and got[1:]
 
     # -- one step ------------------------------------------------------------
@@ -168,8 +188,11 @@ class Clear:
                     break
                 if j in done:
                     break               # (out of the way with another)
+                if real[j] in self.hard:
+                    continue
                 r, new, _ = ak.exact(by[j][0], by[j][1])
                 if r != "sat" or not new:
+                    self.hard.add(real[j])
                     continue
                 if first is None:
                     first = dict(new)
@@ -192,14 +215,16 @@ class Clear:
 
     def go(self, key, until):
         """An outcome is tried from the run nearest to it.  Did it get
-        anything?  None where there is no run to try it from."""
+        anything ("nearer": less is in the way than was)?  None where
+        there is no run to try it from."""
         from follow import child_of
         s, g = self.s, self.s.g
         got = self.start(key)
         if got is None:
             return None
         w, way = got
-        self.tried.add((key, w.id))
+        self.tried.add((key, w.key()))
+        self.hard = set()
         self.stats["tried"] += 1
         s.tell(key, "c_tried")
         n0, n1, steps, seen = len(way.places), len(way.places), 0, set()
@@ -222,8 +247,12 @@ class Clear:
             if way.took or way.at is None:
                 break
             n1 = len(way.places)
-            kids = []
-            for new in self.answers(way, m, real, until):
+            kids, news = [], self.answers(way, m, real, until)
+            if not news and self.hard:
+                # (nothing is left but what had no answer before)
+                self.hard = set()
+                news = self.answers(way, m, real, until)
+            for new in news:
                 w2 = child_of(s.p, m, f, new)
                 if w2.key() not in seen:
                     seen.add(w2.key())
@@ -257,16 +286,20 @@ class Clear:
             n1 = len(way.places)
             if way.took:
                 break
+            self.nearer[key] = way.rank(), w, way
         self.stats["steps"] += steps
         if steps:
             s.tell(key, "c_steps", steps)
         ok = key in g.covered
         self.stats["took"] += ok
+        if ok:
+            self.nearer.pop(key, None)
         g.log(f"clear: decision {key[0]} (line {s.line.get(key[0])}) "
               f"{'true' if key[1] else 'false'}: {n0} places in the way, "
               f"{steps} steps, {'taken' if ok else f'{n1} left'}; "
               f"{len(g.covered)} outcomes")
-        return ok
+        # (a way that gets shorter is gone on with the next time)
+        return ok or ("nearer" if n1 < n0 else False)
 
     def turn(self, until):
         """Outcomes are tried until then.  Is there more to try?"""

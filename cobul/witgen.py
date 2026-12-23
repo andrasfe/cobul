@@ -3374,7 +3374,7 @@ def main(argv=None) -> int:
             elif a.method == "units":
                 import units
                 g.find_unreachable(a.seconds)
-                units.run(g, a.seconds)
+                units.run(g, a.seconds, a.follow_from)
             elif a.method == "all":
                 import follow
                 from direct import Direct

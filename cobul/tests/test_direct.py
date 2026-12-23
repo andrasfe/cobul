@@ -1152,6 +1152,30 @@ def test_terms_are_not_made_past_their_time():
     T.reset()
 
 
+def test_a_round_goes_on_from_where_the_one_before_was(tmp_path, capsys):
+    """kept.py: what was asked in vain, and the runs that are nearer to
+    an outcome than any witness, are there for the next round (--from)."""
+    pytest.importorskip("z3")
+    import witgen
+    first, then = tmp_path / "first", tmp_path / "then"
+    common = ["--source", str(own_program("PERMIT")), "--method", "units",
+              "--solvers", "0", "--threads", "2"]
+    # (too short for the sixteen fields)
+    witgen.main([*common, "--out", str(first), "--seconds", "5"])
+    kept = json.loads((first / "memory.json").read_text())
+    assert kept["program"] == "PERMIT" and kept["asked"]
+    witnesses = (first / "witnesses.jsonl").read_text()
+    assert all(set(r) == {"decision", "way", "entry", "results", "rules"}
+               for r in kept["nearer"])
+    capsys.readouterr()
+    witgen.main([*common, "--out", str(then), "--seconds", "40", "--from",
+                 str(first / "witnesses.jsonl")])
+    assert "from the round before" in capsys.readouterr().out
+    assert (first / "witnesses.jsonl").read_text() == witnesses
+    summary = json.loads((then / "report.txt.json").read_text())
+    assert summary["outcomes_covered"] == 58
+
+
 def test_a_stall_report_says_nothing_of_the_program(tmp_path):
     """stalls.txt: what outcomes wait for and what was tried, with no
     word of the program in it; stalls.jsonl has the lines.  Rounds are

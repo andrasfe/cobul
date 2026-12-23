@@ -34,6 +34,7 @@ import time
 import answers as AN
 import clear as CL
 import follow as FL
+import kept
 import proxy
 import solve
 import terms as T
@@ -601,6 +602,8 @@ def run(g, seconds, source=None):
     if not (d.begin(seconds) and s.begin(seconds, None, d)):
         return
     t, c = Tables(s), CL.Clear(s)
+    if source:
+        kept.load(g, t, c, source)
     steps = [("direct", lambda by: d.turns()), ("follow", s.turns),
              ("units", t.turn), ("clear", c.turn)]
     say = None
@@ -658,6 +661,7 @@ def run(g, seconds, source=None):
     g.deadline = end
     d.end()
     s.end()
+    kept.save(g, t, c)
     for i, (name, _) in enumerate(steps):
         g.log(f"units: {name}: {total[i]} outcomes in {took[i]:.0f} s")
     if say is not None:
