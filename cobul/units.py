@@ -384,9 +384,13 @@ class Tables:
     def ask(self, u, w, r, open_, until, only=None, goes=None, deep=0):
         tries = self.tried[u] if only is None else deep
         self.tried[u] += only is None
-        m, f, n, own = self.table(u, w, r, tries, until)
+        # (what is begun is not cut by the end of a turn, which may be
+        # shorter than a table takes: units.run() has it given back)
+        end = max(until, self.g.t0 + self.search.seconds)
+        m, f, n, own = self.table(u, w, r, tries, end)
         if m is None:
             return
+        until = max(until, min(end, time.time() + LONG))
         first = r[2]
         by = collections.defaultdict(list)
         for (_, goal, d, want, _), at in zip(m.goals, m.where_at):
@@ -406,7 +410,7 @@ class Tables:
                 new = {}
             else:
                 try:
-                    new = self.solve(m, goal, tries, until)
+                    new = self.solve(m, goal, tries, end)
                 except Exception as e:      # noqa: BLE001
                     self.why[f"asking: {type(e).__name__}"] += 1
                     new = None
@@ -583,6 +587,7 @@ def run(g, seconds, source=None):
     part = n * max(seconds / 40, 4.0)
     found, spent = [0.0] * n, [1.0] * n
     total, took, dead = [0] * n, [0.0] * n, set()
+    dull = [0] * n              # turns in a row that found nothing
     over = [0.0] * n            # what its turns took too much, given back
     while time.time() < end and idle < 2:
         had, waits = (len(g.covered), len(g.witnesses)), False
@@ -590,7 +595,9 @@ def run(g, seconds, source=None):
             if i in dead or time.time() >= end:
                 continue
             rate = [(f + 1) / sp for f, sp in zip(found, spent)]
-            share = max(LEAST, rate[i] / sum(rate))
+            # (one that finds nothing turn after turn has less and less)
+            share = max(LEAST / (1 << min(dull[i] // 2, 3)),
+                        rate[i] / sum(rate))
             t0, was, mine = time.time(), len(g.covered), part * share
             if over[i] >= mine:
                 # (one question of it may take longer than a turn)
@@ -610,6 +617,7 @@ def run(g, seconds, source=None):
                 dead.add(i)
             used, got = time.time() - t0, len(g.covered) - was
             over[i] = max(0.0, used - mine)
+            dull[i] = 0 if got else dull[i] + 1
             total[i] += got
             took[i] += used
             found[i] = found[i] / 2 + got

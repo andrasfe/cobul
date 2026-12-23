@@ -1151,6 +1151,8 @@ def fewer(m, ti, d, way, new):
                  and x[4] == ti), None)
     by = {}
     for i in new:
+        if not isinstance(m.what[i][0], tuple):
+            return new              # (a byte of the tape, no request's)
         by.setdefault(m.what[i][0][1], []).append(i)
     if goal is None or len(by) < 2:
         return new
