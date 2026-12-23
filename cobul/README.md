@@ -2105,7 +2105,9 @@ the input, and the run decides.
 
 One question has a limited time, putting it to the solver included; it
 gets more when its place is asked from again, and the more outcomes wait
-behind it.
+behind it. It is put in two forms, with its numbers held to digits and
+without, in turns and each time with twice as long: one of the two is often
+quick where the other finds nothing for minutes.
 
 A round leaves `memory.json` next to its `witnesses.jsonl`, and the round
 that is given those witnesses (`--from`) reads it (`kept.py`): what was

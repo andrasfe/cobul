@@ -919,6 +919,11 @@ class Computed:
         try:
             for i in self.ops:
                 o = T.Opaque.made[i]
+                if o.unused is True or type(o.unused) is N \
+                        and m.ev(o.unused):
+                    # (there is a formula for these inputs: no one looks
+                    # at the result, whatever the solver took for it)
+                    continue
                 outs = self.conv.opaque.get(i, {})
                 data = bytes((m.ev(x) if type(x) is N else x) & 255
                              for x in o.inputs)
@@ -1492,7 +1497,7 @@ class Search:
         self.behind_at = -1         # ... worked out with so many outcomes
         self.ways, self.ways_at = {}, -1    # see led_through()
         self.routes, self.t_routes = None, 0.0      # see first_of()
-        self.asks = {}              # see routes.Routes: set by the search
+        self.request_ranges = {}    # see routes.Routes: set by the search
         #                             that asks for what such code answers
         self.first = {}             # open outcome -> (cost, the way to go
         #                             first or None, times that had failed)
@@ -2689,7 +2694,7 @@ class Search:
             self.routes = routes.Routes(
                 self.p, g.ends, self.start,
                 {x[1] for w in g.witnesses for x in started_with(
-                    g, self.p, w)}, self.asks)
+                    g, self.p, w)}, self.request_ranges)
         t0 = time.time()
         # (the way itself is no part of the route to its decision)
         r = self.routes.first_for(x, g.covered, {

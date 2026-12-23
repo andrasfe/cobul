@@ -497,39 +497,60 @@ class Tables:
         # (asking again for what the runtime computes is the same question:
         # all of it together has no more than AGAIN times as long)
         until = min(until, time.time() + AGAIN * limit)
-        conv.by, limit = None, int(1000 * limit)
-        for like in ([conv.one(c, "t") for c in soft], []):
-            for _ in range(FL.TOLD * (1 + tries)):
-                left = min(limit, int(1000 * (until - time.time())))
-                if left <= 0:
+        conv.by = None
+        # With the digits and without them, in turns, each time with twice
+        # as long: which of the two is quick is not known before, and the
+        # one that is not may take any time.
+        forms = [[conv.one(c, "t") for c in soft], []] if soft else [[]]
+        step = LONG
+        while forms:
+            for like in list(forms):
+                got = self.sat(m, conv, comp, hard, like, mine, step,
+                               FL.TOLD * (1 + tries), until)
+                if isinstance(got, dict):
+                    return got
+                if got == "unsat":
+                    # (without the digits there is no answer at all)
+                    forms = forms[1:] if like else []
+                elif got == "late":
                     self.late = True
                     return None
-                s = z3.SolverFor("QF_BV", ctx=conv.ctx)
-                s.set("timeout", left)
-                # (as in follow.Asker.solver: that step does not look at
-                # the time, and may take hours)
-                s.set("solve_eqs.context_solve", False)
-                s.add(*hard, *like)
-                self.why["a question to the solver"] += 1
-                got = str(s.check())
-                if got != "sat":
-                    if got != "unsat":
-                        self.why["the solver had no answer in time"] += 1
-                        self.late = True
-                    break
-                model, new = s.model(), {}
-                for i in mine:
-                    v = model.eval(conv.vars[i]) if i in conv.vars else None
-                    if v is not None and z3.is_bv_value(v) \
-                            and v.as_long() != m.conc[i]:
-                        new[i] = v.as_long()
-                say = comp.wrong(model, m, new)
-                if not say:
-                    return new
-                hard += say
-            if not soft:
-                break
+            step *= 2
         return None
+
+    def sat(self, m, conv, comp, hard, like, mine, step, times, until):
+        """One form of a question, asked again with what is found out about
+        what the runtime computes: {input byte: value}, "unsat", "unknown"
+        (no answer in the time for one), or "late" (all its time is up)"""
+        z3 = self.search.z3
+        for _ in range(times):
+            left = int(1000 * min(step, until - time.time()))
+            if left <= 0:
+                return "late"
+            s = z3.SolverFor("QF_BV", ctx=conv.ctx)
+            s.set("timeout", left)
+            # (as in follow.Asker.solver: that step does not look at
+            # the time, and may take hours)
+            s.set("solve_eqs.context_solve", False)
+            s.add(*hard, *like)
+            self.why["a question to the solver"] += 1
+            got = str(s.check())
+            if got != "sat":
+                if got != "unsat":
+                    self.why["the solver had no answer in time"] += 1
+                    got = "unknown"
+                return got
+            model, new = s.model(), {}
+            for i in mine:
+                v = model.eval(conv.vars[i]) if i in conv.vars else None
+                if v is not None and z3.is_bv_value(v) \
+                        and v.as_long() != m.conc[i]:
+                    new[i] = v.as_long()
+            say = comp.wrong(model, m, new)
+            if not say:
+                return new
+            hard += say
+        return "unknown"
 
     def play(self, w2, key, u, w, deep=0):
         g, t0 = self.g, time.time()

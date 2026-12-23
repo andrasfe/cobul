@@ -38,7 +38,14 @@ def search(tmp_path_factory, name, source, includes=(), method="direct",
     for i in includes:
         args += ["-I", str(i)]
     assert witgen.main(args) == 0
+    # (an error in one search is logged and the others go on: here it is
+    # an error)
+    assert "is stopped by" not in log_of(out)
     return out, json.loads((out / "report.txt.json").read_text())
+
+
+def log_of(out):
+    return (out / "logs" / "witgen.log").read_text()
 
 
 def witnesses(out):
@@ -1092,13 +1099,13 @@ def test_what_an_answer_decides_waits_at_the_test_of_the_answer(
     seen, end = {}, follow.Search.end
 
     def look(self):
-        if self.asks and "asks" not in seen:
+        if self.request_ranges and "asks" not in seen:
             text = own_program("PARCELS").read_text().splitlines()
             at = {text[self.line[d] - 1].strip(): d for d in self.line}
             kind = at["IF KIND-NOW = PLAIN-LABEL"], False
             # (what the run with no card goes)
             gone = {(d, v) for w in self.g.witnesses[:1] for d, v in w.trail}
-            for name, asks in ("asks", self.asks), ("into", {}):
+            for name, asks in ("asks", self.request_ranges), ("into", {}):
                 r = routes.Routes(self.p, (), self.start, (), asks)
                 cost, a = r.first_for(kind, gone)
                 seen[name] = cost // routes.STEP, text[
@@ -1113,6 +1120,7 @@ def test_what_an_answer_decides_waits_at_the_test_of_the_answer(
     assert seen["into"][0] == 2 and "EMPTY" in seen["into"][1]
     summary = json.loads((out / "report.txt.json").read_text())
     assert summary["goal_outcomes_covered"] == 8
+    assert "is stopped by" not in log_of(out)
 
 
 def test_a_word_passed_on_from_hand_to_hand_is_followed_to_its_start(
@@ -1180,8 +1188,41 @@ def test_a_count_raised_by_this_or_that_is_followed_in_no_time(tmp_path):
     assert time.time() - t0 < 60
     summary = json.loads((out / "report.txt.json").read_text())
     assert summary["outcomes_covered"] == 21
-    log = "".join(p.read_text() for p in out.rglob("*.txt"))
+    log = log_of(out)
+    assert "units: follow: " in log
     assert "its terms were too many" not in log
+
+
+def test_a_computed_result_no_one_looks_at_is_not_wrong():
+    """NUMVAL of digits has a formula, and what the solver took for the
+    runtime's result is then looked at by no one.  It was held to be wrong,
+    and the answer thrown away, once for every number of a screen."""
+    z3 = pytest.importorskip("z3")
+    import types
+    import follow
+    import solve
+    import terms as T
+    T.reset()
+    text = [T.var(i) for i in range(3)]
+    digits = solve.all_digits(text)
+    made = T.opaque("a number", text, 1, lambda d: b"\x07", solve.all_digits)
+    goal = T.eq(T.pick(digits, 5, made[0]), 5)
+    conv = T.ToZ3(z3, z3.Context())
+    conv.add([goal])
+    comp = follow.Computed(z3, conv, [goal])
+    m = types.SimpleNamespace(conc=dict(enumerate(b"   ")), val={})
+    m.ev = types.MethodType(follow.Follow.ev, m)
+    said = {}
+    for given in (b"919", b"9 X"):
+        s = z3.Solver(ctx=conv.ctx)
+        s.add(conv.one(goal, "t"), *[
+            conv.vars[i] == x for i, x in enumerate(given)])
+        # (what it takes for the result where that is of no matter)
+        s.add(*[z == (9 if given.isdigit() else 5)
+                for z in conv.opaque[0].values()])
+        assert str(s.check()) == "sat"
+        said[given] = len(comp.wrong(s.model(), m, dict(enumerate(given))))
+    assert said == {b"919": 0, b"9 X": 1}
 
 
 def test_terms_are_not_made_past_their_time():

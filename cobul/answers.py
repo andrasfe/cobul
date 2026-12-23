@@ -1393,9 +1393,9 @@ def _requests(search, t_begin, whole=None):
     graph = search.graph
     # (what waits for such an answer waits at the decision that tests it,
     # not at one inside the code that gives it: that is not asked for)
-    search.asks = {rng: [(p.root.get(r, r), lo, hi)
-                         for r, lo, hi in sx.range_writes(rng)]
-                   for rng in Answers.iface}
+    search.request_ranges = {rng: [(p.root.get(r, r), lo, hi)
+                                   for r, lo, hi in sx.range_writes(rng)]
+                             for rng in Answers.iface}
     search.routes = None
     search.first.clear()
 
