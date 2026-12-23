@@ -58,6 +58,7 @@ class Clear:
         self.tried = set()      # (outcome, tape)
         self.known = 0          # witnesses there were at the last turn
         self.t = 0.0
+        self.cost = 0.0         # seconds a step takes
         self.stats = dict(tried=0, steps=0, took=0, runs=0, kept=0)
         self.at_ = {}           # id of a witness -> its ways, with places
 
@@ -199,7 +200,9 @@ class Clear:
         self.tried.add((key, w.id))
         self.stats["tried"] += 1
         n0, n1, steps, seen = len(way.places), len(way.places), 0, set()
-        while steps < STEPS and time.time() < until:
+        while steps < STEPS and time.time() < until \
+                and time.time() + self.cost < g.t0 + s.seconds:
+            t0 = time.time()
             was, w.depth = getattr(w, "depth", 0), 1
             fol = s.followed(w)
             w.depth = was
@@ -239,6 +242,7 @@ class Clear:
                 if way2.nearer(way) and (
                         best is None or way2.rank() < best[0].rank()):
                     best = way2, w2
+            self.cost = max(time.time() - t0, self.cost / 2)
             if best is None:
                 break
             way, w = best

@@ -580,18 +580,25 @@ def run(g, seconds, source=None):
         steps.append(("requests", ask))
     n = len(steps)
     end, idle = g.t0 + seconds, 0
-    part = n * max(seconds / 12, 10.0)
+    part = n * max(seconds / 40, 4.0)
     found, spent = [0.0] * n, [1.0] * n
     total, took, dead = [0] * n, [0.0] * n, set()
+    over = [0.0] * n            # what its turns took too much, given back
     while time.time() < end and idle < 2:
-        had = len(g.covered), len(g.witnesses)
+        had, waits = (len(g.covered), len(g.witnesses)), False
         for i, (name, step) in enumerate(steps):
             if i in dead or time.time() >= end:
                 continue
             rate = [(f + 1) / sp for f, sp in zip(found, spent)]
             share = max(LEAST, rate[i] / sum(rate))
-            t0, was = time.time(), len(g.covered)
-            g.deadline = min(end, t0 + part * share)
+            t0, was, mine = time.time(), len(g.covered), part * share
+            if over[i] >= mine:
+                # (one question of it may take longer than a turn)
+                over[i] -= mine
+                waits = True
+                continue
+            mine -= over[i]
+            g.deadline = min(end, t0 + mine)
             try:
                 step(g.deadline)
             except Exception as e:      # noqa: BLE001
@@ -602,11 +609,15 @@ def run(g, seconds, source=None):
                       f"others go on")
                 dead.add(i)
             used, got = time.time() - t0, len(g.covered) - was
+            over[i] = max(0.0, used - mine)
             total[i] += got
             took[i] += used
             found[i] = found[i] / 2 + got
             spent[i] = spent[i] / 2 + max(used, 0.05)
-        idle = 0 if (len(g.covered), len(g.witnesses)) != had else idle + 1
+        if waits or (len(g.covered), len(g.witnesses)) != had:
+            idle = 0
+        else:
+            idle += 1
     g.deadline = end
     d.end()
     s.end()
