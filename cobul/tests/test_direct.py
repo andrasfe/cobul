@@ -1165,8 +1165,9 @@ def test_a_round_goes_on_from_where_the_one_before_was(tmp_path, capsys):
     kept = json.loads((first / "memory.json").read_text())
     assert kept["program"] == "PERMIT" and kept["asked"]
     witnesses = (first / "witnesses.jsonl").read_text()
-    assert all(set(r) == {"decision", "way", "entry", "results", "rules"}
-               for r in kept["nearer"])
+    assert all(set(r) == {"decision", "way", "by", "entry", "results",
+                          "rules"} for r in kept["nearer"])
+    assert kept["had"] and "context" in kept
     capsys.readouterr()
     witgen.main([*common, "--out", str(then), "--seconds", "40", "--from",
                  str(first / "witnesses.jsonl")])

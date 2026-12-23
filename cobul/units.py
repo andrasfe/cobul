@@ -43,6 +43,7 @@ from cobulctl import CobulError
 
 MORE = 4                # results more than the run had, the first time
 LONG = 3.0              # ... for one question to the solver
+AGAIN = 2               # ... times that, with what it is asked again for
 PASS = 6.0              # seconds for one table, the first time
 CUT = 4000              # events looked at of a run that does not end
 DEEP = 3                # loops one after the other such a run is led out of
@@ -490,6 +491,9 @@ class Tables:
         hard = [conv.one(c, "t") for c in (goal, *lims)]
         comp = FL.Computed(z3, conv, [goal])
         hard += comp.usual()
+        # (asking again for what the runtime computes is the same question:
+        # all of it together has no more than AGAIN times as long)
+        until = min(until, time.time() + AGAIN * limit)
         conv.by, limit = None, int(1000 * limit)
         for like in ([conv.one(c, "t") for c in soft], []):
             for _ in range(FL.TOLD * (1 + tries)):
@@ -590,24 +594,28 @@ class Tables:
             g.log(f"units: {v} times: {k}")
 
 
-def run(g, seconds, source=None):
+def run(g, seconds, source=None, context=True):
     """--method units: direct.py's search, follow.py's, this one and,
     where the program is performed in part by code that is not counted
     (--skip-paragraphs, --goal-lines), the one that asks for what such
     code answers (answers.py), in turns, each from all the witnesses
     there are.  A turn is the longer the more its search found in its
     last turns; each has at least a part of the time (LEAST), and one
-    that has nothing to do leaves its time to the others."""
+    that has nothing to do leaves its time to the others.  context:
+    with the map of the program's context (context.py)"""
     from direct import Direct
     d, s = Direct(g), FL.Search(g)
     if not (d.begin(seconds) and s.begin(seconds, None, d)):
         return
-    CX.watch(s)
-    t, c = Tables(s), CL.Clear(s)
+    if context:
+        CX.watch(s)
+    t, c = Tables(s), [CL.Clear(s)]
+    if s.map is not None:
+        c.append(CL.Clear(s, True))
     if source:
         kept.load(g, t, c, source)
     steps = [("direct", lambda by: d.turns()), ("follow", s.turns),
-             ("units", t.turn), ("clear", c.turn)]
+             ("units", t.turn), *((x.name, x.turn) for x in c)]
     say = None
     if AN.interface(s):
         # (as in answers.requests(): a run it gave records to is that run
@@ -669,4 +677,5 @@ def run(g, seconds, source=None):
     if say is not None:
         say()
     t.say()
-    c.say()
+    for x in c:
+        x.say()

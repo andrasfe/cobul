@@ -266,7 +266,7 @@ def test_the_context_of_a_witness_is_that_of_the_run_followed(tmp_path):
     import witgen
     seen = {"same": 0, "other": 0, "runs": 0}
 
-    def check(g, seconds, source=None):
+    def check(g, seconds, source=None, context_=True):
         from direct import Direct
         d, s = Direct(g), follow.Search(g)
         assert d.begin(seconds) and s.begin(seconds, None, d)
@@ -308,7 +308,7 @@ def searched(tmp_path, name, look, seconds="8"):
     import units
     import witgen
 
-    def run(g, seconds, source=None):
+    def run(g, seconds, source=None, context=True):
         import follow
         from direct import Direct
         d, s = Direct(g), follow.Search(g)
@@ -358,7 +358,7 @@ def test_the_map_knows_where_what_a_way_needs_was_had(tmp_path):
                 ps = s.map.reads(n)
                 assert s.map.would(n, tuple(c.part(i, k) for i in ps)) is v
             key = (3, True)                 # IF WS-SWITCH = 'Y'
-            cl = clear.Clear(s)
+            cl = clear.Clear(s, True)
             way = cl.way(key, cl.places(dg["trail"]), c=c)
             seen.append((dg["trail"], [dg["trail"][i][0] for i in way.places]
                          if way.there else None,

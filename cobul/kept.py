@@ -15,26 +15,39 @@ import json
 import pathlib
 
 NAME = "memory.json"
+EACH = 3                # runs kept for an outcome whose context they had
+MOST = 200              # ... in all
 
 
 def _rows(c):
     return [[d, way, n] for (d, way), n in sorted(c.items()) if n]
 
 
+def _run(w):
+    return {"entry": w.entry, "results": w.results, "rules": w.rules}
+
+
 def save(g, t, c):
-    """t: units.Tables, c: clear.Clear"""
+    """t: units.Tables, c: [clear.Clear]"""
     import follow as FL
     known = {w.key() for w in g.witnesses}
+    # (runs that had what an open outcome needs, but not where it is
+    # tested: context.Map)
+    had = {}
+    for k, runs in sorted(c[-1].map.had.items()) if c[-1].map else ():
+        for w in list(runs.values())[:EACH] if k not in g.covered else ():
+            if w.key() not in known and len(had) < MOST:
+                had[w.key()] = w
     data = {
         "program": g.program, "decisions": len(g.table.decisions),
         "asked": _rows(FL.HIST), "units": _rows(t.fail),
         "places": [[list(u), n] for u, n in sorted(
             t.tried.items(), key=repr)],
-        "clear": _rows(c.failed),
+        "had": [_run(w) for w in had.values()],
+        **{x.name: _rows(x.failed) for x in c},
         # (runs nearer to an outcome than any witness)
-        "nearer": [{"decision": k[0], "way": k[1], "entry": w.entry,
-                    "results": w.results, "rules": w.rules}
-                   for k, (_, w, _) in sorted(c.nearer.items())
+        "nearer": [{"decision": k[0], "way": k[1], "by": x.name, **_run(w)}
+                   for x in c for k, (_, w, _) in sorted(x.nearer.items())
                    if k not in g.covered and w.key() not in known]}
     (pathlib.Path(g.out) / NAME).write_text(json.dumps(data))
 
@@ -59,12 +72,20 @@ def load(g, t, c, source):
         t.fail[d, way] = n
     for u, n in data["places"]:
         t.tried[tuple(u)] = min(n, 8)
-    for d, way, n in data["clear"]:
-        c.failed[d, way] = min(n, 1)
+    by = {x.name: x for x in c}
+    for x in c:
+        for d, way, n in data.get(x.name, ()):
+            x.failed[d, way] = min(n, 1)
     for r in data["nearer"]:
-        c.nearer[r["decision"], r["way"]] = (
-            None, Witness(r["entry"], r["results"], "on the way",
-                          r["rules"]), None)
+        if r.get("by", "clear") in by:
+            by[r.get("by", "clear")].nearer[r["decision"], r["way"]] = (
+                None, Witness(r["entry"], r["results"], "on the way",
+                              r["rules"]), None)
+    if c[-1].map and data.get("had"):
+        # (the map is told of every run that is made)
+        g.plays([Witness(r["entry"], r["results"], "had it", r["rules"])
+                 for r in data["had"]])
     g.log(f"units: from the round before: {len(data['asked'])} outcomes "
           f"asked in vain, {len(data['places'])} places asked, "
-          f"{len(data['nearer'])} runs on the way to one")
+          f"{len(data['nearer'])} runs on the way to one, "
+          f"{len(data.get('had', ()))} that had what one needs")

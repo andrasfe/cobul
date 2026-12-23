@@ -3242,6 +3242,10 @@ def main(argv=None) -> int:
     ap.add_argument("--skip-paragraphs", metavar="REGEX",
                     help="the decisions of paragraphs whose name matches "
                     "do not count and are not aimed at")
+    ap.add_argument("--no-context", action="store_true",
+                    help="with --method units: without the map of the "
+                    "program's context (context.py) and the search that goes "
+                    "by it, to compare the two")
     ap.add_argument("--method", choices=("paragraph", "direct", "both",
                                          "follow", "all", "requests",
                                          "units"),
@@ -3393,7 +3397,7 @@ def main(argv=None) -> int:
             elif a.method == "units":
                 import units
                 g.find_unreachable(a.seconds)
-                units.run(g, a.seconds, a.follow_from)
+                units.run(g, a.seconds, a.follow_from, not a.no_context)
             elif a.method == "all":
                 import follow
                 from direct import Direct

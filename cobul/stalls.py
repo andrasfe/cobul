@@ -44,6 +44,7 @@ TRIES = {
     "u_late": ("units", "out of time"), "u_odd": ("units", "no use"),
     "u_ran": ("units", "run"), "u_took": ("units", "taken"),
     "c_tried": ("clear", "tried"), "c_steps": ("clear", "steps nearer"),
+    "x_tried": ("context", "tried"), "x_steps": ("context", "steps nearer"),
     "q_none": ("requests", "runs with nothing to ask"),
     "d_failed": ("direct", "pursued in vain"),
 }
@@ -86,7 +87,8 @@ def ended(t):
     ran = t.get("u_ran", 0) + t.get("turned", 0) + t.get("before", 0) \
         + t.get("other", 0)
     asked = t.get("asked", 0) + t.get("u_asked", 0)
-    if not asked and not t.get("on") and not ran and not t.get("c_tried"):
+    if not asked and not t.get("on") and not ran \
+            and not t.get("c_tried") and not t.get("x_tried"):
         return "never asked"
     rows = {"the program sets it: no input at the test":
             t.get("fixed", 0),

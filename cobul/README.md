@@ -2070,9 +2070,12 @@ makes it a third to a half longer (a run of 200 decisions: 2 milliseconds),
 and `context.py` keeps a map of it: for a way
 that no run has gone, in which runs, and at which places, the context was
 such that the decision would have gone it. Often it was, only somewhere
-else, or no longer when the run came there. `clear.py` goes by that: in the
-way is only what took it away after the last time it was there, and any run
-that had it may be the one to go on from, a witness or not. A run is always
+else, or no longer when the run came there. The search `context` is
+`clear.py` going by that: in the way is only what took it away after the
+last time it was there, and any run that had it may be the one to go on
+from, a witness or not. It has its own turns: in a program where it finds
+nothing it soon has little of the time. `--no-context` leaves out the map
+and this search, to compare the two on a program. A run is always
 made from its inputs, from the start; the context is never set. With a
 runtime from before `context` the search does without the map (the log says
 so): build the compiler again.
@@ -2099,7 +2102,8 @@ gets more when its place is asked from again.
 
 A round leaves `memory.json` next to its `witnesses.jsonl`, and the round
 that is given those witnesses (`--from`) reads it (`kept.py`): what was
-asked in vain, which then comes later, and the runs that were on the way
+asked in vain, which then comes later, the runs that had what an open
+outcome needs somewhere else, and the runs that were on the way
 to an outcome. Such a run is no witness, for it shows nothing new yet: some
 of the fields that have to be right are, and the message is the same.
 Without it every round began that way again at its start. Nothing in the

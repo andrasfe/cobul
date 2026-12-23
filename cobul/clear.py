@@ -27,6 +27,8 @@ STEPS = 60              # runs gone on from, one after the other
 AROUND = 6              # decisions around a place that are asked for it
 AT_ONCE = 40            # places asked of one run
 GOES_ON = 1 / 6         # of the search's time, for one outcome that gets nearer
+DEEP = 3                # tests without input followed back, one behind the
+#                         other
 ABOVE = 200             # ways that lead to a decision looked at
 FAILS = 4               # runs an outcome is tried from
 
@@ -54,8 +56,12 @@ class Way:
 
 
 class Clear:
-    def __init__(self, search):
-        self.s = search
+    def __init__(self, search, by_map=False):
+        """by_map: goes by the map of the context (context.Map), as a
+        search of its own: what is in the way is only what took away what
+        an outcome needs, and it begins from any run that had it"""
+        self.s, self.map = search, search.map if by_map else None
+        self.name = "context" if by_map else "clear"
         self.failed = {}        # outcome -> runs it was tried from in vain
         self.turns = {}         # outcome -> times it was tried
         self.tried = set()      # (outcome, tape)
@@ -77,14 +83,16 @@ class Clear:
             at.setdefault(x, []).append(i)
         return at
 
-    def held(self, key, at, c):
+    def held(self, key, at, c, by=None, to=None, deep=0):
         """The way of an outcome on a run that had, somewhere, what the
         outcome needs (c: context.Course).  In the way is only what took it
         away after the last time it was there; on a run that did not come
         to the decision, nothing is where it was there when the run left
-        the road to it.  None: the run never had it, or that is not
-        known."""
-        sx, (n, v), mp = self.s.static, key, self.s.map
+        the road to it; but if it read no input there (by), what is in the
+        way of the way it should have gone is, and so on.  to: only what
+        was before this decision counts.  None: the run never had it, or
+        that is not known."""
+        sx, (n, v), mp = self.s.static, key, self.map
         rows = mp.ways(n, c)
         ks = [k for k, _ in rows]
         if not any(x == v for _, x in rows):
@@ -103,6 +111,8 @@ class Clear:
             return (False, ks[i]) if i > 0 else None
 
         got, best = at.get((n, not v)), None
+        if got and to is not None:
+            got = [to]
         if got:
             where = sorted({i for a in set(sx.writers(n))
                             for i in at.get(a, ())})
@@ -131,6 +141,12 @@ class Clear:
                         break
         if best is not None:
             best.missing = missing
+            if by is not None and best.at not in by and deep < DEEP:
+                x = next((a, w) for a, w in sx.above(n)[:ABOVE]
+                         if best.at in at.get((a, not w), ()))
+                sub = self.held(x, at, c, by, best.at, deep + 1)
+                if sub is not None:
+                    best.places = sub.places
         return best
 
     def way(self, key, at, by=None, c=None):
@@ -138,7 +154,7 @@ class Clear:
         the places at which it read an input, where that is known; c: the
         course of its context, where that is)"""
         if c is not None and key not in at:
-            got = self.held(key, at, c)
+            got = self.held(key, at, c, by)
             if got is not None:
                 return got
         sx, (n, v) = self.s.static, key
@@ -168,14 +184,17 @@ class Clear:
         """The outcomes to try, those with fewest failures first"""
         s, g = self.s, self.s.g
         worth = s.wanted()
-        had = s.map.had if s.map is not None else ()
+        had = self.map.had if self.map is not None else ()
         out = [k for k in worth if self.failed.get(k, 0) < FAILS
                and (s.static.writers(k[0]) or k in had)]
         if not out and len(g.witnesses) > self.known:
             # (there are runs that they were not tried from)
             self.failed = {k: FAILS - 1 for k in self.failed}
         self.known = len(g.witnesses)
-        out.sort(key=lambda k: (self.failed.get(k, 0), -worth[k],
+        # (what most waits behind comes before the rest after a try in vain
+        # too: each one halves what it is worth)
+        out.sort(key=lambda k: (-(worth[k] >> self.failed.get(k, 0)),
+                                self.failed.get(k, 0),
                                 -s.told.get(k, {}).get("set", 0), k))
         return out
 
@@ -223,7 +242,7 @@ class Clear:
 
     def course(self, x):
         """The course of a run's context (x: a witness, or a digest)"""
-        mp = self.s.map
+        mp = self.map
         if mp is None:
             return None
         steps = x.get("steps") if isinstance(x, dict) \
@@ -233,7 +252,7 @@ class Clear:
     def havers(self, key):
         """The runs known to have had what an outcome needs, wherever
         that was, that it was not tried from: they need not be witnesses"""
-        mp = self.s.map
+        mp = self.map
         if mp is None:
             return []
         ws = [w for w in mp.had.get(key, {}).values()
@@ -316,7 +335,7 @@ class Clear:
         self.tried.add((key, w.key()))
         self.hard = set()
         self.stats["tried"] += 1
-        s.tell(key, "c_tried")
+        s.tell(key, "x_tried" if self.map else "c_tried")
         n0, n1, steps, seen = len(way.places), len(way.places), 0, set()
         # (each step has fewer in the way than the one before: what is
         # begun is not cut by the end of a turn, only to begin anew in
@@ -380,12 +399,12 @@ class Clear:
             self.nearer[key] = way.rank(), w, way
         self.stats["steps"] += steps
         if steps:
-            s.tell(key, "c_steps", steps)
+            s.tell(key, "x_steps" if self.map else "c_steps", steps)
         ok = key in g.covered
         self.stats["took"] += ok
         if ok:
             self.nearer.pop(key, None)
-        g.log(f"clear: decision {key[0]} (line {s.line.get(key[0])}) "
+        g.log(f"{self.name}: decision {key[0]} (line {s.line.get(key[0])}) "
               f"{'true' if key[1] else 'false'}: {n0} places in the way, "
               f"{steps} steps, {'taken' if ok else f'{n1} left'}; "
               f"{len(g.covered)} outcomes")
@@ -412,5 +431,5 @@ class Clear:
         return more
 
     def say(self):
-        self.s.g.log("clear: " + ", ".join(
+        self.s.g.log(f"{self.name}: " + ", ".join(
             f"{k} {v}" for k, v in self.stats.items()) + f"; {self.t:.1f} s")
