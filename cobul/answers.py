@@ -686,7 +686,13 @@ class Chain:
     Where a request cannot be made to return the same (the program's
     own code sees the end of the input in what it returns; or what an
     earlier request left stands against it), the chain ends there
-    (why, dead), and the tape is the run's from there on.
+    (why, dead), and the tape is the run's from there on.  Asked to go
+    on (made(loose)), the request is to return the same as far as that
+    goes, and what cannot be kept is let go (let), for its routine from
+    then on.  The program's own code may then go another way than in
+    the run, so that the storage the next request is thought to begin
+    with is a guess: the real run says what the tape does, and what
+    asks after the end of the input in that run is a chain of its own.
 
     Bounds: CHAIN_SECONDS for one call of made(), and what a Routine
     has (see realize())."""
@@ -706,15 +712,19 @@ class Chain:
         #                             results, storage when it returns)
         self.did = {}               # range performed -> results that did
         self.took = {}              # ... -> how many it was given
+        self.let = {}               # ... -> the bytes it returns that could
+        #                             not be what they were: {(item, byte)}
+        self.did_let = {}           # ... -> results that did but for those
         self.why = None             # why it ended
         self.dead = None            # the request it cannot go on from
         self.stats = dict(asked=0, again=0, seconds=0.0, steps=0)
 
-    def step(self, i, mem, target, by, plain=True):
+    def step(self, i, mem, target, by, plain=True, loose=False):
         """Request i from the storage `mem`: (its results, storage
         when it returns), or None.  plain: every request before it
         was given what makes it return what it returned (what does for
-        it then is kept for the next of its routine)."""
+        it then is kept for the next of its routine).  loose: what it
+        returned is wanted as far as that goes."""
         from witgen import Witness
         search, ma, note = self.search, self.ma, self.note
         z3, p = search.z3, search.p
@@ -731,13 +741,20 @@ class Chain:
                 given.append({a: v for a, v in r.items() if a != "_cmd"})
         d = len(given)
         rng = ma.req_of[i][0]
+        let = self.let.setdefault(rng, set()) if loose else ()
+
+        def other(mem2):
+            """the bytes it returns that are not what they were"""
+            return {(base, j) for base, lo, hi in wide
+                    for j in range(lo, hi) if mem2[base][j] != real[base][j]}
         if target is None and not d:
-            for res in self.did.get(rng, ()):
+            for res in (self.did_let if loose else self.did).get(rng, ()):
                 mr, out, _, _, ends = gone_through(
                     search, [(x, (), 0, ())], mem, res, 0, 0, 0, False, by)
-                if out is not None and ends[0] == len(res) and all(
-                        out.mem[base][lo:hi] == real[base][lo:hi]
-                        for base, lo, hi in wide):
+                if out is not None and ends[0] == len(res) and (
+                        other(out.mem) <= let if loose else all(
+                            out.mem[base][lo:hi] == real[base][lo:hi]
+                            for base, lo, hi in wide)):
                     self.stats["again"] += 1
                     return res, {a: m for a, m in out.mem.items()
                                  if a != HERE}
@@ -774,7 +791,7 @@ class Chain:
                             same.append((b, v))
                         elif b != v:
                             bad = bad or (base, lo + j)
-                if bad:
+                if bad and not loose:
                     why = f"{self.named(bad)} is not what it was, " \
                         f"whatever it is given"
                     continue
@@ -788,6 +805,8 @@ class Chain:
                                     conv.one(st, "b") == 48 if st is not None
                                     else z3.BoolVal(False, conv.ctx))
                          for on, st in reads]
+                if loose:
+                    return given, [conv.one(b, "b") == v for b, v in same]
                 if not target:
                     return given + [conv.one(b, "b") == v
                                     for b, v in same], []
@@ -813,6 +832,8 @@ class Chain:
                     j: b if isinstance(b, int) else mr.ev(b) & 255
                     for j, b in rets[-1].items()}) if rets[-1] else {}
                 so = all(val.get(c.id) for c in target[0])
+            elif loose:
+                so = True
             else:
                 so = all(after[base][lo:hi] == real[base][lo:hi]
                          for base, lo, hi in wide)
@@ -833,7 +854,12 @@ class Chain:
                              if a[:1] == "#"}
                     if blank:
                         r["fields"] = blank
-            if not target and not d and plain:
+            if loose:
+                let |= other(after)
+                self.took[rng] = n
+                self.did_let[rng] = [res] + [
+                    r for r in self.did_let.get(rng, ()) if r != res][:2]
+            elif not target and not d and plain:
                 self.took[rng] = n
                 self.did[rng] = [res] + [
                     r for r in self.did.get(rng, ()) if r != res][:2]
@@ -851,12 +877,13 @@ class Chain:
                 best = f
         return best["name"] if best else f"byte {at[1]} of item {at[0]}"
 
-    def made(self, targets, until):
+    def made(self, targets, until, loose=False):
         """The run's tape with the requests from the first without a
         record on given records, up to the last of `targets` (request
         -> (what is wanted, what is wanted as far as it goes)), or to
         the end of the run; None where a request of `targets` is not
-        come to.  (How many requests were given records.)"""
+        come to.  (How many requests were given records.)  loose: a
+        request that cannot return what it returned is no end."""
         ma, tape = self.ma, self.tape
         if self.first is None or targets and (
                 min(targets) < self.first or self.dead is not None
@@ -885,7 +912,17 @@ class Chain:
                             mem[base] = list(mem[base])
                         mem[base][at:at + len(bs)] = bs
                 self.stats["steps"] += 1
-                got = self.step(i, mem, targets.get(i), by, plain)
+                if loose and (i == self.dead
+                              or self.let.get(ma.req_of[i][0])):
+                    plain = False
+                    got = self.step(i, mem, None, by, False, True)
+                else:
+                    got = self.step(i, mem, targets.get(i), by, plain)
+                    if got is None and loose and time.time() < by:
+                        plain = False
+                        got = self.step(i, mem, None, by, False, True)
+                if got is not None:
+                    self.why = None
                 if plain and i not in targets:
                     if got is not None:
                         self.lit.append(got)
@@ -1476,9 +1513,10 @@ def _requests(search, t_begin, whole=None):
         its real run to say, and is kept if it shows something new.
         Where the chain cannot go on (a request cannot return what it
         returned once it is given a record: the program's own code
-        sees the end of the input), the whole run is given the records
-        it asks for, as without the chain (Search.lengthened), and that
-        run is gone on from next."""
+        sees the end of the input), the requests are let return
+        something else (Chain.made, loose), and that run is gone on
+        from next; or, where that gives none, the whole run is given the
+        records it asks for, as without the chain (Search.lengthened)."""
         if chain is None or chain.first is None or time.time() > until:
             return
         # (it takes many times what it takes to ask about a run: where
@@ -1524,6 +1562,32 @@ def _requests(search, t_begin, whole=None):
         vain[0] = 0 if n["kept"] > had else vain[0] + 1
         if lit == dark and dg2.get("end") and not was_lit:
             search.lit[w.key()] = (w2, dg2)
+        if chain.dead is not None and time.time() < until:
+            # (the program's own code sees that there is more: the run
+            # goes another way from there, and is gone on from)
+            t0, had = time.time(), n["kept"]
+            res, more = chain.made({}, until, True)
+            tm["chain"] += time.time() - t0
+            if more > lit:
+                n["chain_let"] = n.get("chain_let", 0) + more - lit
+                w3 = f.clone(origin="follow")
+                w3.results = res
+                if w3.key() not in done:
+                    dg3 = play(w3)
+                    keep(w3, dg3, f"w{w.id or 0:04d} with records for its "
+                         f"requests after the end of its input, whatever "
+                         f"they return")
+                    if dg3.get("end"):
+                        log(f"requests: w{w.id or 0:04d}: {more} of its "
+                            f"{dark} with what they return let go where it "
+                            f"cannot be the same"
+                            + (f"; it ended at {chain.why}" if chain.why
+                               else "")
+                            + f"; {n['kept'] - had} kept")
+                        vain[0] = 0 if n["kept"] > had else vain[0]
+                        lit_[w3.key()] = dg3
+                        first.append((w3, w3.key(), None))
+                        return
         if chain.dead is not None and whole is not None and not was_lit \
                 and time.time() < until:
             note("chain_dead")
@@ -1762,6 +1826,8 @@ def _requests(search, t_begin, whole=None):
             if not plan:
                 lights(w, dg, f, ma, real, chain, until, lit)
                 continue
+            # (an answer that is had is made a run, or it was for nothing)
+            until = max(until, min(end, time.time() + TO_THE_END))
             if GATE:
                 # (nothing is followed again: the routine of a request
                 # is gone through from what the run had when it began)

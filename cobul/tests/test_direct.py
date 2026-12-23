@@ -1078,6 +1078,24 @@ def test_what_waits_for_a_callers_word_waits_at_the_other_caller(
                     ("IF GATE-KEY = 4711", True): 8}
 
 
+def test_a_program_that_sees_its_input_end_is_given_more(tmp_path_factory):
+    """programs/LENDSTAL.cbl tests itself whether the cards are at their
+    end: given a card there, a request does not return what it returned
+    in the run.  It is let return something else (Chain, loose), and the
+    real run says what comes of it: what the twenty-fifth loan has takes
+    a card for each of some hundred and thirty requests before it.  The
+    four outcomes left can be had by no input (more than forty loans of
+    forty, loan 0)."""
+    pytest.importorskip("z3")
+    _, summary = search(
+        tmp_path_factory, "lendstal", own_program("LENDSTAL"),
+        method="units", seconds=90, more=(
+            "--skip-paragraphs", "^(NEXT-CARD|SEEK-CARD|TAKE-NOTES|ASK-.*)$"))
+    assert summary["goal_outcomes_possible"] == 36
+    assert summary["goal_outcomes_covered"] == 32
+    assert summary["stats"]["real_mismatch"] == 0
+
+
 def test_units_of_a_proxy_do_what_the_program_does(tmp_path_factory, capsys):
     """cobc -fcobul-proxy: a second program from the same source, whose
     paragraphs are run one at a time (proxy.py).  From the states real
