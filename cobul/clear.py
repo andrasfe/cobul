@@ -438,14 +438,16 @@ class Clear:
 
 def together(g, both):
     """The turn of these searches as one: they ask for the same outcomes
-    and differ in what they take to be in the way.  Each has the more of
-    it the more it found for its time, and at least a fifth."""
+    and differ in what they take to be in the way.  A turn is given to one
+    of them, the one that had least so far of what is its part: the more
+    the more it found for its time, and at least a fifth.  (One try may
+    take longer than a turn: what is left of it was often nothing.)"""
     def turn(until):
         rate = [(x.got + 1) / (x.took + 5) for x in both]
-        for i, x in enumerate(both):
-            t0, was = time.time(), len(g.covered)
-            part = max(rate[i] / sum(rate[i:]), 0.2)
-            x.turn(t0 + (until - t0) * (part if i + 1 < len(both) else 1))
-            x.took += time.time() - t0
-            x.got += len(g.covered) - was
+        x = min(both, key=lambda x: x.took / max(
+            rate[both.index(x)] / sum(rate), 0.2))
+        t0, was = time.time(), len(g.covered)
+        x.turn(until)
+        x.took += time.time() - t0
+        x.got += len(g.covered) - was
     return turn

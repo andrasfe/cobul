@@ -2073,8 +2073,8 @@ such that the decision would have gone it. Often it was, only somewhere
 else, or no longer when the run came there. The search `context` is
 `clear.py` going by that: in the way is only what took it away after the
 last time it was there, and any run that had it may be the one to go on
-from, a witness or not. The two share their turns, and the one that finds
-more for its time has more of them. `--no-context` leaves out the map
+from, a witness or not. The two take turns, and the one that finds more for
+its time has more of them, the other at least a fifth of the time. `--no-context` leaves out the map
 and this search, to compare the two on a program. A run is always
 made from its inputs, from the start; the context is never set. With a
 runtime from before `context` the search does without the map (the log says

@@ -1225,6 +1225,36 @@ def test_a_computed_result_no_one_looks_at_is_not_wrong():
     assert said == {b"919": 0, b"9 X": 1}
 
 
+def test_two_searches_that_share_their_turns_both_have_some():
+    """clear.together: one whose tries take longer than a turn does not
+    leave the other without any"""
+    import types
+    import clear
+    clock = [0.0]
+
+    class One:
+        def __init__(self, takes, finds):
+            self.got, self.took, self.takes = 0, 0.0, takes
+            self.finds, self.turns = finds, 0
+
+        def turn(self, until):
+            self.turns += 1
+            clock[0] += self.takes
+            g.covered.update(object() for _ in range(self.finds))
+    g = types.SimpleNamespace(covered=set())
+    was, clear.time = clear.time, types.SimpleNamespace(
+        time=lambda: clock[0])
+    try:
+        slow, other = One(9.0, 3), One(1.0, 0)
+        turn = clear.together(g, [slow, other])
+        for _ in range(60):
+            turn(clock[0] + 2.0)
+    finally:
+        clear.time = was
+    assert slow.got == 3 * slow.turns and slow.took > other.took
+    assert 0.15 <= other.took / (slow.took + other.took) <= 0.35
+
+
 def test_terms_are_not_made_past_their_time():
     import time
     import solve
