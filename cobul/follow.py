@@ -1132,6 +1132,20 @@ class Asker:
             say = c.wrong(s.model(), self.m, new)
             if not say:
                 return r, new
+            if first:
+                # (inputs for which there is a formula: nothing the
+                # solver takes for the result can be wrong then)
+                easy = [T.Opaque.made[i].unused for i in c.ops]
+                easy = [x for x in easy if type(x) is N]
+                if easy:
+                    s.push()
+                    s.add(*[self.z(x) for x in easy])
+                    if str(s.check(*on)) == "sat":
+                        new2 = self.answer(s, free)
+                        if not c.wrong(s.model(), self.m, new2):
+                            s.pop()
+                            return "sat", new2
+                    s.pop()
             s.add(*say, *(c.usual() if first else ()))
             first = False
         return "unknown", None

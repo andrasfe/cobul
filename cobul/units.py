@@ -32,6 +32,7 @@ import collections
 import time
 
 import answers as AN
+import clear as CL
 import follow as FL
 import proxy
 import solve
@@ -566,9 +567,9 @@ def run(g, seconds, source=None):
     d, s = Direct(g), FL.Search(g)
     if not (d.begin(seconds) and s.begin(seconds, None, d)):
         return
-    t = Tables(s)
+    t, c = Tables(s), CL.Clear(s)
     steps = [("direct", lambda by: d.turns()), ("follow", s.turns),
-             ("units", t.turn)]
+             ("units", t.turn), ("clear", c.turn)]
     say = None
     if AN.interface(s):
         # (as in answers.requests(): a run it gave records to is that run
@@ -589,7 +590,7 @@ def run(g, seconds, source=None):
                 continue
             rate = [(f + 1) / sp for f, sp in zip(found, spent)]
             share = max(LEAST, rate[i] / sum(rate))
-            t0, c = time.time(), len(g.covered)
+            t0, was = time.time(), len(g.covered)
             g.deadline = min(end, t0 + part * share)
             try:
                 step(g.deadline)
@@ -600,7 +601,7 @@ def run(g, seconds, source=None):
                       f"{at.filename.rsplit('/', 1)[-1]}:{at.lineno}; the "
                       f"others go on")
                 dead.add(i)
-            used, got = time.time() - t0, len(g.covered) - c
+            used, got = time.time() - t0, len(g.covered) - was
             total[i] += got
             took[i] += used
             found[i] = found[i] / 2 + got
@@ -614,3 +615,4 @@ def run(g, seconds, source=None):
     if say is not None:
         say()
     t.say()
+    c.say()

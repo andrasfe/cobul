@@ -1,0 +1,278 @@
+"""An outcome that waits for a value the program sets itself.
+
+    IF FIELD-1 = SPACES  MOVE 'Y' TO ERR.
+    IF FIELD-2 = SPACES  MOVE 'Y' TO ERR.
+    ...
+    IF ERR = 'Y' ...
+
+What the last decision tests is no input: it is set under the ones
+before it, and it goes the other way only on a run on which none of them
+sets it.  One of them made to go the other way changes nothing that can
+be seen, and the next run looks like the last.
+
+Here every place on the run that sets what the outcome's decision tests
+(Static.writers) is in the way.  Each is asked to go the other way (its
+own decision, or, where that reads no input, one around it), with the
+run up to it kept; the answers are put into one run.  That run is gone
+on from while it is nearer: fewer places are in the way, or the first
+of them comes later.  Nothing here knows what a program is for: it goes
+by what is written under which decision, and by what runs did.
+"""
+import bisect
+import time
+
+STEPS = 60              # runs gone on from, one after the other
+AROUND = 6              # decisions around a place that are asked for it
+AT_ONCE = 40            # places asked of one run
+ABOVE = 200             # ways that lead to a decision looked at
+FAILS = 4               # runs an outcome is tried from
+
+
+class Way:
+    """What is in the way of an outcome on a run: the places that set
+    what its decision tests, and the ways that lead to the decision
+    which the run did not go."""
+    __slots__ = ("there", "at", "places", "took", "missing")
+
+    def __init__(self, took=False, there=False, at=None, places=(),
+                 missing=0):
+        self.took, self.there, self.at = took, there, at
+        self.places, self.missing = places, missing
+
+    def rank(self):
+        """(the lower the nearer)"""
+        return (len(self.places) + self.missing,
+                -(self.places[0] if self.places else self.at or 0))
+
+    def nearer(self, old):
+        if self.took or self.at is None or self.there != old.there:
+            return self.took or self.at is not None and self.there
+        return self.rank() < old.rank()
+
+
+class Clear:
+    def __init__(self, search):
+        self.s = search
+        self.failed = {}        # outcome -> runs it was tried from in vain
+        self.turns = {}         # outcome -> times it was tried
+        self.tried = set()      # (outcome, tape)
+        self.known = 0          # witnesses there were at the last turn
+        self.t = 0.0
+        self.stats = dict(tried=0, steps=0, took=0, runs=0, kept=0)
+        self.at_ = {}           # id of a witness -> its ways, with places
+
+    # -- what is in the way ------------------------------------------------
+
+    def places(self, trail):
+        at = {}
+        for i, x in enumerate(trail):
+            at.setdefault(x, []).append(i)
+        return at
+
+    def way(self, key, at, by=None):
+        """The way of an outcome on a run whose decisions went so (by:
+        the places at which it read an input, where that is known)"""
+        sx, (n, v) = self.s.static, key
+        if key in at:
+            return Way(took=True)
+        arms = list(sx.writers(n))
+        got, missing = at.get((n, not v)), 0
+        if got:
+            t, there = got[0], True
+        else:
+            t, there = None, False
+            for a, w in sx.above(n)[:ABOVE]:
+                if (a, w) in at:
+                    continue
+                missing += 1
+                if t is None and (a, not w) in at:
+                    t = at[a, not w][0]
+                    if by is not None and t not in by:
+                        arms += sx.writers(a)
+            if t is None:
+                return Way()
+        places = sorted({i for a in set(arms) for i in at.get(a, ())
+                         if i < t})
+        return Way(False, there, t, places, missing)
+
+    def keys(self):
+        """The outcomes to try, those with fewest failures first"""
+        s, g = self.s, self.s.g
+        out = [k for k in s.open() if g.is_goal(k[0])
+               and self.failed.get(k, 0) < FAILS and s.static.writers(k[0])]
+        if not out and len(g.witnesses) > self.known:
+            # (there are runs that they were not tried from)
+            self.failed = {k: FAILS - 1 for k in self.failed}
+        self.known = len(g.witnesses)
+        out.sort(key=lambda k: (self.failed.get(k, 0),
+                                -s.told.get(k, {}).get("set", 0), k))
+        return out
+
+    def start(self, key):
+        """The run nearest to it that it was not tried from: one that
+        comes to its decision, and the next time one that does not (on
+        that nothing need be in the way: only the last step is left)"""
+        best, turn = [None, None], self.turns.get(key, 0)
+        self.turns[key] = turn + 1
+        for w in self.s.g.witnesses:
+            if (key, w.id) in self.tried:
+                continue
+            at = self.at_.get(w.id)
+            if at is None:
+                at = self.at_[w.id] = self.places(
+                    [tuple(x) for x in w.trail])
+            way = self.way(key, at)
+            if way.took or way.at is None:
+                continue
+            r, k = way.rank(), not way.there
+            if best[k] is None or r < best[k][0]:
+                best[k] = r, w, way
+        got = best[turn & 1] or best[not turn & 1]
+        return got and got[1:]
+
+    # -- one step ------------------------------------------------------------
+
+    def around(self, i, real, at, by):
+        """The places at which the run can be made to go another way so
+        that place i is not come to: itself, then the nearest around it
+        that read an input."""
+        out = [i] if i in by else []
+        for arm in self.s.static.above(real[i][0])[:400]:
+            if len(out) >= AROUND:
+                break
+            got = at.get(arm, ())
+            j = bisect.bisect_left(got, i)
+            if j and got[j - 1] in by and got[j - 1] not in out:
+                out.append(got[j - 1])
+        return out
+
+    def answers(self, way, m, real, until):
+        """[{input byte: value}]: the runs to make from this one, the
+        one with everything out of the way first"""
+        from follow import Asker
+        by = {x[4]: x for x in m.goals if x[4] is not None}
+        at = self.places(real)
+        ak = Asker(m, self.s.z3, 2.0)
+        every, first, done = {}, None, set()
+        todo = [self.around(i, real, at, by) for i in way.places[:AT_ONCE]]
+        if not way.there or not way.places:
+            todo.append([way.at] if way.at in by else [])
+        others = []
+        for cands in todo:
+            clear = False           # (out of the way in `every`)
+            for j in cands:
+                if time.time() > until:
+                    break
+                if j in done:
+                    break               # (out of the way with another)
+                r, new, _ = ak.exact(by[j][0], by[j][1])
+                if r != "sat" or not new:
+                    continue
+                if first is None:
+                    first = dict(new)
+                elif cands is todo[0]:
+                    others.append(dict(new))
+                if not clear and not any(b in every and every[b] != x
+                                         for b, x in new.items()):
+                    every.update(new)
+                    done.add(j)
+                    clear = True
+                if cands is not todo[0]:
+                    break
+                # (of the first place, each way around it: one of them
+                # may lead to another place like it)
+        out = []
+        for x in (every, first, *others):
+            if x and x not in out:
+                out.append(x)
+        return out
+
+    def go(self, key, until):
+        """An outcome is tried from the run nearest to it.  Did it get
+        anything?  None where there is no run to try it from."""
+        from follow import child_of
+        s, g = self.s, self.s.g
+        got = self.start(key)
+        if got is None:
+            return None
+        w, way = got
+        self.tried.add((key, w.id))
+        self.stats["tried"] += 1
+        n0, n1, steps, seen = len(way.places), len(way.places), 0, set()
+        while steps < STEPS and time.time() < until:
+            was, w.depth = getattr(w, "depth", 0), 1
+            fol = s.followed(w)
+            w.depth = was
+            if fol is None:
+                break
+            m, f, real = fol
+            way = self.way(key, self.places(real),
+                           {x[4] for x in m.goals})
+            if way.took or way.at is None:
+                break
+            n1 = len(way.places)
+            kids = []
+            for new in self.answers(way, m, real, until):
+                w2 = child_of(s.p, m, f, new)
+                if w2.key() not in seen:
+                    seen.add(w2.key())
+                    kids.append(w2)
+            del m
+            if not kids:
+                break
+            steps += 1
+            best = None
+            self.stats["runs"] += len(kids)
+            for w2, dg in zip(kids, s.plays(kids)):
+                if not dg.get("end"):
+                    continue
+                trail = [tuple(x) for x in dg.get("trail", ())]
+                if g.shows_new(dg) and g.consider(
+                        w2, dg, f"what sets what decision {key[0]} (line "
+                        f"{s.line.get(key[0])}) tests out of the way",
+                        how="follow") is not None:
+                    self.stats["kept"] += 1
+                way2 = self.way(key, self.places(trail))
+                if way2.took:
+                    best = way2, w2
+                    break
+                if way2.nearer(way) and (
+                        best is None or way2.rank() < best[0].rank()):
+                    best = way2, w2
+            if best is None:
+                break
+            way, w = best
+            n1 = len(way.places)
+            if way.took:
+                break
+        self.stats["steps"] += steps
+        ok = key in g.covered
+        self.stats["took"] += ok
+        g.log(f"clear: decision {key[0]} (line {s.line.get(key[0])}) "
+              f"{'true' if key[1] else 'false'}: {n0} places in the way, "
+              f"{steps} steps, {'taken' if ok else f'{n1} left'}; "
+              f"{len(g.covered)} outcomes")
+        return ok
+
+    def turn(self, until):
+        """Outcomes are tried until then.  Is there more to try?"""
+        t0 = time.time()
+        more = False
+        for key in self.keys():
+            if time.time() > until:
+                more = True
+                break
+            if key in self.s.g.covered:
+                continue
+            got = self.go(key, until)
+            if got is False:
+                self.failed[key] = self.failed.get(key, 0) + 1
+            elif got is None:
+                self.failed[key] = FAILS
+            more = more or got is not None
+        self.t += time.time() - t0
+        return more
+
+    def say(self):
+        self.s.g.log("clear: " + ", ".join(
+            f"{k} {v}" for k, v in self.stats.items()) + f"; {self.t:.1f} s")
