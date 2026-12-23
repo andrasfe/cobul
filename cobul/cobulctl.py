@@ -158,16 +158,20 @@ class Session:
               open_performs: bool | None = None,
               collect: list[str] | None = None,
               quiet: dict | None = None, args: int | None = None,
-              anchors: list[int] | None = None) -> None:
+              anchors: list[int] | None = None,
+              context: dict | None = None) -> None:
         """Choose where to stop: event types and paragraph patterns.
         collect: event types kept and delivered with the next stop.
         quiet: {program: [decision ids]} reported without their parts.
         args: argument values longer than this are left out of events.
         anchors: with the event type "anchor", the anchors that are
-        stops (-fcobul-probes; [] or None: all)."""
+        stops (-fcobul-probes; [] or None: all).
+        context: {"prog": program, "parts": [[item, offset, bytes], ...]}
+        (items by their id in the field table): each event of that program
+        says in "ctx" what is in the parts that changed; {} ends it."""
         self.cmd("stops", events=events, paras=paras,
                  open_performs=open_performs, collect=collect, quiet=quiet,
-                 args=args, anchors=anchors)
+                 args=args, anchors=anchors, context=context)
 
     def answers(self, results: list[dict] | None = None, *,
                 calls: str | None = None, otherwise: dict | None = None,

@@ -183,7 +183,7 @@ def _worker_ready(_):
 
 def _worker_play(task):
     """A whole run of a witness, and what it showed."""
-    entry, results, closed, most, rules = task
+    entry, results, closed, most, rules, _WORKER.watch = task
     closed = set(closed)
     _, run = _WORKER.play(Witness(entry, results, rules=rules), closed=closed,
                           most=most)
@@ -319,7 +319,7 @@ class Solving:
             wit = self.witness(*proposal)
             run, = g.plays([wit]) if g.procs is None else \
                 list(g.procs.map(_worker_play, [(wit.entry, wit.results, [], None,
-                                                  wit.rules)]))
+                                                  wit.rules, g.watch)]))
             if x in run["cov"] and run["end"]:
                 break
         worked = x in run["cov"] and run["end"]
@@ -444,6 +444,9 @@ class Gen:
                          max_events=max_events, ends=list(ends))
         self.ends = list(ends)
         self.procs = None
+        # the parts of the program's storage that its runs tell the course
+        # of (context.py), or None
+        self.watch = None
         self.argv = [str(a) for a in argv]
         self.cwd, self.env, self.program = cwd, env, program
         self.out = Path(outdir)
@@ -914,6 +917,8 @@ class Gen:
                  "args": ARGS,
                  "quiet": {self.program: sorted(
                      self.closed() if closed is None else closed)}}
+        if self.watch:
+            stops["context"] = {"prog": self.program, "parts": self.watch}
         if until:
             stops["events"] = ["boundary", "prog_enter"]
             if until[0] not in (FIRST_BOUNDARY, ENTRY):
@@ -1210,7 +1215,18 @@ class Gen:
                 n += 1
             elif e["ev"] == "external" and self.is_outbound(e):
                 asked.append(n)
+        steps, n = [], 0
+        for e in run.events if self.watch else ():
+            if e.get("prog") != self.program:
+                continue
+            if e.get("ctx") or e["ev"] == "boundary":
+                steps.append((n, e["to"]["para"] if e["ev"] == "boundary"
+                              and e["kind"] != "return" else None,
+                              [(i, bytes.fromhex(x))
+                               for i, x in e.get("ctx", ())]))
+            n += e["ev"] == "decision"
         return {"end": run.end is not None, "cov": self.coverage(run.events),
+                **({"steps": steps} if self.watch else {}),
                 "ctx": self.contexts(run.events), "vals": vals,
                 "externals": run.externals, "asked_at": asked,
                 # the decisions in order: direct.py follows a run by them
@@ -1245,8 +1261,8 @@ class Gen:
         self.stats["plays"] += len(wits)
         closed = sorted(self.closed())
         return list(self.procs.map(
-            _worker_play, [(w.entry, w.results, closed, most, w.rules)
-                           for w in wits],
+            _worker_play, [(w.entry, w.results, closed, most, w.rules,
+                            self.watch) for w in wits],
             chunksize=max(len(wits) // (self.threads * 4), 1)))
 
     def values_many(self, tasks):

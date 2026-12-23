@@ -158,7 +158,9 @@ def main():
                 c = s.rerun(m, then=[
                     {"cmd": "stops", "events": [], "args": 3,
                      "collect": ["external", "prog_enter", "decision"],
-                     "quiet": {"CALLS": [0, 1, 500], "NOSUCH": []}},
+                     "quiet": {"CALLS": [0, 1, 500], "NOSUCH": []},
+                     "context": {"prog": "CALLS", "parts": [
+                         [0, 0, 1], [1, 0, 2], [2, 0, 9999], [999, 0, 1]]}},
                     {"cmd": "set", "name": "WS-TEXT", "value": "x" * 300},
                     {"cmd": "set", "name": "NO-SUCH", "value": "1"},
                     {"cmd": "mark"}, {"cmd": "bogus"}, {},

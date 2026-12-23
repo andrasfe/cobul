@@ -203,3 +203,100 @@ def test_events_without_what_was_not_asked_for(progs, tmp_path):
         s.cont()
         s.kill()
     assert all("parts" in e for e in read_trace(trace) if e["ev"] == "decision")
+
+
+def test_a_run_says_how_its_context_changed(progs, tmp_path):
+    """"context" of stops: each event has what is in the parts of storage
+    that changed since the one before.  The same as a stop at each event
+    that asks for them."""
+    exes, d = progs
+    import json
+    table = json.loads((d / "FUZZ2" / "FUZZ2.cobul.json").read_text())
+    items = [f for f in table["fields"] if f["storage"] == "WORKING-STORAGE"
+             and "occurs" not in f and f["size"] <= 8
+             and f["name"] != "FILLER"][:12]
+    parts = [[f["id"], 0, f["size"]] for f in items]
+    parts += [[parts[0][0], 0, 100000], [99999, 0, 1]]      # there are none
+    kinds = ["decision", "boundary"]
+    with Controller() as ctl:
+        s = start(ctl, exes["FUZZ2"], tmp_path)
+        s.stops(events=[], collect=kinds,
+                context={"prog": "FUZZ2", "parts": parts})
+        told = [e for e in s.cont()["collected"]]
+        s.kill()
+        s = start(ctl, exes["FUZZ2"], tmp_path)
+        s.stops(events=kinds)
+        now, i, some = {}, 0, 0
+        stop = s.cont()
+        while stop is not None and stop["event"]["ev"] in kinds:
+            e = told[i]
+            assert (e["ev"], e.get("id"), e["to"] if "to" in e else None) == (
+                stop["event"]["ev"], stop["event"].get("id"),
+                stop["event"].get("to"))
+            some += i > 0 and "ctx" in e
+            now.update({k: x for k, x in e.get("ctx", ())})
+            got = s.cmd("get", fields=[f"#{f['id']}" for f in items],
+                        raw=True, prog="FUZZ2")["fields"]
+            assert [now[k] for k in range(len(items))] == \
+                [x["hex"] for x in got]
+            i += 1
+            stop = s.cont()
+        assert i == len(told) and some and set(now) == set(range(len(items)))
+        s.kill()
+        # it ends when asked to, and what makes no sense is refused
+        s = start(ctl, exes["FUZZ2"], tmp_path)
+        s.stops(events=[], collect=kinds,
+                context={"prog": "FUZZ2", "parts": parts})
+        s.stops(context={})
+        assert not any("ctx" in e for e in s.cont()["collected"])
+        for bad in ({"prog": "FUZZ2"}, {"prog": "FUZZ2", "parts": [[1, 2]]},
+                    {"prog": "FUZZ2", "parts": [[1, 0, 0]]}, 7):
+            with pytest.raises(CobulError):
+                s.stops(context=bad)
+        s.kill()
+
+
+def test_the_context_of_a_witness_is_that_of_the_run_followed(tmp_path):
+    """context.py: what a program's decisions read, told by the runtime, is
+    what the run gone through again by the model has there."""
+    pytest.importorskip("z3")
+    import context
+    import follow
+    import units
+    import witgen
+    seen = {"same": 0, "other": 0, "runs": 0}
+
+    def check(g, seconds, source=None):
+        from direct import Direct
+        d, s = Direct(g), follow.Search(g)
+        assert d.begin(seconds) and s.begin(seconds, None, d)
+        d.turns()
+        parts = context.parts(s.p)
+        assert parts
+        g.watch = [list(x) for x in parts]
+        now = [None]
+
+        class Beside(follow.Follow):
+            def decision(self, n, x, st):
+                if n is not None and n >= 0 and not self.merging:
+                    c, k = follow.Concrete(self, st), len(self.trail)
+                    for i, x_ in enumerate(parts):
+                        same = bytes(c.read(*x_)) == now[0].part(i, k)
+                        seen["same" if same else "other"] += 1
+                return super().decision(n, x, st)
+        old, follow.Follow = follow.Follow, Beside
+        try:
+            for w in g.witnesses[:12]:
+                dg = g.plays([w])[0]
+                now[0], w.depth = context.Course(parts, dg), 1
+                seen["runs"] += s.followed(w) is not None
+        finally:
+            follow.Follow = old
+    old, units.run = units.run, check
+    try:
+        witgen.main(["--source", str(own_program("PERMIT")), "--out",
+                     str(tmp_path / "out"), "--seconds", "10", "--method",
+                     "units", "--solvers", "0", "--threads", "2"])
+    finally:
+        units.run = old
+    assert seen["runs"] > 5 and seen["same"] > 100 and not seen["other"], seen

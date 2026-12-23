@@ -1121,7 +1121,7 @@ def test_a_count_raised_by_this_or_that_is_followed_in_no_time(tmp_path):
     """programs/ERRANDS.cbl raises one count by 1, 5, 7 or 9 a slip.  All
     the values it may have were worked with one by one: the more slips,
     the more of them, made anew at every slip, and one ADD took longer
-    than there was time (terms.NESTED, terms.UNTIL)."""
+    than there was time (terms.CHOICES, terms.UNTIL)."""
     pytest.importorskip("z3")
     import time
     import witgen

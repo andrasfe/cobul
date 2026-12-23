@@ -18,7 +18,7 @@ import time
 
 class N:
     """kind: "b" a byte (0-255), "t" a truth value, "i" a whole number"""
-    __slots__ = ("op", "a", "id", "kind", "deep")
+    __slots__ = ("op", "a", "id", "kind", "many")
 
     def __repr__(self):
         return f"{self.op}#{self.id}"
@@ -33,10 +33,11 @@ _memo: dict = {}
 UNTIL = [None]
 TERMS = 5_000_000
 # A number that is one of several is worked with one by one (_through()),
-# but not where the choices are nested deeper than that: a count that a
-# loop raises by this or by that has more values with every round, and
-# each round makes all of them anew.
-NESTED = 12
+# but not where there are more choices in it than that: a count that a loop
+# raises by this or by that may have twice as many with every round, and
+# each round makes all of them anew.  (How deep they are nested says
+# nothing: a count of 30 rounds is 30 deep and has 30 of them.)
+CHOICES = 1000
 
 
 def mk(kind, op, *a) -> N:
@@ -46,7 +47,7 @@ def mk(kind, op, *a) -> N:
     n = _made.get(key)
     if n is None:
         n = N()
-        n.op, n.a, n.id, n.kind, n.deep = op, a, len(_made), kind, 0
+        n.op, n.a, n.id, n.kind, n.many = op, a, len(_made), kind, None
         _made[key] = n
         if not n.id & 4095 and UNTIL[0] is not None and (
                 n.id >= TERMS or time.time() > UNTIL[0]):
@@ -380,10 +381,7 @@ def pick_i(c, x, y):
         return x if c else y
     if x is y or (known(x) and known(y) and x == y):
         return x
-    n = mk("i", "pick", c, x, y)
-    n.deep = 1 + max(x.deep if type(x) is N else 0,
-                     y.deep if type(y) is N else 0)
-    return n
+    return mk("i", "pick", c, x, y)
 
 
 def _same_choice(xs):
@@ -441,7 +439,24 @@ def binary(signed, bs):
 
 
 def _through(x):
-    return type(x) is N and x.op == "pick" and x.deep <= NESTED
+    if type(x) is not N or x.op != "pick":
+        return False
+    if x.many is None:
+        x.many = _more_than(CHOICES, x)
+    return not x.many
+
+
+def _more_than(most, x):
+    """Has a number that is one of several more choices in it?"""
+    seen, todo = {x.id}, [x]
+    while todo:
+        for y in todo.pop().a[1:]:
+            if type(y) is N and y.op == "pick" and y.id not in seen:
+                if y.many or len(seen) >= most:
+                    return True
+                seen.add(y.id)
+                todo.append(y)
+    return False
 
 
 @memo

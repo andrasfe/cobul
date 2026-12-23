@@ -241,6 +241,16 @@ program has displayed so far).
   `"left_out":true`) argument values longer than that many bytes. Each
   replaces what was asked before; `{}` and `0` end it. The trace file always
   has the whole event.
+- **`stops` can say how storage changes**, without a stop and without all
+  items at every boundary:
+  `"context":{"prog":"PROG","parts":[[12,0,1],[40,3,2]]}` names parts of that
+  program's storage, each by an item (its `id` in the field table), an offset
+  in it and a number of bytes. Every collected event of that program then has
+  `"ctx":[[1,"4E4F"]]`: the parts that are not as they were at the event
+  before, by their place in the list, with their bytes in hex; the first event
+  has all of them. An event says what was there when it was made: for a
+  decision, what its condition read. `{}` ends it. `context.py` asks for the
+  parts the program's decisions read and puts a run's course together again.
 - **`run_to`** stops at the next `perform`, `goto` or `fall_through` whose `to`
   is the named paragraph.
 
@@ -2077,9 +2087,9 @@ gets more when its place is asked from again.
 A round leaves `memory.json` next to its `witnesses.jsonl`, and the round
 that is given those witnesses (`--from`) reads it (`kept.py`): what was
 asked in vain, which then comes later, and the runs that were on the way
-to an outcome. Such a run is no witness, for it shows nothing new yet; of
-the sixteen fields that have to be right it has nine. Without it every
-round began that way again at its start. Nothing in the file is taken for
+to an outcome. Such a run is no witness, for it shows nothing new yet: some
+of the fields that have to be right are, and the message is the same.
+Without it every round began that way again at its start. Nothing in the file is taken for
 true, and without the file a round runs as before.
 
 ### Where a search stalls (`stalls.py`)

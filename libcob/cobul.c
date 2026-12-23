@@ -258,6 +258,23 @@ static struct {
 static int		*stop_anchors = NULL;
 static int		nstop_anchors = 0;
 
+/* "stops" context: the parts of one program's storage of which every
+   collected event says what is in those that changed since the event
+   before it.  What a run does to them can be followed so without a stop
+   and without the values of all items at every boundary. */
+struct ctx_part {
+	int		field;		/* item it is in, at its first occurrence */
+	int		off;
+	int		size;
+	int		known;		/* was has what was said last */
+	unsigned char	*was;
+};
+static struct {
+	char		*prog;		/* NULL: not asked for */
+	struct ctx_part	*parts;
+	int		n;
+} context = { NULL, NULL, 0 };
+
 /* The tape: the results of external operations, one a line, taken in
    order (COBUL_TAPE) and written as they happen (COBUL_TAPE_OUT). */
 static struct {
@@ -1876,6 +1893,107 @@ event_mask (const struct jv *ev)
 	return (long)mask;
 }
 
+static void
+context_free (void)
+{
+	int	i;
+
+	for (i = 0; i < context.n; i++) {
+		free (context.parts[i].was);
+	}
+	free (context.parts);
+	free (context.prog);
+	context.parts = NULL;
+	context.prog = NULL;
+	context.n = 0;
+}
+
+/* {"prog": PROGRAM, "parts": [[item, offset in it, bytes], ...]}, the
+   items by their number in the field table; {} or null: no more */
+static const char *
+context_set (const struct jv *cx)
+{
+	const struct jv	*parts;
+	int		i, j;
+
+	context_free ();
+	if (cx->t == J_NULL || (cx->t == J_OBJ && !cx->n)) {
+		return NULL;
+	}
+	parts = cx->t == J_OBJ ? j_get (cx, "parts") : NULL;
+	if (!parts || parts->t != J_ARR || !j_str (cx, "prog")) {
+		return "context must have a prog and parts: "
+		       "[[item, offset, bytes], ...]";
+	}
+	for (i = 0; i < parts->n; i++) {
+		const struct jv	*x = parts->items[i];
+
+		if (x->t != J_ARR || x->n != 3) {
+			return "context: a part is [item, offset, bytes]";
+		}
+		for (j = 0; j < 3; j++) {
+			if (x->items[j]->t != J_NUM
+			 || atol (x->items[j]->s) < (j == 2 ? 1 : 0)) {
+				return "context: a part is "
+				       "[item, offset, bytes]";
+			}
+		}
+	}
+	context.parts = xmalloc (sizeof (struct ctx_part)
+				 * ((size_t)parts->n + 1));
+	for (i = 0; i < parts->n; i++) {
+		struct ctx_part	*c = &context.parts[i];
+
+		c->field = atoi (parts->items[i]->items[0]->s);
+		c->off = atoi (parts->items[i]->items[1]->s);
+		c->size = atoi (parts->items[i]->items[2]->s);
+		c->known = 0;
+		c->was = xmalloc ((size_t)c->size);
+	}
+	context.n = parts->n;
+	context.prog = xstrdup (j_str (cx, "prog"));
+	return NULL;
+}
+
+/* ,"ctx":[[part, "hex"], ...]: the parts that are not as they were said
+   last (all of them the first time).  A part with no storage now, or
+   that is not within its item's record, is not said. */
+static void
+context_put (struct sb *b, const cob_cobul_prog *p)
+{
+	int	i, some = 0;
+
+	for (i = 0; i < context.n; i++) {
+		struct ctx_part		*c = &context.parts[i];
+		const cob_cobul_field	*f;
+		const unsigned char	*a;
+
+		if (c->field >= p->nfields) {
+			continue;
+		}
+		f = &p->fields[c->field];
+		if (f->offset + c->off + c->size > p->bases[f->base].size) {
+			continue;
+		}
+		a = base_addr (p, f->base);
+		if (!a) {
+			continue;
+		}
+		a += f->offset + c->off;
+		if (c->known && !memcmp (a, c->was, (size_t)c->size)) {
+			continue;
+		}
+		memcpy (c->was, a, (size_t)c->size);
+		c->known = 1;
+		sb_printf (b, "%s[%d,", some++ ? "," : ",\"ctx\":[", i);
+		sb_hex (b, c->was, (size_t)c->size);
+		sb_putc (b, ']');
+	}
+	if (some) {
+		sb_putc (b, ']');
+	}
+}
+
 static const char *
 cmd_stops (const struct jv *cmd)
 {
@@ -1923,6 +2041,13 @@ cmd_stops (const struct jv *cmd)
 	}
 	if (op) {
 		g.open_performs = op->t == J_BOOL && op->b;
+	}
+	if (j_get (cmd, "context")) {
+		const char	*err = context_set (j_get (cmd, "context"));
+
+		if (err) {
+			return err;
+		}
 	}
 	if (j_get (cmd, "anchors")) {
 		const struct jv	*an = j_get (cmd, "anchors");
@@ -4004,6 +4129,11 @@ ev_emit (struct sb *b, const unsigned int type, const int kind,
 		sb_put (b, ",\"changes\":[");
 		changes_collect (b, SNAP_TRACE, 0, 0, &count);
 		sb_putc (b, ']');
+	}
+	if (context.n && level > 0 && level <= nacts
+	 && ((g.collect_mask | g.stop_mask) & type)
+	 && !strcmp (acts[level - 1].p->prog_id, context.prog)) {
+		context_put (b, acts[level - 1].p);
 	}
 	sb_putc (b, '}');
 	if (g.trace) {
