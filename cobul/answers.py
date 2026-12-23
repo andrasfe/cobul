@@ -52,6 +52,8 @@ BACK = 2                # requests before the one asked that are gone
 # one after the other, each by its routine (Chain)?  (False: the whole
 # run is, by unroll.Relight: Search.lengthened)
 CHAIN = True
+TO_THE_END = 10.0       # a run that is followed is asked about at least so
+#                         long, whatever its turn has left (see go())
 CHAIN_SECONDS = 20.0    # the time for the requests of one run, at most
 #                         (a fifteenth of the search's, where that is more)
 LIKED = 48              # times the solver is asked what stands against
@@ -1548,7 +1550,11 @@ def _requests(search, t_begin, whole=None):
                     return
             yield res
 
-        for (d, way), parts in sorted(plan.items(), key=lambda x: len(x[1])):
+        # (the ways most wait behind first; of those
+        # that count alone the ones that name fewest requests)
+        worth = search.wanted()
+        for (d, way), parts in sorted(plan.items(), key=lambda x: (
+                -worth.get(x[0], 0), len(x[1]))):
             if (d, way) in g.covered or time.time() > until:
                 continue
             # (a time it has no tape counts half: the run may be one
@@ -1631,7 +1637,9 @@ def _requests(search, t_begin, whole=None):
                 + ", ".join(hit))
 
     def go(until):
-        while time.time() < until:
+        turn, end = until, max(until, g.t0 + search.seconds)
+        while time.time() < turn:
+            until = turn
             op = goals()
             r = first.pop() if first and op else pick(op) if op else None
             if r is None:
@@ -1657,6 +1665,12 @@ def _requests(search, t_begin, whole=None):
             if ma is None:
                 n["not_followed"] += 1
                 continue
+            # (to follow a long run may take the whole turn, and is the
+            # same work again if nothing is asked about it then)
+            until = max(until, min(end, time.time() + TO_THE_END))
+            worth = {}
+            for (d, _), v in search.wanted().items():
+                worth[d] = max(v, worth.get(d, 0))
             chain = Chain(search, ma, f, note) if GATE and CHAIN else None
             n["requests"] = n.get("requests", 0) + ma.nreq
             n["answer_bytes"] = n.get("answer_bytes", 0) + ma.given_bytes
@@ -1668,7 +1682,8 @@ def _requests(search, t_begin, whole=None):
             t1 = time.time()
             try:
                 _, _, _, out_a = FL.flips(ma, z3, 2.0, lambda *a: None, op,
-                                          until=until)
+                                          until=until,
+                                          first=lambda d: worth.get(d, 0))
             except Exception:           # noqa: BLE001
                 out_a = []
             out_a = [(ti, d, way, fewer(ma, ti, d, way, new))

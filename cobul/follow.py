@@ -1276,11 +1276,11 @@ class Asker:
         """The decisions to ask: (conditions before it, what to make
         true, decision, way, place in the trail or None).  wanted: only
         these (decision, way), each up to `tries` times in the run;
-        first: the decisions for which this is true come before the
+        first: the decisions this gives most for come before the
         others."""
         goals, asked, out = self.m.goals, {}, []
         if first is not None:
-            goals = sorted(goals, key=lambda x: not first(x[2]))
+            goals = sorted(goals, key=lambda x: -first(x[2]))
         for g in goals:
             key = (g[2], g[3])
             if wanted is not None:
@@ -2962,9 +2962,13 @@ class Search:
             goals = ak.goals(due, 3)
             rest = [x for x in goals
                     if not g.is_goal(x[2]) and (x[2], x[3]) not in ways]
+            # (of those, first the ways that most wait behind: a run may
+            # have hundreds to turn, and its time ends)
+            worth = self.wanted()
             goals = sorted((x for x in goals if g.is_goal(x[2])
                             or (x[2], x[3]) in ways),
-                           key=lambda x: not g.is_goal(x[2]))
+                           key=lambda x: (-worth.get((x[2], x[3]), 0),
+                                          not g.is_goal(x[2])))
             stop = min(until, time.time() + share)
             self.asks(w, f, m, ak, goals, stop, until)
             self.written(w, f, m, real, self.open(), until, ways)
