@@ -2111,12 +2111,15 @@ quick where the other finds nothing for minutes.
 
 A round leaves `memory.json` next to its `witnesses.jsonl`, and the round
 that is given those witnesses (`--from`) reads it (`kept.py`): what was
-asked in vain, which then comes later, the runs that had what an open
+asked in vain, which then comes later, the witnesses a search went on from,
+which then make room for others, the runs that had what an open
 outcome needs somewhere else, and the runs that were on the way
 to an outcome. Such a run is no witness, for it shows nothing new yet: some
 of the fields that have to be right are, and the message is the same.
-Without it every round began that way again at its start. Nothing in the
-file is taken for true, and without the file a round runs as before.
+Without it every round began that way again at its start. The file also
+says what each search found for its time, and the one that found most has the
+first turn. Nothing in the file is taken for true, and without the file a
+round runs as before.
 
 ### Where a search stalls (`stalls.py`)
 

@@ -30,6 +30,7 @@ from __future__ import annotations
 import time
 
 import follow as FL
+import kept
 import solve
 import terms as T
 import unroll as U
@@ -1411,8 +1412,10 @@ def _requests(search, t_begin, whole=None):
     def note(what):
         n[what] = n.get(what, 0) + 1
     tries, templ, shapes = {}, {}, {}
-    mute = {}                       # open outcome -> runs taken for it that
-    #                                 had nothing to ask about it (pick())
+    # (open outcome -> runs taken for it that had nothing to ask about it,
+    # or no answer that is a tape: pick())
+    mute = search.mute.setdefault("requests", {})
+    gone_on = search.gone_on.setdefault("requests", set())
     loose_arms = sorted(a for a in set(sx.own_w) | set(sx.own_p)
                         if not g.is_goal(a[0]) and a[0] in graph.test)
 
@@ -1441,7 +1444,8 @@ def _requests(search, t_begin, whole=None):
         decisions it comes to, those that had no answer on other runs
         last."""
         for w in g.witnesses[seen[0]:]:
-            pend.append((w, w.key(), search.flipped(w)))
+            pend.append((w, w.key(), search.flipped(w),
+                         search.rounds("requests", w)))
         seen[0] = len(g.witnesses)
         pend[:] = [r for r in pend if r[1] not in done]
         # (one that nothing could be asked about on the runs taken for it,
@@ -1452,7 +1456,8 @@ def _requests(search, t_begin, whole=None):
                  for k, v in search.wanted().items()}
         best, top = None, (0, 0)
         for r in pend:
-            score = (sum(worth.get(k, 0) for k in r[2]), len(r[2] & op))
+            score = (sum(worth.get(k, 0) for k in r[2]) / (1 << r[3]),
+                     len(r[2] & op))
             if score > top:
                 best, top = r, score
         return best
@@ -1686,6 +1691,7 @@ def _requests(search, t_begin, whole=None):
                 if res is None:
                     if not ran:
                         note("gate_none")
+                        mute[d, way] = mute.get((d, way), 0) + 1
                     break
                 if not ran:
                     tries[d, way] += 0.5
@@ -1732,8 +1738,9 @@ def _requests(search, t_begin, whole=None):
             r = first.pop() if first and op else pick(op) if op else None
             if r is None:
                 return
-            w, key, _ = r
+            w, key, flips = r[:3]
             done.add(key)
+            gone_on.add(kept.run_id(w))
             lit = key in lit_
             dg = lit_.pop(key, None)
             if dg is None:
@@ -1780,7 +1787,7 @@ def _requests(search, t_begin, whole=None):
             tm["ask_a"] += time.time() - t1
             could = {(x[2], x[3]) for x in ma.goals}
             n["asked"] += len(could & op)
-            for k in ((r[2] or search.flipped(w)) & op) - could:
+            for k in ((flips or search.flipped(w)) & op) - could:
                 mute[k] = mute.get(k, 0) + 1
                 search.tell(k, "q_none")
             n["answers"] += len(out_a)

@@ -44,6 +44,7 @@ import time
 
 import accept as A
 import files as F
+import kept
 import solve
 import terms as T
 from terms import N, known
@@ -1534,6 +1535,11 @@ class Search:
         #                             its run), or None (lengthened())
         self.to_put = []            # (outcome, READ, arms): see put_in()
         self.gone = set()           # the ways the runs followed went
+        self.gone_on = {}           # search -> the runs it went on from
+        self.before = {}            # search -> {run_id(): rounds before this
+        #                             one that went on from it} (kept.py)
+        self.mute = {}              # search -> {open outcome: runs it went on
+        #                             from that had nothing to ask about it}
         self.set_of = {}            # decision -> Static.set_arms, as a set
         self.asked_at = {}          # tape -> where among its decisions the
         #                             run asked for each thing it was given
@@ -2819,6 +2825,14 @@ class Search:
     def flipped(self, w):
         return {(n, not v) for n, v in w.trail}
 
+    def rounds(self, by, w):
+        """In how many of the rounds before this one the search `by` went
+        on from the run of w: what it is worth is halved for each (a
+        round that begins with what the one before left would go on
+        from the same runs in the same order, and find as much)."""
+        was = self.before.get(by)
+        return min(was.get(kept.run_id(w), 0), 30) if was else 0
+
     def pick(self, queue, open_):
         """The run to follow next.  Of the witnesses: the one with most
         decisions on it that have a way no run went, those asked for
@@ -2834,14 +2848,19 @@ class Search:
         # (what it is worth, less and less the more often it had no
         # answer: a way that hundreds wait behind is asked on more runs
         # than one outcome is before others are)
-        worth = {k: n >> min(HIST.get(k, 0) // STALE, 30)
-                 for k, n in self.wanted().items()}
+        # (and the more runs were followed on which it read no input: runs
+        # that are alike would be taken for it one by one)
+        mute = self.mute.get("follow", {})
+        worth = {k: (n >> min(HIST.get(k, 0) // STALE, 30))
+                 / (1 + mute.get(k, 0)) for k, n in self.wanted().items()}
         fresh, best, top = open_ - stale, None, (0, 0, 0, 0)
         for w in queue:
             if w.depth:
                 continue
             fl = w.flipset
-            score = (sum(worth.get(k, 0) for k in fl),
+            if not hasattr(w, "rounds"):
+                w.rounds = self.rounds("follow", w)
+            score = (sum(worth.get(k, 0) for k in fl) / (1 << w.rounds),
                      self.writes_new(w, fl & goal) if PICK_WRITTEN else 0,
                      len(fl & fresh), len(fl & open_))
             if score > (0, 0, 0, 0) and (score > top or score == top and len(
@@ -2969,6 +2988,8 @@ class Search:
                     continue
                 break
             queue.remove(w)
+            if not w.depth:
+                self.gone_on.setdefault("follow", set()).add(kept.run_id(w))
             t_run = time.time()
             got = self.followed(w)
             if got is None:
@@ -2982,8 +3003,11 @@ class Search:
             ak = Asker(m, z3)
             # (an outcome that had no answer on run after run is asked
             # on fewer and fewer of them)
-            due = set()
-            for key in {(x[2], x[3]) for x in m.goals} & open_:
+            due, could = set(), {(x[2], x[3]) for x in m.goals}
+            mute = self.mute.setdefault("follow", {})
+            for key in (self.flipped(w) & open_) - could:
+                mute[key] = mute.get(key, 0) + 1
+            for key in could & open_:
                 self.asked_on[key] = self.asked_on.get(key, 0) + 1
                 n = HIST.get(key, 0)
                 c = self.passed[key] = self.passed.get(key, 0) + 1

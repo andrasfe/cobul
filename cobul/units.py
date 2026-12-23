@@ -624,7 +624,8 @@ def run(g, seconds, source=None, context=True):
     (--skip-paragraphs, --goal-lines), the one that asks for what such
     code answers (answers.py), in turns, each from all the witnesses
     there are.  A turn is the longer the more its search found in its
-    last turns; each has at least a part of the time (LEAST), and one
+    last turns, those of the round before too, and has it before the
+    others; each has at least a part of the time (LEAST), and one
     that has nothing to do leaves its time to the others.  context:
     with the map of the program's context (context.py)"""
     from direct import Direct
@@ -636,8 +637,7 @@ def run(g, seconds, source=None, context=True):
     t, c = Tables(s), [CL.Clear(s)]
     if s.map is not None:
         c.append(CL.Clear(s, True))
-    if source:
-        kept.load(g, t, c, source)
+    paid = kept.load(g, s, t, c, source) if source else {}
     steps = [("direct", lambda by: d.turns()), ("follow", s.turns),
              ("units", t.turn), ("clear", CL.together(g, c))]
     say = None
@@ -651,13 +651,22 @@ def run(g, seconds, source=None, context=True):
     n = len(steps)
     end, idle = g.t0 + seconds, 0
     part = n * max(seconds / 40, 4.0)
+    # (half of what the round before says: this one is to see for itself)
     found, spent = [0.0] * n, [1.0] * n
+    over = [0.0] * n            # what its turns took too much, given back
+    for i, (name, _) in enumerate(steps):
+        got, by, late = paid.get(name, (0, 0, 0))
+        found[i], spent[i] = got / 2, max(by / 2, 1.0)
+        # (in the next round, if this one ends before that)
+        over[i] = min(late, seconds / 2)
     total, took, dead = [0] * n, [0.0] * n, set()
     dull = [0] * n              # turns in a row that found nothing
-    over = [0.0] * n            # what its turns took too much, given back
     while time.time() < end and idle < 2:
         had, waits = (len(g.covered), len(g.witnesses)), False
-        for i, (name, step) in enumerate(steps):
+        # (the one that found most for its time first: where a run takes
+        # seconds, the round may end before each has had a turn)
+        for i in sorted(range(n), key=lambda i: -found[i] / spent[i]):
+            name, step = steps[i]
             if i in dead or time.time() >= end:
                 continue
             rate = [(f + 1) / sp for f, sp in zip(found, spent)]
@@ -695,7 +704,8 @@ def run(g, seconds, source=None, context=True):
     g.deadline = end
     d.end()
     s.end()
-    kept.save(g, t, c)
+    kept.save(g, s, t, c, {name: [found[i], spent[i], over[i]]
+                           for i, (name, _) in enumerate(steps)})
     for i, (name, _) in enumerate(steps):
         g.log(f"units: {name}: {total[i]} outcomes in {took[i]:.0f} s")
     if len(c) > 1:

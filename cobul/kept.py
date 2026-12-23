@@ -11,6 +11,7 @@ witnesses (--from) reads it.
 Only decisions, counts and inputs are in it; nothing is taken for true
 because of it.  What was asked in vain comes later, no more.
 """
+import hashlib
 import json
 import pathlib
 
@@ -23,14 +24,26 @@ def _rows(c):
     return [[d, way, n] for (d, way), n in sorted(c.items()) if n]
 
 
+def run_id(w):
+    return hashlib.sha1(w.key().encode()).hexdigest()[:16]
+
+
 def _run(w):
     return {"entry": w.entry, "results": w.results, "rules": w.rules}
 
 
-def save(g, t, c):
-    """t: units.Tables, c: [clear.Clear]"""
+def save(g, s, t, c, paid=None):
+    """s: follow.Search, t: units.Tables, c: [clear.Clear], paid: search ->
+    [outcomes, seconds, seconds its turns took too much], its last turns
+    counting most"""
     import follow as FL
     known = {w.key() for w in g.witnesses}
+    # (the witnesses each search went on from, and in how many rounds)
+    ids, gone = [run_id(w) for w in g.witnesses], {}
+    for by in sorted(set(s.gone_on) | set(s.before)):
+        now, was = s.gone_on.get(by, ()), s.before.get(by, {})
+        gone[by] = {i: n for i in ids for n in [was.get(i, 0) + (i in now)]
+                    if n}
     # (runs that had what an open outcome needs, but not where it is
     # tested: context.Map)
     had = {}
@@ -44,6 +57,8 @@ def save(g, t, c):
         "places": [[list(u), n] for u, n in sorted(
             t.tried.items(), key=repr)],
         "had": [_run(w) for w in had.values()],
+        "gone_on": gone, "mute": {
+            by: _rows(x) for by, x in s.mute.items()}, "paid": paid or {},
         **{x.name: _rows(x.failed) for x in c},
         # (runs nearer to an outcome than any witness)
         "nearer": [{"decision": k[0], "way": k[1], "by": x.name, **_run(w)}
@@ -52,18 +67,19 @@ def save(g, t, c):
     (pathlib.Path(g.out) / NAME).write_text(json.dumps(data))
 
 
-def load(g, t, c, source):
-    """source: the witnesses.jsonl the round goes on from"""
+def load(g, s, t, c, source):
+    """source: the witnesses.jsonl the round goes on from.  Gives what
+    each search found for its time (paid, see save())"""
     import follow as FL
     from witgen import Witness
     path = pathlib.Path(source).parent / NAME
     if not path.exists():
-        return
+        return {}
     data = json.loads(path.read_text())
     if data.get("program") != g.program \
             or data.get("decisions") != len(g.table.decisions):
         g.log(f"units: {NAME} is of another program: not read")
-        return
+        return {}
     # (half as much: there may be new runs to ask it on)
     for d, way, n in data["asked"]:
         if n > 1:
@@ -74,6 +90,9 @@ def load(g, t, c, source):
     # half as often as it was, for there are new runs that come to it)
     for u, n in data["places"]:
         t.tried[tuple(u)] = min((n + 1) // 2, 8)
+    s.before = data.get("gone_on", {})
+    s.mute = {by: {(d, way): (n + 1) // 2 for d, way, n in rows}
+              for by, rows in data.get("mute", {}).items()}
     by = {x.name: x for x in c}
     for x in c:
         for d, way, n in data.get(x.name, ()):
@@ -90,4 +109,6 @@ def load(g, t, c, source):
     g.log(f"units: from the round before: {len(data['asked'])} outcomes "
           f"asked in vain, {len(data['places'])} places asked, "
           f"{len(data['nearer'])} runs on the way to one, "
+          f"{len(set().union(*s.before.values()))} gone on from, "
           f"{len(data.get('had', ()))} that had what one needs")
+    return data.get("paid", {})

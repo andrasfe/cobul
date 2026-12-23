@@ -1288,6 +1288,9 @@ def test_a_round_goes_on_from_where_the_one_before_was(tmp_path, capsys):
     assert all(set(r) == {"decision", "way", "by", "entry", "results",
                           "rules"} for r in kept["nearer"])
     assert kept["had"] and "context" in kept
+    gone = kept["gone_on"]["follow"]
+    assert gone and set(gone.values()) == {1}
+    assert {"direct", "follow", "units", "clear"} <= set(kept["paid"])
     capsys.readouterr()
     witgen.main([*common, "--out", str(then), "--seconds", "40", "--from",
                  str(first / "witnesses.jsonl")])
@@ -1295,6 +1298,41 @@ def test_a_round_goes_on_from_where_the_one_before_was(tmp_path, capsys):
     assert (first / "witnesses.jsonl").read_text() == witnesses
     summary = json.loads((then / "report.txt.json").read_text())
     assert summary["outcomes_covered"] == 58
+
+
+def test_a_run_gone_on_from_in_rounds_before_is_worth_less():
+    """follow.Search.pick(): the witnesses are the same in the next round,
+    and so would be their order."""
+    import types
+    import follow as FL
+    import kept
+    from witgen import Witness
+    runs = [Witness(None, [{"status": s}], "") for s in ("00", "10", "23")]
+    for w, ways in zip(runs, (3, 2, 1)):
+        w.trail = [(d, True) for d in range(ways)]
+        w.flipset, w.depth = {(d, False) for d in range(ways)}, 0
+    s = types.SimpleNamespace(
+        g=types.SimpleNamespace(is_goal=lambda d: True), began=0.0,
+        stats={"t_on": 0.0}, before={}, static=None, mute={},
+        wanted=lambda: {(d, False): 1 for d in range(3)})
+    s.rounds = lambda by, w: FL.Search.rounds(s, by, w)
+    s.writes_new = lambda w, keys: 0
+    FL.HIST.clear()
+    every = {(d, False) for d in range(3)}
+    assert FL.Search.pick(s, list(runs), every) is runs[0]
+    s.before = {"follow": {kept.run_id(runs[0]): 1}}
+    for w in runs:
+        del w.rounds
+    assert FL.Search.pick(s, list(runs), every) is runs[1]
+    s.before = {"requests": s.before["follow"]}
+    for w in runs:
+        del w.rounds
+    assert FL.Search.pick(s, list(runs), every) is runs[0]
+    # (nor is one taken for what read no input on the runs before)
+    runs[2].flipset = {(3, False)}
+    s.wanted = lambda: {(d, False): 1 for d in range(4)}
+    s.mute = {"follow": {(d, False): 3 for d in range(3)}}
+    assert FL.Search.pick(s, list(runs), every | {(3, False)}) is runs[2]
 
 
 def test_a_stall_report_says_nothing_of_the_program(tmp_path):
