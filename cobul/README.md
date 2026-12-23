@@ -2054,6 +2054,16 @@ while fewer places are in the way or the first of them comes later.
 `programs/PERMIT.cbl` (sixteen fields), 30 seconds from nothing: 41 of 58
 outcomes without it, 58 with it.
 
+What is asked first goes by what waits behind it: a decision that has to
+go one way before two hundred open outcomes can be come to is worth two
+hundred, in every one of these searches. A decision that tests what a
+caller says (a constant it moves before the PERFORM) cannot be turned by
+an input there; its weight goes to the ways that lead to the callers that
+say something else.
+
+One question has a limited time, putting it to the solver included; it
+gets more when its place is asked from again.
+
 ### Programs it was not made on (`sweep.py`)
 
 What witgen does with a program it has never seen is what it is worth.
