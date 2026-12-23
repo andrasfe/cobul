@@ -2073,8 +2073,8 @@ such that the decision would have gone it. Often it was, only somewhere
 else, or no longer when the run came there. The search `context` is
 `clear.py` going by that: in the way is only what took it away after the
 last time it was there, and any run that had it may be the one to go on
-from, a witness or not. It has its own turns: in a program where it finds
-nothing it soon has little of the time. `--no-context` leaves out the map
+from, a witness or not. The two share their turns, and the one that finds
+more for its time has more of them. `--no-context` leaves out the map
 and this search, to compare the two on a program. A run is always
 made from its inputs, from the start; the context is never set. With a
 runtime from before `context` the search does without the map (the log says
@@ -2089,7 +2089,13 @@ to happen first, as a shortest path in a graph: a node is a place of the
 program and what one item has to hold there, and the edges go backward,
 through a MOVE to the item it copies, through a PERFORM from its end to
 its start and out only to where it was come to from. Every way on the
-path that no run has gone costs one. The first of those is what is asked
+path that no run has gone costs one. Code that only stands for input and is
+not counted (`--skip-paragraphs`) is not gone into: what it writes may be
+anything, and what waits for it waits at the test of its answer
+(`programs/PARCELS.cbl`). The path ends at the start of the program,
+or where nothing is needed any more and a run has been. In a program too
+large to look at all of it, the cheapest path as far as it was looked at is
+taken. The first way on it that no run has gone is what is asked
 for now, and what waits at the end of the path counts for it. In
 `programs/ERRANDS.cbl` a word is handed on through three items and said
 under the last of four flags, each set under the one before it: the route
@@ -2098,7 +2104,8 @@ reads input. A route is a hint and no claim: the solver still has to find
 the input, and the run decides.
 
 One question has a limited time, putting it to the solver included; it
-gets more when its place is asked from again.
+gets more when its place is asked from again, and the more outcomes wait
+behind it.
 
 A round leaves `memory.json` next to its `witnesses.jsonl`, and the round
 that is given those witnesses (`--from`) reads it (`kept.py`): what was

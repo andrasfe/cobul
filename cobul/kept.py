@@ -70,8 +70,10 @@ def load(g, t, c, source):
             FL.HIST[d, way] = n // 2
     for d, way, n in data["units"]:
         t.fail[d, way] = n
+    # (a place asked again is asked with more results at once and more time;
+    # half as often as it was, for there are new runs that come to it)
     for u, n in data["places"]:
-        t.tried[tuple(u)] = min(n, 8)
+        t.tried[tuple(u)] = min((n + 1) // 2, 8)
     by = {x.name: x for x in c}
     for x in c:
         for d, way, n in data.get(x.name, ()):

@@ -11,12 +11,15 @@ more); its edges go backward, one statement at a time:
   - what input, a CALL or a computation leaves in it may be anything;
   - a condition on the item that the need contradicts can not be passed;
   - a PERFORM is gone through from its end to its start, and left only
-    to where it was come to from (a summary of each range and need).
+    to where it was come to from (a summary of each range and need);
+  - a PERFORM of code that only stands for input (asks) is not gone
+    into: what it writes may be anything, as what a READ gives.
 
 Every way on the path that no run has gone costs one, and more the more
 often it was asked for in vain; where nothing is needed any more, what
 such a way itself needs is needed next.  The cheapest path to the start of the
-program is then the route, and the first way on it that no run has gone
+program, or to a decision a run has come to where nothing is needed any
+more, is then the route, and the first way on it that no run has gone
 is what to ask for now.  A need that no path meets can not be met.
 
 Nothing here is a claim about a run: a route names what is worth asking
@@ -94,10 +97,12 @@ def cut(a, b):
 
 class Routes:
     """start: {storage: the bytes the program begins with}; given: the
-    storage that is told it from outside, where it may be anything"""
+    storage that is told it from outside, where it may be anything;
+    asks: {(from, thru) of a PERFORM that stands for input: [(storage,
+    from, to) it may write]} (answers.interface())"""
 
-    def __init__(self, p, ends=(), start=None, given=()):
-        self.p, self.f = p, p.fields
+    def __init__(self, p, ends=(), start=None, given=(), asks=None):
+        self.p, self.f, self.asks = p, p.fields, asks or {}
         self.start = {k: v for k, v in (start or {}).items()
                       if k not in given and p.fields[k].get("storage")
                       in ("WORKING-STORAGE", "LOCAL-STORAGE")}
@@ -124,6 +129,7 @@ class Routes:
             self.first[n].append(lab)
         self.givers = None          # see comes_from()
         self.busy = None            # storage -> what is written of it
+        self.tests = None           # place -> the decision tested there
         self.writes = {n: [y for x in xs for y in self.written(*x)]
                        for n, xs in g.item.items()}
         busy = collections.defaultdict(set)
@@ -441,15 +447,20 @@ class Routes:
     def route(self, d, need, gone, vain=None):
         """(cost, the first way on the cheapest route to decision d with
         a need that no run has gone, or None where runs have gone all of
-        it, or that is not known); None: there is no route"""
+        it, or that is not known); None: there is no route.  Where the
+        program is too large to look at all of it, the route is the
+        cheapest one as far as it was looked at."""
         g, start = self.g, self.g.test.get(d)
         if start is None:
             return 0, None
         vain = vain or {}
+        if self.tests is None:
+            self.tests = {n: x for x, n in g.test.items()}
+        come = {x for x, _ in gone}
         best, done, heap, k = {}, set(), [], 0
         exits = collections.defaultdict(dict)
         callers = collections.defaultdict(list)
-        began = {}
+        began, known = {}, (0, None)
 
         def add(cost, ctx, n, need, front):
             nonlocal k
@@ -465,13 +476,22 @@ class Routes:
             if at in done:
                 continue
             done.add(at)
+            if front is not None:
+                known = cost, front
             if len(done) > MOST:
-                return 0, None      # (not known)
+                return known
             ctx, n, need = at
             # (ctx: the PERFORM that is at work there: (from, thru), and
             # where the route went into it by its end, the need there;
             # (): none, the program itself)
             if not ctx and n == g.start and self.begins(need):
+                return cost, front
+            # (nothing is needed any more where a run has been: that run
+            # came there from the start.  Not so inside a PERFORM the
+            # route went into by its end: the run may have come there from
+            # another place)
+            if need is None and front is not None and len(ctx) < 3 \
+                    and self.tests.get(n) in come:
                 return cost, front
             for lab in self.first.get(n, ()):
                 if len(ctx) == 2 and lab == ctx[0]:
@@ -486,6 +506,12 @@ class Routes:
                                 front or front2)
             for c in self.after.get(n, ()):
                 a, b, _ = g.call[c]
+                if (a, b) in self.asks:
+                    gives = need is not None and any(
+                        r == need[0][0] and lo < need[0][2]
+                        and need[0][1] < hi for r, lo, hi in self.asks[a, b])
+                    add(cost, ctx, c, None if gives else need, front)
+                    continue
                 if b not in g.ret:
                     continue
                 inner = (a, b, need)

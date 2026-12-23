@@ -43,7 +43,7 @@ from cobulctl import CobulError
 
 MORE = 4                # results more than the run had, the first time
 LONG = 3.0              # ... for one question to the solver
-AGAIN = 2               # ... times that, with what it is asked again for
+AGAIN = 3               # ... times that, with what it is asked again for
 PASS = 6.0              # seconds for one table, the first time
 CUT = 4000              # events looked at of a run that does not end
 DEEP = 3                # loops one after the other such a run is led out of
@@ -424,7 +424,8 @@ class Tables:
                 new = {}
             else:
                 try:
-                    new = self.solve(m, goal, tries, end)
+                    new = self.solve(m, goal, tries, end,
+                                     open_.get(key, 0) if open_ else 0)
                 except TimeoutError:
                     self.why["a question too large for its time"] += 1
                     self.late = True
@@ -453,7 +454,7 @@ class Tables:
             self.n["answers"] += 1
             self.play(w2, key if only is None else goes, u, w, deep)
 
-    def solve(self, m, goal, tries, until):
+    def solve(self, m, goal, tries, until, behind=0):
         """Inputs of a part with which a condition of it holds: {input
         byte: value}, those that are other than they are; or None.
 
@@ -461,7 +462,8 @@ class Tables:
         hold digits, and what the runtime computes (FL.Computed) is told
         as it is found out; without the digits where that has no answer.
         The time for one question doubles each time its place is asked
-        from again."""
+        from again, and is the longer the more waits behind it: one that
+        thirty outcomes wait for is worth the time of thirty."""
         z3 = self.search.z3
         if m.conv is None:
             # (one for all questions of a table: they share most of it)
@@ -469,7 +471,8 @@ class Tables:
         conv = m.conv
         # (what a table says may be millions of terms: to put them to the
         # solver has as long as the question itself, and counts as one)
-        limit = LONG * (1 << min(tries, 8))
+        limit = min(LONG * (1 << min(tries + behind.bit_length() // 2, 8)),
+                    max(self.search.seconds / 4, LONG))
         conv.by = min(until, time.time() + limit)
         conv.add([goal])
         mine = sorted(m.inputs_of(goal))
@@ -615,7 +618,7 @@ def run(g, seconds, source=None, context=True):
     if source:
         kept.load(g, t, c, source)
     steps = [("direct", lambda by: d.turns()), ("follow", s.turns),
-             ("units", t.turn), *((x.name, x.turn) for x in c)]
+             ("units", t.turn), ("clear", CL.together(g, c))]
     say = None
     if AN.interface(s):
         # (as in answers.requests(): a run it gave records to is that run
@@ -674,6 +677,9 @@ def run(g, seconds, source=None, context=True):
     kept.save(g, t, c)
     for i, (name, _) in enumerate(steps):
         g.log(f"units: {name}: {total[i]} outcomes in {took[i]:.0f} s")
+    if len(c) > 1:
+        g.log(f"units: of clear, by the map of the context: {c[1].got} "
+              f"outcomes in {c[1].took:.0f} s")
     if say is not None:
         say()
     t.say()

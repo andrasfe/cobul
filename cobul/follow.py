@@ -1492,6 +1492,8 @@ class Search:
         self.behind_at = -1         # ... worked out with so many outcomes
         self.ways, self.ways_at = {}, -1    # see led_through()
         self.routes, self.t_routes = None, 0.0      # see first_of()
+        self.asks = {}              # see routes.Routes: set by the search
+        #                             that asks for what such code answers
         self.first = {}             # open outcome -> (cost, the way to go
         #                             first or None, times that had failed)
         self.led = 0, 0             # outcomes with such a way, and the ways
@@ -2687,7 +2689,7 @@ class Search:
             self.routes = routes.Routes(
                 self.p, g.ends, self.start,
                 {x[1] for w in g.witnesses for x in started_with(
-                    g, self.p, w)})
+                    g, self.p, w)}, self.asks)
         t0 = time.time()
         # (the way itself is no part of the route to its decision)
         r = self.routes.first_for(x, g.covered, {

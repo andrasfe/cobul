@@ -62,6 +62,7 @@ class Clear:
         an outcome needs, and it begins from any run that had it"""
         self.s, self.map = search, search.map if by_map else None
         self.name = "context" if by_map else "clear"
+        self.got, self.took = 0, 0.0        # see together()
         self.failed = {}        # outcome -> runs it was tried from in vain
         self.turns = {}         # outcome -> times it was tried
         self.tried = set()      # (outcome, tape)
@@ -433,3 +434,18 @@ class Clear:
     def say(self):
         self.s.g.log(f"{self.name}: " + ", ".join(
             f"{k} {v}" for k, v in self.stats.items()) + f"; {self.t:.1f} s")
+
+
+def together(g, both):
+    """The turn of these searches as one: they ask for the same outcomes
+    and differ in what they take to be in the way.  Each has the more of
+    it the more it found for its time, and at least a fifth."""
+    def turn(until):
+        rate = [(x.got + 1) / (x.took + 5) for x in both]
+        for i, x in enumerate(both):
+            t0, was = time.time(), len(g.covered)
+            part = max(rate[i] / sum(rate[i:]), 0.2)
+            x.turn(t0 + (until - t0) * (part if i + 1 < len(both) else 1))
+            x.took += time.time() - t0
+            x.got += len(g.covered) - was
+    return turn

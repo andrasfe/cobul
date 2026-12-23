@@ -1078,6 +1078,43 @@ def test_what_waits_for_a_callers_word_waits_at_the_other_caller(
                     ("IF GATE-KEY = 4711", True): 10}
 
 
+def test_what_an_answer_decides_waits_at_the_test_of_the_answer(
+        tmp_path, monkeypatch):
+    """programs/PARCELS.cbl: the only caller that says another kind of
+    label does so under a test of what a paragraph answers that is not
+    the program's own.  The route ends at that test, which is what the
+    search of requests can ask for; gone into, that paragraph led to a
+    decision of its own that nothing asks for (routes.py, asks)."""
+    pytest.importorskip("z3")
+    import follow
+    import routes
+    import witgen
+    seen, end = {}, follow.Search.end
+
+    def look(self):
+        if self.asks and "asks" not in seen:
+            text = own_program("PARCELS").read_text().splitlines()
+            at = {text[self.line[d] - 1].strip(): d for d in self.line}
+            kind = at["IF KIND-NOW = PLAIN-LABEL"], False
+            # (what the run with no card goes)
+            gone = {(d, v) for w in self.g.witnesses[:1] for d, v in w.trail}
+            for name, asks in ("asks", self.asks), ("into", {}):
+                r = routes.Routes(self.p, (), self.start, (), asks)
+                cost, a = r.first_for(kind, gone)
+                seen[name] = cost // routes.STEP, text[
+                    self.line[a[0]] - 1].strip(), a[1]
+        end(self)
+    monkeypatch.setattr(follow.Search, "end", look)
+    out = tmp_path / "out"
+    witgen.main(["--source", str(own_program("PARCELS")), "--out", str(out),
+                 "--seconds", "10", "--method", "units", "--solvers", "0",
+                 "--skip-paragraphs", "^ASK-"])
+    assert seen["asks"] == (1, "IF SHELF-STATE = '23'", True)
+    assert seen["into"][0] == 2 and "EMPTY" in seen["into"][1]
+    summary = json.loads((out / "report.txt.json").read_text())
+    assert summary["goal_outcomes_covered"] == 8
+
+
 def test_a_word_passed_on_from_hand_to_hand_is_followed_to_its_start(
         tmp_path, monkeypatch):
     """programs/ERRANDS.cbl does its last work for a word that is moved
@@ -1105,11 +1142,23 @@ def test_a_word_passed_on_from_hand_to_hand_is_followed_to_its_start(
             got = r.first_for((at[what], True), gone)
             seen[what] = got and (got[0] // routes.STEP, got[1] and (
                 text[self.line[got[1][0]] - 1].strip(), got[1][1]))
+        # (a program too large to look at all of it: what was found by
+        # then is not thrown away)
+        few = {}
+        for routes.MOST in (400, 600, 100000):
+            got = r.first_for((at['IF NOD-4 = "Y"'], True), gone)
+            few[routes.MOST] = got[0] // routes.STEP, got[1] and self.line[got[1][0]]
+        seen["few"] = few
         self.end()
     monkeypatch.setattr(follow.Search, "run", run)
+    monkeypatch.setattr(routes, "MOST", routes.MOST)
     witgen.main(["--source", str(own_program("ERRANDS")), "--out",
                  str(tmp_path / "out"), "--seconds", "10", "--method",
                  "follow"])
+    ways = [seen["few"][n] for n in (400, 600, 100000)]
+    assert [n for n, _ in ways] == sorted({n for n, _ in ways})
+    assert all(line for _, line in ways)
+    seen.pop("few")
     gate = ("IF SLIP-KEY = 4711", True)
     assert seen == {
         'IF WORD-DONE = "FAR"': (5, gate), 'IF NOD-4 = "Y"': (4, gate),
