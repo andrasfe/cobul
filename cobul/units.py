@@ -420,6 +420,9 @@ class Tables:
             else:
                 try:
                     new = self.solve(m, goal, tries, end)
+                except TimeoutError:
+                    self.why["a question too large for its time"] += 1
+                    new = None
                 except Exception as e:      # noqa: BLE001
                     self.why[f"asking: {type(e).__name__}"] += 1
                     new = None
@@ -456,6 +459,10 @@ class Tables:
             # (one for all questions of a table: they share most of it)
             m.conv = AN.Told(z3, z3.Context())
         conv = m.conv
+        # (what a table says may be millions of terms: to put them to the
+        # solver has as long as the question itself, and counts as one)
+        limit = LONG * (1 << min(tries, 8))
+        conv.by = min(until, time.time() + limit)
         conv.add([goal])
         mine = sorted(m.inputs_of(goal))
         lims = list({id(c): c for c in map(m.lim.get, mine)
@@ -476,7 +483,7 @@ class Tables:
         hard = [conv.one(c, "t") for c in (goal, *lims)]
         comp = FL.Computed(z3, conv, [goal])
         hard += comp.usual()
-        limit = int(1000 * LONG * (1 << min(tries, 8)))
+        conv.by, limit = None, int(1000 * limit)
         for like in ([conv.one(c, "t") for c in soft], []):
             for _ in range(FL.TOLD * (1 + tries)):
                 left = min(limit, int(1000 * (until - time.time())))
@@ -484,6 +491,9 @@ class Tables:
                     return None
                 s = z3.SolverFor("QF_BV", ctx=conv.ctx)
                 s.set("timeout", left)
+                # (as in follow.Asker.solver: that step does not look at
+                # the time, and may take hours)
+                s.set("solve_eqs.context_solve", False)
                 s.add(*hard, *like)
                 self.why["a question to the solver"] += 1
                 got = str(s.check())

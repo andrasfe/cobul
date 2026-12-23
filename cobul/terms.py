@@ -13,6 +13,8 @@ expression of the Z3 solver.
 """
 from __future__ import annotations
 
+import time
+
 
 class N:
     """kind: "b" a byte (0-255), "t" a truth value, "i" a whole number"""
@@ -780,6 +782,7 @@ class ToZ3:
         self.chain = {}             # "and" node not made yet -> its parts
         self.vars = {}              # input number -> its Z3 constant
         self.opaque = {}            # Opaque number -> its output constants
+        self.by = None              # no longer than until then (add())
 
     def one(self, x, kind):
         if type(x) is N:
@@ -808,9 +811,14 @@ class ToZ3:
             return z3.ZeroExt(WIDTH - 8, b(x))
 
         chain = self.chain
-        for n in cone(roots, z):
+        for k, n in enumerate(cone(roots, z)):
             if n.id in z or n.id in chain:
                 continue
+            if self.by is not None and not k & 1023 \
+                    and time.time() > self.by:
+                # (what is made so far is kept: the next that asks goes
+                # on from there)
+                raise TimeoutError
             op, a = n.op, n.a
             if op == "and":
                 parts = []
