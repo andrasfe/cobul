@@ -445,8 +445,8 @@ class Gen:
         self.ends = list(ends)
         self.procs = None
         # the parts of the program's storage that its runs tell the course
-        # of (context.py), or None
-        self.watch = None
+        # of (context.py), or None; and what is told of each such run
+        self.watch = self.told = None
         self.argv = [str(a) for a in argv]
         self.cwd, self.env, self.program = cwd, env, program
         self.out = Path(outdir)
@@ -1215,15 +1215,14 @@ class Gen:
                 n += 1
             elif e["ev"] == "external" and self.is_outbound(e):
                 asked.append(n)
+        # (the decisions made before it, what of the context changed then)
         steps, n = [], 0
         for e in run.events if self.watch else ():
             if e.get("prog") != self.program:
                 continue
-            if e.get("ctx") or e["ev"] == "boundary":
-                steps.append((n, e["to"]["para"] if e["ev"] == "boundary"
-                              and e["kind"] != "return" else None,
-                              [(i, bytes.fromhex(x))
-                               for i, x in e.get("ctx", ())]))
+            if e.get("ctx"):
+                steps.append((n, [(i, bytes.fromhex(x))
+                                  for i, x in e["ctx"]]))
             n += e["ev"] == "decision"
         return {"end": run.end is not None, "cov": self.coverage(run.events),
                 **({"steps": steps} if self.watch else {}),
@@ -1256,14 +1255,18 @@ class Gen:
         wits = list(wits)
         if self.procs is None or len(wits) < 2:
             closed = self.closed()
-            return [self.digest(self.play(w, closed=closed, most=most)[1],
-                                closed) for w in wits]
-        self.stats["plays"] += len(wits)
-        closed = sorted(self.closed())
-        return list(self.procs.map(
-            _worker_play, [(w.entry, w.results, closed, most, w.rules,
-                            self.watch) for w in wits],
-            chunksize=max(len(wits) // (self.threads * 4), 1)))
+            out = [self.digest(self.play(w, closed=closed, most=most)[1],
+                               closed) for w in wits]
+        else:
+            self.stats["plays"] += len(wits)
+            closed = sorted(self.closed())
+            out = list(self.procs.map(
+                _worker_play, [(w.entry, w.results, closed, most, w.rules,
+                                self.watch) for w in wits],
+                chunksize=max(len(wits) // (self.threads * 4), 1)))
+        if self.told is not None:
+            self.told(wits, out)
+        return out
 
     def values_many(self, tasks):
         """values_at for each (witness, paragraph, site, refs)."""
@@ -1538,7 +1541,7 @@ class Gen:
         wit.calls = [(x["_cmd"], x.get("arg_fields") or [])
                      for x in dg["externals"]]
         wit.id = len(self.witnesses)
-        wit.cov, wit.ctx = real, ctx
+        wit.cov, wit.ctx, wit.steps = real, ctx, dg.get("steps")
         wit.trail = [(e["id"], e["outcome"]) for e in events
                      if e["ev"] == "decision" and e.get("prog") == self.program]
         wit.paras = self.paragraphs(events)

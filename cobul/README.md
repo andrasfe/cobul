@@ -2064,6 +2064,19 @@ while fewer places are in the way or the first of them comes later.
 `programs/PERMIT.cbl` (sixteen fields), 30 seconds from nothing: 41 of 58
 outcomes without it, 58 with it.
 
+The context of a run is the program's own storage, as far as its decisions
+read it. Every run tells how it changed (`stops` with `context`), which
+makes it a third to a half longer (a run of 200 decisions: 2 milliseconds),
+and `context.py` keeps a map of it: for a way
+that no run has gone, in which runs, and at which places, the context was
+such that the decision would have gone it. Often it was, only somewhere
+else, or no longer when the run came there. `clear.py` goes by that: in the
+way is only what took it away after the last time it was there, and any run
+that had it may be the one to go on from, a witness or not. A run is always
+made from its inputs, from the start; the context is never set. With a
+runtime from before `context` the search does without the map (the log says
+so): build the compiler again.
+
 What is asked first goes by what waits behind it: a decision that has to
 go one way before two hundred open outcomes can be come to is worth two
 hundred, in every one of these searches. A decision may also wait for
@@ -2089,8 +2102,8 @@ that is given those witnesses (`--from`) reads it (`kept.py`): what was
 asked in vain, which then comes later, and the runs that were on the way
 to an outcome. Such a run is no witness, for it shows nothing new yet: some
 of the fields that have to be right are, and the message is the same.
-Without it every round began that way again at its start. Nothing in the file is taken for
-true, and without the file a round runs as before.
+Without it every round began that way again at its start. Nothing in the
+file is taken for true, and without the file a round runs as before.
 
 ### Where a search stalls (`stalls.py`)
 
@@ -2099,8 +2112,9 @@ Every round of `follow` and `units` ends with two files in its `--out`:
 - `stalls.txt`: how many open outcomes wait behind which gate (the way
   that has to be gone first, found along the routes above), how far they
   are from it, what kind of test the gate is, where what it tests comes
-  from (a file, constants, a computation, a called program), what each
-  search tried there and how that ended. Counts and kinds only. No name,
+  from (a file, constants, a computation, a called program), whether a run
+  ever had the context it needs (never; at another place; at the gate's own
+  way, and lost before it), what each search tried there and how that ended. Counts and kinds only. No name,
   line, value or statement of the program is in it; gates are `G1`, `G2`.
 - `stalls.jsonl`: the same with decisions and lines, to look a gate up in
   the source.

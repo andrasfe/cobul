@@ -33,6 +33,7 @@ import time
 
 import answers as AN
 import clear as CL
+import context as CX
 import follow as FL
 import kept
 import proxy
@@ -601,6 +602,7 @@ def run(g, seconds, source=None):
     d, s = Direct(g), FL.Search(g)
     if not (d.begin(seconds) and s.begin(seconds, None, d)):
         return
+    CX.watch(s)
     t, c = Tables(s), CL.Clear(s)
     if source:
         kept.load(g, t, c, source)

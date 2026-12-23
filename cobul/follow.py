@@ -1497,6 +1497,8 @@ class Search:
         self.led = 0, 0             # outcomes with such a way, and the ways
         self.gains = []             # [(seconds, outcomes asked for left)]
         self.static = None          # direct.py's Static
+        self.map = None             # context.Map, where runs tell of it
+        self.followed_as = None     # the digest of the run followed last
         # runs followed past their records (unroll.py)
         self.graph = None
         self.ustats = dict(passes=0, questions=0, answers=0, runs=0, kept=0,
@@ -2057,6 +2059,7 @@ class Search:
                   f"{type(e).__name__}: {e}")
         self.stats["t_follow"] += time.time() - t0
         self.stats["followed"] += 1
+        self.followed_as = dg
         got = [(n, v) for n, _, v in m.trail]
         if got != real:
             # (the model is another reading of the program: its answers

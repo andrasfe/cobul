@@ -138,6 +138,7 @@ def gates(s, seconds=5.0):
         rows.append({
             "decision": d, "way": way, "line": s.line.get(d), **r,
             "no_route": cost == -1, "tries": t,
+            "context": s.map.said((d, way)) if s.map else "not known",
             "test": kind_of(s.routes.g.cond.get(d)) if s.routes else "",
             "from": s.routes.comes_from(d) if s.routes else []})
     rows.sort(key=lambda r: (-r["behind"], -r["itself"], r["decision"],
@@ -155,6 +156,12 @@ def text(rows, head, most=MOST):
             else ended(r["tries"])] += r["behind"] + r["itself"]
     out.append("open outcomes by how their gate's tries ended:")
     out += [f"  {n:5}  {k}" for k, n in how.most_common()]
+    ctx = collections.Counter()
+    for r in rows:
+        ctx[r.get("context", "not known")] += r["behind"] + r["itself"]
+    out += ["", "open outcomes by whether the context their gate needs was "
+            "there:"]
+    out += [f"  {n:5}  {k}" for k, n in ctx.most_common()]
     src = collections.Counter()
     for r in rows:
         src[" + ".join(r["from"]) or "not known"] += \
@@ -172,6 +179,7 @@ def text(rows, head, most=MOST):
                       if r.get("rounds") else ""))
         out.append(f"      test: {r['test']}; from: "
                    + (" + ".join(r["from"]) or "not known"))
+        out.append(f"      context: {r.get('context', 'not known')}")
         by = {}
         for k, n in r["tries"].items():
             if k in TRIES and n:

@@ -1446,6 +1446,13 @@ class Machine:
             s.write(base, off, self.put_number(v, scale, attr, old))
             return s
         o = self.operand(src, s)
+        if o.numeric and o.length is None and tuple(o.attr) == tuple(attr) \
+                and len(o.bytes) == size and "f" in src and "f" in dst \
+                and "off" not in src and "off" not in dst:
+            # (from a number to one of the same description cobc copies the
+            # bytes: what is no digit stays what it is)
+            s.write(base, off, list(o.bytes))
+            return s
         old = s.read(base, off, size)
         s.write(base, off, self.converted(o, attr, old))
         return s

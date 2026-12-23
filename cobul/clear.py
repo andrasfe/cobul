@@ -21,6 +21,8 @@ by what is written under which decision, and by what runs did.
 import bisect
 import time
 
+import context as CX
+
 STEPS = 60              # runs gone on from, one after the other
 AROUND = 6              # decisions around a place that are asked for it
 AT_ONCE = 40            # places asked of one run
@@ -75,9 +77,70 @@ class Clear:
             at.setdefault(x, []).append(i)
         return at
 
-    def way(self, key, at, by=None):
+    def held(self, key, at, c):
+        """The way of an outcome on a run that had, somewhere, what the
+        outcome needs (c: context.Course).  In the way is only what took it
+        away after the last time it was there; on a run that did not come
+        to the decision, nothing is where it was there when the run left
+        the road to it.  None: the run never had it, or that is not
+        known."""
+        sx, (n, v), mp = self.s.static, key, self.s.map
+        rows = mp.ways(n, c)
+        ks = [k for k, _ in rows]
+        if not any(x == v for _, x in rows):
+            return None
+
+        def last(t):
+            """(is it there at decision t?, the decision from which it
+            is no longer)"""
+            i = bisect.bisect_right(ks, t) - 1
+            if i < 0:
+                return None
+            if rows[i][1] == v:
+                return True, t
+            while i > 0 and rows[i - 1][1] != v:
+                i -= 1
+            return (False, ks[i]) if i > 0 else None
+
+        got, best = at.get((n, not v)), None
+        if got:
+            where = sorted({i for a in set(sx.writers(n))
+                            for i in at.get(a, ())})
+            for t in got if len(got) < 9 else (*got[:4], *got[-4:]):
+                x = last(t)
+                if x is None or x[0]:
+                    continue
+                lo, hi = bisect.bisect_left(where, x[1]), \
+                    bisect.bisect_left(where, t)
+                # (what took it away was written under the last way before
+                # that writes such a thing, or under one around it)
+                w = Way(False, True, t, where[max(lo - 1, 0):hi], 0)
+                if w.places and (best is None or w.rank() < best.rank()):
+                    best = w
+            return best
+        missing = 0
+        for a, w in sx.above(n)[:ABOVE]:
+            if (a, w) in at:
+                continue
+            missing += 1
+            if best is None:
+                for t in reversed(at.get((a, not w), ())[-9:]):
+                    x = last(t)
+                    if x is not None and x[0]:
+                        best = Way(False, False, t, (), 0)
+                        break
+        if best is not None:
+            best.missing = missing
+        return best
+
+    def way(self, key, at, by=None, c=None):
         """The way of an outcome on a run whose decisions went so (by:
-        the places at which it read an input, where that is known)"""
+        the places at which it read an input, where that is known; c: the
+        course of its context, where that is)"""
+        if c is not None and key not in at:
+            got = self.held(key, at, c)
+            if got is not None:
+                return got
         sx, (n, v) = self.s.static, key
         if key in at:
             return Way(took=True)
@@ -105,8 +168,9 @@ class Clear:
         """The outcomes to try, those with fewest failures first"""
         s, g = self.s, self.s.g
         worth = s.wanted()
+        had = s.map.had if s.map is not None else ()
         out = [k for k in worth if self.failed.get(k, 0) < FAILS
-               and s.static.writers(k[0])]
+               and (s.static.writers(k[0]) or k in had)]
         if not out and len(g.witnesses) > self.known:
             # (there are runs that they were not tried from)
             self.failed = {k: FAILS - 1 for k in self.failed}
@@ -121,14 +185,18 @@ class Clear:
         that nothing need be in the way: only the last step is left)"""
         best, turn = [None, None], self.turns.get(key, 0)
         self.turns[key] = turn + 1
+        rows = []
         for w in self.s.g.witnesses:
             if (key, w.key()) in self.tried:
                 continue
-            at = self.at_.get(w.id)
-            if at is None:
-                at = self.at_[w.id] = self.places(
-                    [tuple(x) for x in w.trail])
-            way = self.way(key, at)
+            got = self.at_.get(w.id)
+            if got is None:
+                got = self.at_[w.id] = self.places(
+                    [tuple(x) for x in w.trail]), self.course(w)
+            rows.append((w, *got))
+        rows += self.havers(key)
+        for w, at, c in rows:
+            way = self.way(key, at, c=c)
             if way.took or way.at is None:
                 continue
             r, k = way.rank(), not way.there
@@ -140,7 +208,7 @@ class Clear:
         if near is not None and near[0] is None:
             dg = self.s.plays([near[1]])[0]
             way = self.way(key, self.places(
-                [tuple(x) for x in dg.get("trail", ())]))
+                [tuple(x) for x in dg.get("trail", ())]), c=self.course(dg))
             near = (way.rank(), near[1], way) if dg.get("end") \
                 and way.at is not None and not way.took else None
             if near is None:
@@ -152,6 +220,28 @@ class Clear:
                      or near[0] < best[not near[2].there][0]):
             got = near
         return got and got[1:]
+
+    def course(self, x):
+        """The course of a run's context (x: a witness, or a digest)"""
+        mp = self.s.map
+        if mp is None:
+            return None
+        steps = x.get("steps") if isinstance(x, dict) \
+            else getattr(x, "steps", None)
+        return CX.Course(mp.parts, {"steps": steps}) if steps else None
+
+    def havers(self, key):
+        """The runs known to have had what an outcome needs, wherever
+        that was, that it was not tried from: they need not be witnesses"""
+        mp = self.s.map
+        if mp is None:
+            return []
+        ws = [w for w in mp.had.get(key, {}).values()
+              if (key, w.key()) not in self.tried]
+        return [(w, self.places([tuple(x) for x in dg["trail"]]),
+                 self.course(dg))
+                for w, dg in zip(ws, self.s.plays(ws)) if dg.get("end")] \
+            if ws else []
 
     # -- one step ------------------------------------------------------------
 
@@ -243,7 +333,8 @@ class Clear:
                 break
             m, f, real = fol
             way = self.way(key, self.places(real),
-                           {x[4] for x in m.goals})
+                           {x[4] for x in m.goals},
+                           self.course(s.followed_as))
             if way.took or way.at is None:
                 break
             n1 = len(way.places)
@@ -272,7 +363,7 @@ class Clear:
                         f"{s.line.get(key[0])}) tests out of the way",
                         how="follow") is not None:
                     self.stats["kept"] += 1
-                way2 = self.way(key, self.places(trail))
+                way2 = self.way(key, self.places(trail), c=self.course(dg))
                 if way2.took:
                     best = way2, w2
                     break

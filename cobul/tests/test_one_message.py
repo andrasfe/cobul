@@ -300,3 +300,73 @@ def test_the_context_of_a_witness_is_that_of_the_run_followed(tmp_path):
     finally:
         units.run = old
     assert seen["runs"] > 5 and seen["same"] > 100 and not seen["other"], seen
+
+
+def searched(tmp_path, name, look, seconds="8"):
+    """look(g, s) in place of the searches of --method units, with a
+    follow.Search that begun"""
+    import units
+    import witgen
+
+    def run(g, seconds, source=None):
+        import follow
+        from direct import Direct
+        d, s = Direct(g), follow.Search(g)
+        assert d.begin(seconds) and s.begin(seconds, None, d)
+        look(g, d, s)
+    old, units.run = units.run, run
+    try:
+        witgen.main(["--source", str(own_program(name)), "--out",
+                     str(tmp_path / name), "--seconds", seconds, "--method",
+                     "units", "--solvers", "0", "--threads", "2"])
+    finally:
+        units.run = old
+
+
+def test_a_number_moved_to_one_like_it_is_copied(tmp_path):
+    pytest.importorskip("z3")
+    seen = []
+
+    def look(g, d, s):
+        w = g.witnesses[0]
+        w.depth = 1
+        m, _, real = s.followed(w)
+        seen.append((real[0], m.wrong))
+    searched(tmp_path, "COPYNUM", look)
+    assert seen == [((0, True), set())], seen
+
+
+def test_the_map_knows_where_what_a_way_needs_was_had(tmp_path):
+    """context.Map: at a decision itself it says what the program did; and
+    of a way no run has gone, after which decision of which run the context
+    was such that it would have been gone"""
+    pytest.importorskip("z3")
+    import clear
+    import context
+    from witgen import Witness
+    seen = []
+
+    def look(g, d, s):
+        context.watch(s)
+        for given in ("", "A"):
+            w = Witness()
+            w.results = [{"_cmd": "", "_name": "", "_op": "accept",
+                          "value": x} for x in (given or " ", " ")]
+            dg = g.plays([w])[0]
+            c = context.Course(s.map.parts, dg)
+            for k, (n, v) in enumerate(dg["trail"]):
+                ps = s.map.reads(n)
+                assert s.map.would(n, tuple(c.part(i, k) for i in ps)) is v
+            key = (3, True)                 # IF WS-SWITCH = 'Y'
+            cl = clear.Clear(s)
+            way = cl.way(key, cl.places(dg["trail"]), c=c)
+            seen.append((dg["trail"], [dg["trail"][i][0] for i in way.places]
+                         if way.there else None,
+                         sorted(s.map.had.get(key, ()))))
+    searched(tmp_path, "COPYNUM", look)
+    (t1, _, had1), (t2, lost, had2) = seen
+    assert t1[1] == (1, False) and had1 == []
+    # it was on after the first letter and not any more after the second:
+    # only the second is in the way
+    assert t2[1:] == [(1, True), (2, True), (3, False)]
+    assert lost == [2] and had2 == [2]
