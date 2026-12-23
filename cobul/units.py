@@ -378,7 +378,7 @@ class Tables:
         if not k:
             m.begun_with(entry)
         try:
-            solve.deep(lambda: m.frame(u[0], u[1], m.s0))
+            solve.deep(lambda: m.frame(u[0], u[1], m.s0), by=by)
         except (AN.U.Stop, TimeoutError):
             self.why["a table was cut (time or statements)"] += 1
         except (FL.Departed, solve.Unsupported, solve.Split, KeyError,
@@ -415,6 +415,8 @@ class Tables:
             rows = by[key][:8 << min(tries, 5)]
             goal = T.some([g_ for g_, _ in rows])
             self.n["asked"] += 1
+            tell, self.late = self.search.tell, False
+            tell(key, "u_asked")
             if goal is True:
                 new = {}
             else:
@@ -422,6 +424,7 @@ class Tables:
                     new = self.solve(m, goal, tries, end)
                 except TimeoutError:
                     self.why["a question too large for its time"] += 1
+                    self.late = True
                     new = None
                 except Exception as e:      # noqa: BLE001
                     self.why[f"asking: {type(e).__name__}"] += 1
@@ -429,12 +432,14 @@ class Tables:
             self.tm["solver"] += time.time() - t0
             if new is None:
                 self.n["none"] += 1
+                tell(key, "u_late" if self.late else "u_no")
                 continue
             conc, m.val = dict(m.conc), {}
             m.conc.update(new)
             on = next((at for g_, at in rows if g_ is True or m.ev(g_)), None)
             if on is None:
                 self.why["the model says it is not so"] += 1
+                tell(key, "u_odd")
                 m.conc, m.val = conc, {}
                 continue
             at = on if isinstance(on, int) else m.ev(on)
@@ -488,6 +493,7 @@ class Tables:
             for _ in range(FL.TOLD * (1 + tries)):
                 left = min(limit, int(1000 * (until - time.time())))
                 if left <= 0:
+                    self.late = True
                     return None
                 s = z3.SolverFor("QF_BV", ctx=conv.ctx)
                 s.set("timeout", left)
@@ -500,6 +506,7 @@ class Tables:
                 if got != "sat":
                     if got != "unsat":
                         self.why["the solver had no answer in time"] += 1
+                        self.late = True
                     break
                 model, new = s.model(), {}
                 for i in mine:
@@ -523,6 +530,9 @@ class Tables:
         hit = key in set(map(tuple, dg.get("trail", ()))) if ended \
             else key in self.arrivals(w2)[3]
         self.n["took"] += hit
+        self.search.tell(key, "u_ran")
+        if hit:
+            self.search.tell(key, "u_took")
         if not hit:
             self.fail[key] += 1
         name = self.named(u)

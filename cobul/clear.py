@@ -201,6 +201,7 @@ class Clear:
         w, way = got
         self.tried.add((key, w.id))
         self.stats["tried"] += 1
+        s.tell(key, "c_tried")
         n0, n1, steps, seen = len(way.places), len(way.places), 0, set()
         # (each step has fewer in the way than the one before: what is
         # begun is not cut by the end of a turn, only to begin anew in
@@ -257,6 +258,8 @@ class Clear:
             if way.took:
                 break
         self.stats["steps"] += steps
+        if steps:
+            s.tell(key, "c_steps", steps)
         ok = key in g.covered
         self.stats["took"] += ok
         g.log(f"clear: decision {key[0]} (line {s.line.get(key[0])}) "

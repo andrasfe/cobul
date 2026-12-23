@@ -18,7 +18,7 @@ import time
 
 class N:
     """kind: "b" a byte (0-255), "t" a truth value, "i" a whole number"""
-    __slots__ = ("op", "a", "id", "kind")
+    __slots__ = ("op", "a", "id", "kind", "deep")
 
     def __repr__(self):
         return f"{self.op}#{self.id}"
@@ -26,6 +26,17 @@ class N:
 
 _made: dict = {}
 _memo: dict = {}
+
+# Terms are made no longer than until then (solve.deep()), and no more than
+# so many: one statement may ask for more of them than there is time and
+# memory for, and nobody else looks at the clock meanwhile.
+UNTIL = [None]
+TERMS = 5_000_000
+# A number that is one of several is worked with one by one (_through()),
+# but not where the choices are nested deeper than that: a count that a
+# loop raises by this or by that has more values with every round, and
+# each round makes all of them anew.
+NESTED = 12
 
 
 def mk(kind, op, *a) -> N:
@@ -35,8 +46,11 @@ def mk(kind, op, *a) -> N:
     n = _made.get(key)
     if n is None:
         n = N()
-        n.op, n.a, n.id, n.kind = op, a, len(_made), kind
+        n.op, n.a, n.id, n.kind, n.deep = op, a, len(_made), kind, 0
         _made[key] = n
+        if not n.id & 4095 and UNTIL[0] is not None and (
+                n.id >= TERMS or time.time() > UNTIL[0]):
+            raise TimeoutError
     return n
 
 
@@ -366,7 +380,10 @@ def pick_i(c, x, y):
         return x if c else y
     if x is y or (known(x) and known(y) and x == y):
         return x
-    return mk("i", "pick", c, x, y)
+    n = mk("i", "pick", c, x, y)
+    n.deep = 1 + max(x.deep if type(x) is N else 0,
+                     y.deep if type(y) is N else 0)
+    return n
 
 
 def _same_choice(xs):
@@ -424,7 +441,7 @@ def binary(signed, bs):
 
 
 def _through(x):
-    return type(x) is N and x.op == "pick"
+    return type(x) is N and x.op == "pick" and x.deep <= NESTED
 
 
 @memo

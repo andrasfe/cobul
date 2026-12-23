@@ -1,0 +1,234 @@
+"""stalls.py - where a search stalls, and what was tried there.
+
+Many open outcomes wait for the same thing.  Each is followed to it: to
+the nearest way above it that no run has gone (Search.above_open()), and
+from there along its route (routes.py) to the way that has to be gone
+first.  That way is the gate.  For every gate: how many outcomes asked
+for wait behind it, how far, what its test is like, where what it tests
+comes from, what every search tried there and how that ended.
+
+A round writes two files:
+
+  stalls.txt    counts and kinds only: no name, line, value or statement
+                of the program.  Gates are G1, G2, ...
+  stalls.jsonl  the same with decisions and lines, for whoever may see
+                the program.
+
+  python3 stalls.py ROUND1 ROUND2 ...
+
+adds up the rounds of one loop, given in their order (the directories
+they wrote): what was covered after each, and the gates of the last one
+with all that was tried at them in any round.
+"""
+import collections
+import json
+import pathlib
+import sys
+import time
+
+MOST = 25               # gates in stalls.txt
+
+# how a try is counted (Search.tell) -> (which search, what became of it)
+TRIES = {
+    "asked": ("follow", "asked"), "none": ("follow", "no answer"),
+    "same": ("follow", "an answer that was run before"),
+    "turned": ("follow", "taken"), "before": ("follow", "went as before"),
+    "other": ("follow", "did not come to it"),
+    "fixed": ("follow", "read no input"),
+    "wrong": ("follow", "went another way than the model"),
+    "left": ("follow", "the model was not there"),
+    "set": ("follow", "what sets it asked"),
+    "set_took": ("follow", "taken by what sets it"),
+    "u_asked": ("units", "asked"), "u_no": ("units", "no input does it "
+                                            "from that place"),
+    "u_late": ("units", "out of time"), "u_odd": ("units", "no use"),
+    "u_ran": ("units", "run"), "u_took": ("units", "taken"),
+    "c_tried": ("clear", "tried"), "c_steps": ("clear", "steps nearer"),
+    "q_none": ("requests", "runs with nothing to ask"),
+    "d_failed": ("direct", "pursued in vain"),
+}
+
+
+def kind_of(c):
+    """What a condition is like, in words"""
+    if not isinstance(c, dict):
+        return "a file statement or other test"
+    found, joined = collections.Counter(), 0
+
+    def look(x):
+        nonlocal joined
+        if isinstance(x, list):
+            for y in x:
+                look(y)
+        elif isinstance(x, dict):
+            if "cmp" in x:
+                a, b = x.get("l") or {}, x.get("r") or {}
+                const = any(isinstance(y, dict) and "f" not in y
+                            and ("n" in y or "s" in y or "c" in y)
+                            for y in (a, b))
+                same = "=" if x["cmp"] in ("=", "<>") else "order"
+                found[("an item with a constant" if const else
+                       "an item with an item")
+                      + (" (equal)" if same == "=" else " (order)")] += 1
+                return
+            joined += ("and" in x) + ("or" in x)
+            if "fn" in x or "test" in x:
+                found["a class or function"] += 1
+            for y in x.values():
+                look(y)
+    look(c)
+    return ", ".join(f"{n} x {k}" if n > 1 else k
+                     for k, n in found.most_common(3)) or "another test"
+
+
+def ended(t):
+    """In a word: how what was tried at a gate ended"""
+    ran = t.get("u_ran", 0) + t.get("turned", 0) + t.get("before", 0) \
+        + t.get("other", 0)
+    asked = t.get("asked", 0) + t.get("u_asked", 0)
+    if not asked and not t.get("on") and not ran and not t.get("c_tried"):
+        return "never asked"
+    rows = {"the program sets it: no input at the test":
+            t.get("fixed", 0),
+            "the solver has no input for it":
+            t.get("none", 0) + t.get("u_no", 0),
+            "the question is out of time": t.get("u_late", 0),
+            "an answer was run and went another way": max(
+                0, ran - t.get("u_took", 0) - t.get("turned", 0)),
+            "the model and the run differ":
+            t.get("wrong", 0) + t.get("left", 0),
+            "taken, but in no run that is kept":
+            t.get("u_took", 0) + t.get("turned", 0)}
+    best = max(rows, key=lambda k: rows[k])
+    return best if rows[best] else "come to, never asked"
+
+
+def gates(s, seconds=5.0):
+    """(gates: [{...}] with the most behind them first, open outcomes
+    asked for, those with nothing above them)"""
+    g = s.g
+    left = sorted(x for x in s.open() if g.is_goal(x[0]))
+    come, until = {d for d, _ in g.covered}, time.time() + seconds
+    failed = getattr(getattr(s, "direct", None), "failed", None)
+    out, nothing = {}, 0
+    for x in left:
+        a, far = x, 0
+        if x[0] not in come:
+            a, far = s.above_open(x[0], come), 1
+            if a is None:
+                nothing += 1
+                continue
+        seen = {a}
+        while True:
+            b = s.first_of(a, until) if a[0] in come else None
+            if b is None or b in seen or b in g.covered or b[0] not in come:
+                break
+            seen.add(b)
+            a, far = b, far + 1
+        r = out.setdefault(a, {"behind": 0, "itself": 0, "far": 0})
+        r["itself" if a == x else "behind"] += 1
+        r["far"] = max(r["far"], far)
+    rows = []
+    for (d, way), r in out.items():
+        t = dict(s.told.get((d, way), {}))
+        if isinstance(failed, dict) and isinstance(
+                failed.get((d, way)), int):
+            t["d_failed"] = failed[d, way]
+        cost, first, _ = s.first.get((d, way), (0, None, 0))
+        rows.append({
+            "decision": d, "way": way, "line": s.line.get(d), **r,
+            "no_route": cost == -1, "tries": t,
+            "test": kind_of(s.routes.g.cond.get(d)) if s.routes else "",
+            "from": s.routes.comes_from(d) if s.routes else []})
+    rows.sort(key=lambda r: (-r["behind"], -r["itself"], r["decision"],
+                             r["way"]))
+    return rows, len(left), nothing
+
+
+def text(rows, head, most=MOST):
+    """The lines of stalls.txt"""
+    out = ["where the search stalls (counts and kinds, nothing of the "
+           "program)", *head, ""]
+    how = collections.Counter()
+    for r in rows:
+        how["no route to it is known" if r["no_route"]
+            else ended(r["tries"])] += r["behind"] + r["itself"]
+    out.append("open outcomes by how their gate's tries ended:")
+    out += [f"  {n:5}  {k}" for k, n in how.most_common()]
+    src = collections.Counter()
+    for r in rows:
+        src[" + ".join(r["from"]) or "not known"] += \
+            r["behind"] + r["itself"]
+    out += ["", "open outcomes by where what their gate tests comes from:"]
+    out += [f"  {n:5}  {k}" for k, n in src.most_common(12)]
+    out += ["", f"gates, the {min(most, len(rows))} of {len(rows)} with "
+            "most behind them:"]
+    for i, r in enumerate(rows[:most], 1):
+        out.append(f"  G{i}  {r['behind']} behind it"
+                   + (", itself asked for" if r["itself"] else "")
+                   + (f", up to {r['far']} ways on" if r["far"] else "")
+                   + (", NO ROUTE" if r["no_route"] else "")
+                   + (f", a gate for {r['rounds']} rounds"
+                      if r.get("rounds") else ""))
+        out.append(f"      test: {r['test']}; from: "
+                   + (" + ".join(r["from"]) or "not known"))
+        by = {}
+        for k, n in r["tries"].items():
+            if k in TRIES and n:
+                who, what = TRIES[k]
+                by.setdefault(who, []).append(f"{what} {n}")
+        out.append("      tried: " + ("; ".join(
+            f"{who}: {', '.join(v)}" for who, v in by.items()) or "nothing"))
+        out.append(f"      so far: {ended(r['tries'])}")
+    if len(rows) > most:
+        rest = rows[most:]
+        out.append(f"  ... and {len(rest)} more, "
+                   f"{sum(r['behind'] for r in rest)} behind them")
+    return out
+
+
+def write(s):
+    """The two files of a round"""
+    g = s.g
+    rows, left, nothing = gates(s)
+    last = s.gains[-1] if s.gains else (0.0, 0)
+    had = sum(1 for d, _ in g.covered if g.is_goal(d))
+    total = {"covered": had, "open": left, "nothing": nothing,
+             "seconds": round(time.time() - g.t0), "last": round(last[0]),
+             "gains": [[round(t), n] for t, n in s.gains[-200:]]}
+    head = [f"asked for: {had} covered, {left} open"
+            + (f", {nothing} of them with nothing above them come to"
+               if nothing else ""),
+            f"the last new one after {total['last']} of {total['seconds']} s"]
+    with open(g.out / "stalls.jsonl", "w") as f:
+        f.write(json.dumps(total) + "\n")
+        for r in rows:
+            f.write(json.dumps(r) + "\n")
+    (g.out / "stalls.txt").write_text("\n".join(text(rows, head)) + "\n")
+
+
+def added(dirs):
+    """The rounds of a loop in one: (rows, head)"""
+    tries, rounds, head, rows = {}, collections.Counter(), [], []
+    for i, d in enumerate(dirs, 1):
+        with open(pathlib.Path(d) / "stalls.jsonl") as f:
+            total, *rows = map(json.loads, f)
+        head.append(f"round {i}: {total['covered']} covered, "
+                    f"{total['open']} open, the last new one after "
+                    f"{total['last']} of {total['seconds']} s")
+        for r in rows:
+            k = r["decision"], r["way"]
+            rounds[k] += 1
+            t = tries.setdefault(k, collections.Counter())
+            t.update({a: n for a, n in r["tries"].items()
+                      if isinstance(n, int)})
+    for r in rows:
+        k = r["decision"], r["way"]
+        r["tries"], r["rounds"] = dict(tries[k]), rounds[k]
+    return rows, head
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
+        sys.exit(__doc__)
+    print("\n".join(text(*added(sys.argv[1:]))))

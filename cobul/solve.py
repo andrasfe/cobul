@@ -2960,8 +2960,9 @@ def work_solve(goal, seconds):
     return [(x.entry, x.calls) for x in (p, p.full) if x] if p else None, why
 
 
-def deep(fn, *a):
-    """Runs fn where there is room for deep recursion."""
+def deep(fn, *a, by=None):
+    """Runs fn where there is room for deep recursion.  by: until when it
+    may make terms (TimeoutError)"""
     out = []
 
     def go():
@@ -2973,11 +2974,15 @@ def deep(fn, *a):
     old = threading.stack_size(512 * 1024 * 1024)
     try:
         t = threading.Thread(target=go, daemon=True)
+        was, T.UNTIL[0] = T.UNTIL[0], by
         t.start()
     finally:
         threading.stack_size(old)
-    while t.is_alive():
-        t.join(0.2)
+    try:
+        while t.is_alive():
+            t.join(0.2)
+    finally:
+        T.UNTIL[0] = was
     ok, r = out[0]
     if not ok:
         raise r

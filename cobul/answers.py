@@ -1127,7 +1127,7 @@ def measure(search, seconds, source, n):
             m.by = t0 + max(60.0, seconds / 10)
             why = ""
             try:
-                solve.deep(m.run)
+                solve.deep(m.run, by=m.by)
             except FL.Departed:
                 why = " (it left the run)"
             except Exception as e:      # noqa: BLE001
@@ -1171,8 +1171,8 @@ def followed(search, cls, w, dg):
             entry, real)
     m.by = time.time() + max(60.0, search.seconds / 20)
     try:
-        solve.deep(m.run)
-    except FL.Departed:
+        solve.deep(m.run, by=m.by)
+    except (FL.Departed, TimeoutError):
         pass
     except Exception:               # noqa: BLE001
         return None, f, real
@@ -1244,7 +1244,7 @@ def put_toward(search, w, f, real, put, targets):
     except solve.Unsupported:
         return None
     try:
-        solve.deep(m.run)
+        solve.deep(m.run, by=m.by)
     except U.Stop:
         pass
     except Exception as e:          # noqa: BLE001
@@ -1775,6 +1775,7 @@ def _requests(search, t_begin, whole=None):
             n["asked"] += len(could & op)
             for k in ((r[2] or search.flipped(w)) & op) - could:
                 mute[k] = mute.get(k, 0) + 1
+                search.tell(k, "q_none")
             n["answers"] += len(out_a)
             at, spans = dg.get("asked_at") or (), list(ma.req_at)
             where = {}                  # (request, record, from) -> its bytes

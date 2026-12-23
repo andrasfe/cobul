@@ -1410,7 +1410,7 @@ def relight(search, w, f, real, at, until=None):
     except solve.Unsupported:
         return None
     try:
-        solve.deep(m.run)
+        solve.deep(m.run, by=m.by)
     except Stop:
         pass
     except Exception as e:          # noqa: BLE001
@@ -1519,7 +1519,7 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
         except solve.Unsupported:
             return None
         try:
-            solve.deep(m.run)
+            solve.deep(m.run, by=m.by)
         except Stop:
             pass
         except Exception as e:      # noqa: BLE001

@@ -122,6 +122,7 @@ class Routes:
         self.first = collections.defaultdict(list)      # place -> labels
         for lab, n in g.label.items():
             self.first[n].append(lab)
+        self.givers = None          # see comes_from()
         self.busy = None            # storage -> what is written of it
         self.writes = {n: [y for x in xs for y in self.written(*x)]
                        for n, xs in g.item.items()}
@@ -390,6 +391,51 @@ class Routes:
         k = s[2] - at           # (what is beyond it is filled with spaces)
         vs = frozenset(v[:k] for v in t[1] if not v[k:].strip(" "))
         return (s[0], at, s[2], None), (t[0], vs)
+
+    def comes_from(self, d):
+        """Where what a decision tests may come from, in words: what
+        gives it a value anywhere in the program, and what gives those
+        items theirs"""
+        if self.givers is None:
+            self.givers = collections.defaultdict(list)
+            for n, xs in self.g.item.items():
+                for kind, x in xs:
+                    for r, what in self.written(kind, x):
+                        how = ("a file" if kind == "file" else
+                               "constants" if what and what[0] == "=" else
+                               "" if what else
+                               "a computation" if x.get("op") == "arith"
+                               else "a table or a part of an item"
+                               if x.get("op") == "move" else
+                               "a called program or another statement"
+                               ) if isinstance(x, dict) else "a search"
+                        self.givers[r[0]].append((r, how, what))
+        todo, seen, out = [], set(), set()
+
+        def items(o):
+            if isinstance(o, list):
+                for y in o:
+                    items(y)
+            elif isinstance(o, dict):
+                if "f" in o:
+                    r = self.of(o)[0]
+                    if r is not None and r[:3] not in seen:
+                        seen.add(r[:3])
+                        todo.append(r)
+                for y in o.values():
+                    items(y)
+        items(self.g.cond.get(d))
+        while todo and len(seen) < 400:
+            q = todo.pop()
+            for r, how, what in self.givers[q[0]]:
+                if r[1] < q[2] and q[1] < r[2]:
+                    if how:
+                        out.add(how)
+                    else:
+                        items(what[1])
+            if self.f[q[0]].get("storage") == "LINKAGE":
+                out.add("the caller of the program")
+        return sorted(out)
 
     # ---- the way there
     def route(self, d, need, gone, vain=None):

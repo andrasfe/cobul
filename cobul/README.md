@@ -2056,13 +2056,59 @@ outcomes without it, 58 with it.
 
 What is asked first goes by what waits behind it: a decision that has to
 go one way before two hundred open outcomes can be come to is worth two
-hundred, in every one of these searches. A decision that tests what a
-caller says (a constant it moves before the PERFORM) cannot be turned by
-an input there; its weight goes to the ways that lead to the callers that
-say something else.
+hundred, in every one of these searches. A decision may also wait for
+something the program sets elsewhere: a flag, or a constant a caller moves
+before the PERFORM. No input turns it there. `routes.py` finds what has
+to happen first, as a shortest path in a graph: a node is a place of the
+program and what one item has to hold there, and the edges go backward,
+through a MOVE to the item it copies, through a PERFORM from its end to
+its start and out only to where it was come to from. Every way on the
+path that no run has gone costs one. The first of those is what is asked
+for now, and what waits at the end of the path counts for it. In
+`programs/ERRANDS.cbl` a word is handed on through three items and said
+under the last of four flags, each set under the one before it: the route
+from the test for the word leads through five ways to the one test that
+reads input. A route is a hint and no claim: the solver still has to find
+the input, and the run decides.
 
 One question has a limited time, putting it to the solver included; it
 gets more when its place is asked from again.
+
+### Where a search stalls (`stalls.py`)
+
+Every round of `follow` and `units` ends with two files in its `--out`:
+
+- `stalls.txt`: how many open outcomes wait behind which gate (the way
+  that has to be gone first, found along the routes above), how far they
+  are from it, what kind of test the gate is, where what it tests comes
+  from (a file, constants, a computation, a called program), what each
+  search tried there and how that ended. Counts and kinds only. No name,
+  line, value or statement of the program is in it; gates are `G1`, `G2`.
+- `stalls.jsonl`: the same with decisions and lines, to look a gate up in
+  the source.
+
+`python3 cobul/stalls.py ROUND1 ROUND2 ...` adds up the rounds of one loop
+(their directories, in their order): what each round covered, and the
+gates that are left with all that was tried at them in any round. A gate
+that stays for rounds with the same end is where the search lacks
+something.
+
+For someone, or an agent, who runs witgen on a program that may not be
+shown and reports to someone who may not see it:
+
+1. After every round, `python3 cobul/stalls.py` with all rounds of the
+   loop so far. Send its output as it is. Do not send `stalls.jsonl`,
+   witnesses, the log or the source.
+2. Asked about a gate (`G3`), look up its line in `stalls.jsonl` of the
+   last round (gates are in the same order there, after the first line).
+   Say in general words what has to be true for the gate to open and what
+   sets that: "a counter that only grows when a second file has a match".
+   No names, values, line numbers or statements.
+3. Where a snippet is asked for, write a small program of your own that
+   has the same obstacle with other names and values, check that witgen
+   stalls on it too, and send that.
+4. Do not change options, sources or witnesses between the rounds of a
+   loop, and say which commit ran.
 
 ### Programs it was not made on (`sweep.py`)
 

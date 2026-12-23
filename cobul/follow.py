@@ -1495,6 +1495,7 @@ class Search:
         self.first = {}             # open outcome -> (cost, the way to go
         #                             first or None, times that had failed)
         self.led = 0, 0             # outcomes with such a way, and the ways
+        self.gains = []             # [(seconds, outcomes asked for left)]
         self.static = None          # direct.py's Static
         # runs followed past their records (unroll.py)
         self.graph = None
@@ -2046,9 +2047,11 @@ class Search:
             return None
         m.by = t0 + max(self.seconds / 20, ONE)
         try:
-            solve.deep(m.run)
+            solve.deep(m.run, by=m.by)
         except Departed:
             pass
+        except TimeoutError:
+            m.unknown["its terms were too many"] = 1
         except Exception as e:      # noqa: BLE001
             g.log(f"follow: w{w.id or 0:04d} not followed to its end: "
                   f"{type(e).__name__}: {e}")
@@ -2173,8 +2176,8 @@ class Search:
                               results, entry, real)
                     m.by = time.time() + max(self.seconds / 100, ONE)
                     try:
-                        solve.deep(m.run)
-                    except Departed:
+                        solve.deep(m.run, by=m.by)
+                    except (Departed, TimeoutError):
                         pass
                     self.asked_at[key] = m.asked_at
                 except Exception as e:   # noqa: BLE001
@@ -2701,6 +2704,8 @@ class Search:
         out = {x: 1 for x in open_ if g.is_goal(x[0])}
         if not out:
             return out
+        if not self.gains or self.gains[-1][1] != len(out):
+            self.gains.append((time.time() - g.t0, len(out)))
         for a, n in self.led_through(open_).items():
             if a in open_:
                 out[a] = out.get(a, 0) + n
@@ -3096,6 +3101,13 @@ class Search:
                f"theirs ended long before they did"
                if self.stats.get("lit") else ""))
         g.waits = self.waits()
+        if self.static is not None and getattr(g, "out", None):
+            import stalls
+            try:
+                stalls.write(self)
+            except Exception as e:      # noqa: BLE001
+                # (a report: what was found is worth more)
+                log(f"follow: no stall report: {type(e).__name__}: {e}")
         for x in g.waits:
             log("follow: " + x.strip())
         log(f"follow: {self.stats['followed']} runs followed "

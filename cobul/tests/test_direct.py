@@ -1117,6 +1117,73 @@ def test_a_word_passed_on_from_hand_to_hand_is_followed_to_its_start(
         'IF WORD-DONE = "NONE"': None}
 
 
+def test_a_count_raised_by_this_or_that_is_followed_in_no_time(tmp_path):
+    """programs/ERRANDS.cbl raises one count by 1, 5, 7 or 9 a slip.  All
+    the values it may have were worked with one by one: the more slips,
+    the more of them, made anew at every slip, and one ADD took longer
+    than there was time (terms.NESTED, terms.UNTIL)."""
+    pytest.importorskip("z3")
+    import time
+    import witgen
+    out, t0 = tmp_path / "out", time.time()
+    witgen.main(["--source", str(own_program("ERRANDS")), "--out", str(out),
+                 "--seconds", "10", "--method", "units", "--solvers", "0"])
+    assert time.time() - t0 < 60
+    summary = json.loads((out / "report.txt.json").read_text())
+    assert summary["outcomes_covered"] == 21
+    log = "".join(p.read_text() for p in out.rglob("*.txt"))
+    assert "its terms were too many" not in log
+
+
+def test_terms_are_not_made_past_their_time():
+    import time
+    import solve
+    import terms as T
+    T.reset()
+
+    def endless():
+        x = T.var(0)
+        while True:
+            x = T.mk("b", "xor", x, 1)
+    t0 = time.time()
+    with pytest.raises(TimeoutError):
+        solve.deep(endless, by=t0 + 0.5)
+    assert time.time() - t0 < 10 and T.UNTIL[0] is None
+    T.reset()
+
+
+def test_a_stall_report_says_nothing_of_the_program(tmp_path):
+    """stalls.txt: what outcomes wait for and what was tried, with no
+    word of the program in it; stalls.jsonl has the lines.  Rounds are
+    added up."""
+    pytest.importorskip("z3")
+    import stalls
+    import witgen
+    out = tmp_path / "out"
+    source = own_program("ERRANDS")
+    witgen.main(["--source", str(source), "--out", str(out), "--seconds",
+                 "10", "--method", "units", "--solvers", "0"])
+    said = (out / "stalls.txt").read_text()
+    total, *rows = map(json.loads, open(out / "stalls.jsonl"))
+    assert total["open"] == sum(r["behind"] + r["itself"] for r in rows) \
+        + total["nothing"]
+    never = [r for r in rows if r["no_route"]]
+    lines = source.read_text().splitlines()
+    assert [lines[r["line"] - 1].strip() for r in never] == [
+        'IF WORD-DONE = "NONE"']
+    assert "NO ROUTE" in said and "constants" in said
+    words = {w for line in lines[13:] if line[6:7] != "*"
+             for w in re.findall(r"[A-Z][A-Z0-9]*-[A-Z0-9-]+|4711|\"\w{3,}\"",
+                                 line)}
+    assert len(words) > 20
+    assert not [w for w in words if w.strip('"') in said]
+    assert not re.search(r"\bline \d|decision \d", said)
+    rows2, head = stalls.added([out, out])
+    assert len(head) == 2 and rows2[0]["rounds"] == 2
+    a, b = rows[0]["tries"], rows2[0]["tries"]
+    assert all(b[k] == 2 * n for k, n in a.items() if isinstance(n, int))
+
+
 def test_a_program_that_sees_its_input_end_is_given_more(tmp_path_factory):
     """programs/LENDSTAL.cbl tests itself whether the cards are at their
     end: given a card there, a request does not return what it returned
