@@ -222,12 +222,14 @@ def spent(total):
 
 
 def unended(total):
-    """What is open although runs took it: no witness, for none of these
-    runs came to an end"""
-    n = total.get("unended")
-    return [f"  {n} of the open ones are taken, but only by runs that did "
-            f"not end (they go round for ever, or were stopped for their "
-            f"length)"] * bool(n)
+    """How many runs did not come to an end, and what is open although
+    such runs took it"""
+    n, cut = total.get("unended"), total.get("cut") or {}
+    return [f"  of {total['made']} runs {sum(cut.values())} did not end: " +
+            ", ".join(f"{k} given up {why}" for why, k in sorted(
+                cut.items(), key=lambda x: -x[1])) +
+            " (--run-seconds, --max-events)"] * bool(cut) + [
+        f"  {n} of the open ones are taken, but only by such runs"] * bool(n)
 
 
 def write(s):
@@ -239,6 +241,7 @@ def write(s):
     on = sum(1 for x in s.open() if g.is_goal(x[0]) and x in g.unended)
     total = {"covered": had, "open": left, "nothing": nothing,
              "spent": getattr(s, "spent", {}), "unended": on,
+             "made": g.made, "cut": g.cut,
              "seconds": round(time.time() - g.t0), "last": round(last[0]),
              "gains": [[round(t), n] for t, n in s.gains[-200:]]}
     head = [f"asked for: {had} covered, {left} open"

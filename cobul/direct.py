@@ -3207,9 +3207,8 @@ class Direct:
         g, w = self.g, node.wit
         events = None
         if w.id is not None:
-            trace = g.logs / f"w{w.id:04d}.trace.jsonl"
             try:
-                events = [json.loads(x) for x in trace.read_text().splitlines()]
+                events = g.trace_of(w)
             except OSError:
                 events = None
         if events is None:
@@ -3227,9 +3226,8 @@ class Direct:
     def node_of(self, w):
         """A witness as a node: its decisions from its trace."""
         g = self.g
-        trace = g.logs / f"w{w.id:04d}.trace.jsonl"
         try:
-            events = [json.loads(x) for x in trace.read_text().splitlines()]
+            events = g.trace_of(w)
         except OSError:
             events = []
         return self.as_node(w, events)
@@ -5666,7 +5664,8 @@ class Direct:
         written to blocked.jsonl, for whoever improves the search."""
         g, st = self.g, self.static
         kinds, rows, at_one, seen = {}, [], {}, {}
-        until = time.time() + 60        # (it is a summary: not for long)
+        # (it is a summary: not for long)
+        until = time.time() + min(60.0, 0.03 * self.seconds)
         for target in self.open_targets():
             best = None
             level, some = self.near(target, 1)

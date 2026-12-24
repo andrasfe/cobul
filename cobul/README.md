@@ -951,7 +951,8 @@ It rests on three things the fork provides beyond the spec:
   nothing else has those bytes.
 - **`collect`** in `stops`: event types that are kept and delivered with the
   next stop (`"collected": [...]`) instead of being stops, so one `finish`
-  returns every decision of the paragraph. At most 20,000 are kept;
+  returns every decision of the paragraph. At most 200,000 are kept in a run
+  without `max_events`, as many as those in a run with it;
   `collected_dropped` counts the rest.
 
 ## End-to-end witnesses (`witgen.py`)
@@ -971,7 +972,7 @@ found/paragraph_only.jsonl     outcomes reached only inside a paragraph (below)
 found/not_reached.jsonl        outcomes not reached at all
 found/build/                   the compiled program and its field table
 found/logs/witgen.log          what was printed
-found/logs/w0000.trace.jsonl   the events of each witness's real run
+found/logs/w0000.trace.jsonl   the events of each witness's real run (.gz: a long one)
 found/logs/w0000.stdout        what the program displayed in it, if anything
 ```
 

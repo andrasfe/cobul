@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import functools
 import gc
+import gzip
 import json
 import os
 import random
@@ -87,6 +88,9 @@ AGAIN = (1, 4, 24, 70)       # more rounds of a loop, see more_rounds
 MORE_TRIALS = 5              # the trials an arrival gets are raised by this,
 MOST_TRIALS = 25             # ... up to this many times the number asked for
 VALUES = 24                  # compared values kept per operand of a decision
+EVENTS = 200000              # a run of more events is given up ...
+MOST_EVENTS = 1000000        # ... if the first run is no longer than that
+PACK = 1 << 20               # bytes of a trace that is kept as it is
 ARGS = 256                   # longest argument value a run reports
 SOLVE_SECONDS = (30, 120, 300)  # time for a question, and when asked again
 
@@ -186,6 +190,14 @@ def collect_seldom(share=0.05):
             gc.set_threshold(max(young, 20000), some, all_)
     gc.callbacks.append(turned)
     return turned
+
+
+def packed(path):
+    """The trace of a long run takes some ten megabytes, those of a round
+    several gigabytes: they are kept in a tenth of that"""
+    if path.stat().st_size > PACK:
+        Path(f"{path}.gz").write_bytes(gzip.compress(path.read_bytes(), 1))
+        path.unlink()
 
 
 class Run:
@@ -514,7 +526,8 @@ class Gen:
         self.buffer, self.bufsize = buffer, bufsize
         self.buflen = buflen
         self.entry_scalars = list(entry_scalars)
-        self.budget, self.timeout, self.max_events = budget, timeout, max_events
+        self.budget, self.timeout = budget, timeout
+        self.max_events = max_events or EVENTS      # (None: how_long())
         self.jobs_per_para = jobs_per_para
         self.budget0, self.jobs0 = budget, jobs_per_para
         self.deadline = None
@@ -564,6 +577,7 @@ class Gen:
         self.unreachable = None     # outcomes reach.py shows no input takes
         self.said = None            # ... for the next round: kept.said()
         self.unended = set()        # ... taken by runs that did not end
+        self.made, self.cut = 0, {}     # runs; those without an end: why
         self.t0 = time.time()
 
     # ---------------------------------------------------------- set-up
@@ -591,6 +605,8 @@ class Gen:
         self.scratch = None
         if light:
             return
+        if self.args["max_events"] is None:
+            self.how_long()
         if self.threads > 1:
             self.procs = _processes(self.threads, _worker_init, (self.args,))
             with hidden():          # start them all now
@@ -607,6 +623,29 @@ class Gen:
             self.scratch, _ = self.play(Witness(), until=(ENTRY, (0, 0)))
         if self.solvers:
             self.open_solver()
+
+    def how_long(self):
+        """--max-events, where it is not given: a program whose first run
+        takes more than most is given room for that run twice over.  (The
+        run is made without its events, so that one that goes round for
+        ever is known at little cost: such a program has the usual.)"""
+        self.max_events, wait = MOST_EVENTS, self.timeout
+        self.timeout = 4 * wait
+        t0 = time.time()
+        _, r = self.play(Witness(), collect=[])
+        took, n = time.time() - t0, (r.end or {}).get("seq", 0)
+        self.max_events, self.timeout = EVENTS, wait
+        if n > EVENTS // 2 or r.end is not None and took > wait / 4:
+            self.max_events = max(2 * n, EVENTS)
+            # (its events are sent and read as well)
+            self.timeout = max(wait * self.max_events / EVENTS, 8 * took)
+            self.log(f"the first run takes {n} events and {took:.1f} s: runs "
+                     f"are given up after {self.max_events} or "
+                     f"{self.timeout:.0f} s")
+        elif r.end is None:
+            self.log(f"the run with nothing set does not end: "
+                     f"{r.error or 'more than %d events' % MOST_EVENTS}")
+        self.args.update(max_events=self.max_events, timeout=self.timeout)
 
     def file_list(self):
         """The program's files: name -> {"records": [field numbers],
@@ -756,9 +795,18 @@ class Gen:
             f.write(line + "\n")
 
     def log_files(self, name):
-        """The logs of one witness's real run."""
+        """The logs of one witness's real run (its trace is in one of
+        two files, see packed())."""
         return (self.logs / f"{name}.trace.jsonl",
-                self.logs / f"{name}.stdout")
+                self.logs / f"{name}.stdout",
+                self.logs / f"{name}.trace.jsonl.gz")
+
+    def trace_of(self, w):
+        """The events of a witness's real run"""
+        plain, _, small = self.log_files(f"w{w.id:04d}")
+        text = plain.read_text() if plain.exists() else \
+            gzip.decompress(small.read_bytes()).decode()
+        return [json.loads(x) for x in text.splitlines()]
 
     # ------------------------------------------------------------ plays
 
@@ -942,11 +990,13 @@ class Gen:
                         "arg_fields": self.items_of(e), "result": result})
         return out
 
-    def play(self, wit, until=None, closed=None, most=None):
+    def play(self, wit, until=None, closed=None, most=None,
+             collect=COLLECT):
         """Run a witness in a copy.  With until=(paragraph, site) the
         copy is returned stopped at that arrival (site: see arrivals);
         otherwise it runs to the end and None is returned with what
-        happened.  most: the events it may make, when fewer than usual.
+        happened.  most: the events it may make, when fewer than usual;
+        collect: those it tells of.
 
         The copy is told everything in the message that starts it: what
         to collect, the entry values, the results of the calls it will
@@ -971,7 +1021,7 @@ class Gen:
                 return None, run
             run.at = self.root.hello.get("event")
             return c, run
-        stops = {"cmd": "stops", "events": [], "collect": COLLECT,
+        stops = {"cmd": "stops", "events": [], "collect": collect,
                  "args": ARGS,
                  "quiet": {self.program: sorted(
                      self.closed() if closed is None else closed)}}
@@ -1297,6 +1347,7 @@ class Gen:
         got = self.seen(run.events, self.closed() if closed is None
                         else closed, bool(self.watch))
         return {"end": run.end is not None, "cov": got["cov"],
+                **({} if run.end is not None else {"cut": run.error}),
                 **({"steps": got["steps"]} if self.watch else {}),
                 "ctx": got["ctx"], "vals": got["vals"],
                 "externals": run.externals, "asked_at": got["asked"],
@@ -1334,6 +1385,13 @@ class Gen:
         for dg in out:
             if not dg["end"]:
                 self.unended |= dg["cov"]
+                # (a run that is stopped at its limit says nothing)
+                why = dg.get("cut") or (
+                    "for its events" if most is None or
+                    most >= self.max_events else "as a short try")
+                why = "for its time" if why == "timeout" else why
+                self.cut[why] = self.cut.get(why, 0) + 1
+        self.made += len(out)
         if self.told is not None:
             self.told(wits, out)
         return out
@@ -1509,7 +1567,7 @@ class Gen:
         real_run() needs to make it"""
         self.stats["real_runs"] += 1
         tape = self.out / f"{name}.tape.jsonl"
-        trace, shown = self.log_files(name)
+        trace, shown, _ = self.log_files(name)
         tape.write_text(self.tape_lines(wit))
         env = dict(self.env)
         env.update({"COBUL_TAPE": str(tape),
@@ -1525,10 +1583,14 @@ class Gen:
         p = subprocess.run(argv, cwd=cwd, env=env,
                            capture_output=True, timeout=60)
         with still():
+            # (seen() has no use for the ends of PERFORMs, which are a
+            # third of what a long run tells)
             events = json.loads("[" + ",".join(
-                Path(trace).read_text().splitlines()) + "]")
+                x for x in Path(trace).read_text().splitlines()
+                if '"kind":"return"' not in x) + "]")
             got = self.seen(events, set(closed), how=False)
             del events
+        packed(Path(trace))
         # kept with the witness: what the run did and, when it displayed
         # anything, what
         shown = Path(shown)
@@ -3307,10 +3369,11 @@ def main(argv=None) -> int:
                     "beside the search (solve.py; needs the Python module "
                     "z3-solver); 0: none (default: half of --threads, "
                     "and no more than one for every 6 GB of memory)")
-    ap.add_argument("--max-events", type=int, default=200000, metavar="N",
+    ap.add_argument("--max-events", type=int, default=None, metavar="N",
                     help="a run that reports more events than this is given "
-                    "up (default 200000); a program that goes through long "
-                    "chains of tests for every record may need more")
+                    f"up (default {EVENTS}, or twice what the first run "
+                    f"takes); a program that goes through long chains of "
+                    f"tests for every record may need more")
     ap.add_argument("--run-seconds", type=float, default=5.0, metavar="S",
                     help="a run that takes longer than this is given up "
                     "(default 5)")

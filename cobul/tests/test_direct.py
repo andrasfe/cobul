@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import time
+import types
 
 import pytest
 
@@ -1973,3 +1974,29 @@ def test_what_was_shown_impossible_is_not_worked_out_again(tmp_path):
     assert said == [([[1, True]], False, False), ([[1, True]], True, False),
                     ([[1, False]], False, False),
                     ([[0, True]], False, True)]
+
+
+def test_a_run_of_many_events(tmp_path):
+    """A program whose first run takes more events than most is given the
+    room for it, unless --max-events says how many; that is what limits
+    a run, not a number of the runtime's.  The trace of a long run is
+    packed, and read again."""
+    pytest.importorskip("z3")
+    common = ["--source", str(own_program("LONGRUN")), "--method", "units",
+              "--solvers", "0", "--threads", "1", "--seconds", "15"]
+    out = tmp_path / "short"
+    witgen.main([*common, "--out", str(out), "--max-events", "200000"])
+    assert "does not end (too many events)" in log_of(out)
+    out = tmp_path / "long"
+    witgen.main([*common, "--out", str(out)])
+    assert re.search(r"the first run takes 24\d{4} events", log_of(out))
+    assert json.loads((out / "report.txt.json").read_text())[
+        "outcomes_covered"] == 4
+    logs = sorted(x.name for x in (out / "logs").glob("w*.trace.*"))
+    assert logs == [f"{w['tape'].split('.')[0]}.trace.jsonl.gz"
+                    for w in witnesses(out)]
+    g = object.__new__(witgen.Gen)
+    g.logs = out / "logs"
+    rows = g.trace_of(types.SimpleNamespace(id=0))
+    assert rows[0]["ev"] == "prog_enter" and rows[-1]["ev"] == "prog_exit"
+    assert sum(x["ev"] == "decision" for x in rows) == 80001

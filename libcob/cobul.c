@@ -4147,7 +4147,9 @@ ev_emit (struct sb *b, const unsigned int type, const int kind,
 		g.ls_depth = depth;
 		do_stop (b, PEND_NONE);
 	} else if (g.fd >= 0 && (g.collect_mask & type)) {
-		if (g.ncollected >= COBUL_MAX_COLLECTED) {
+		/* (a run with a limit of its own makes no more than that:
+		   this one is for a run that has none) */
+		if (g.ncollected >= COBUL_MAX_COLLECTED && !g.max_events) {
 			g.collect_dropped++;
 		} else {
 			if (g.ncollected++) {
