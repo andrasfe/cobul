@@ -1134,6 +1134,7 @@ class Asker:
         self.prefix = [(d if w else T.inv(d)) for d, w, _, _ in m.pc]
         self._dead = (None, None)
         self._convs = {}            # the bytes that may change -> Reduced
+        self._ties = {}             # see tied()
         self.digits = True          # numbers hold digits (Follow.numerals)
         self.softened = False       # ... and a question said so
 
@@ -1194,7 +1195,22 @@ class Asker:
 
     def own(self, goal):
         """(all the input bytes a goal reads)"""
-        return set(self.m.inputs_of(goal))
+        return self.tied(set(self.m.inputs_of(goal)))
+
+    def tied(self, free):
+        """These bytes, and the others that what they can be is said of
+        together: INVALID KEY reads the first byte of a status, and a
+        READ that gave 00 can give 23 but not 20."""
+        lim, more = self.m.lim, set()
+        for i in free or ():
+            x = lim.get(i)
+            if x is not None:
+                got = self._ties.get(id(x))
+                if got is None:
+                    got = self._ties[id(x)] = {
+                        n.a[0] for n in T.cone([x]) if n.op == "var"}
+                more |= got
+        return free if more <= set(free or ()) else set(free) | more
 
     def only(self, goal, free):
         """Does the goal read no input byte but those of `free`?"""
@@ -1302,7 +1318,7 @@ class Asker:
         """(sat or not, {input byte: value})"""
         m, z3 = self.m, self.z3
         t0 = time.time()
-        live = m.live(goal)
+        live = self.tied(m.live(goal))
         # (all it reads is gone through only where the bytes its value
         # comes from are not enough: a term may read the whole run)
         own = live if live and self.only(goal, live) else None
@@ -1344,7 +1360,7 @@ class Asker:
     def exact_(self, k, goal):
         m, z3 = self.m, self.z3
         z, prefix = self.z, self.prefix
-        live = m.live(goal)
+        live = self.tied(m.live(goal))
         own = live if live and self.only(goal, live) else None
         if live and own is not live:
             idx, lims, pins = self.around(k, own, live)

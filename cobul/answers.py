@@ -1707,7 +1707,7 @@ def _requests(search, t_begin, whole=None):
                 lit_[w3.key()] = dg3
                 first.append((w3, w3.key(), None))
 
-    def through(w, f, ma, plan, at_, where, until, chain=None):
+    def through(w, f, ma, plan, at_, where, until, chain=None, own=None):
         """The answers of a followed run made tapes by realize(): each
         request an answer names is to return what makes the decision go
         the way that is open.  Where it names one request, what is
@@ -1720,7 +1720,14 @@ def _requests(search, t_begin, whole=None):
         Every tape is run for real, up to SOLVED of one answer.  An
         answer that has no tape so, of requests after the end of the
         run's input, is given to the chain (Chain): the requests from
-        the end of the input up to it are given records first."""
+        the end of the input up to it are given records first.
+
+        own: the bytes of an answer that no request gave: what a file
+        statement of the program's own code returned, for one (a READ
+        with INVALID KEY in a program that asks routines for the rest).
+        They are changed in the tape itself; the requests the answer
+        names, if any, are asked for on that tape."""
+        own = own or {}
         base = [{a: v for a, v in r.items() if a != "_cmd"}
                 for r in f.results]
         aka = FL.Asker(ma, z3, 1.0)
@@ -1729,8 +1736,7 @@ def _requests(search, t_begin, whole=None):
             "gate_loops", "gate_liked_out", "gate_solver_time",
             "chain_out_of_time")}
 
-        def several(asks):
-            res = base
+        def several(asks, res):
             for k in sorted(asks, reverse=True):
                 res = next(realize(search, ma, f, res, k, asks[k][0], until,
                                    note, asks[k][1]), None)
@@ -1755,7 +1761,7 @@ def _requests(search, t_begin, whole=None):
             """(a request after the end of the run's input: the chain
             first, its routine may hold that there is no more)"""
             return chain is not None and chain.first is not None \
-                and min(ks) >= chain.first
+                and min(ks, default=-1) >= chain.first
 
         def put_in(asks, each, took):
             """The run's tape with what is wanted of each request, one
@@ -1837,7 +1843,13 @@ def _requests(search, t_begin, whole=None):
             tries[d, way] = tries.get((d, way), 0) + 0.5
             n["parts"] += len(parts)
             ks = sorted({x[0] for x in parts}, reverse=True)
-            if len(ks) == 1:
+            mine = own.get((d, way))
+            if mine:
+                w2 = FL.child_of(p, ma, f, mine)
+                asks = asked_of(parts, ks)
+                tapes = several(asks, w2.results) if ks \
+                    else iter([w2.results])
+            elif len(ks) == 1:
                 kpc, goal = goal_of((d, way))
                 asks = {ks[0]: ([goal], [aka.prefix[i] for i in aka.before(
                     kpc, bytes_of(ks[0]))])}
@@ -1845,9 +1857,9 @@ def _requests(search, t_begin, whole=None):
                                 until, note, asks[ks[0]][1])
             else:
                 asks = asked_of(parts, ks)
-                tapes = several(asks)
-            note("gate")
-            dark = is_dark(ks)
+                tapes = several(asks, base)
+            note("gate" if ks else "of_own")
+            dark = is_dark(ks) and not mine
             for ran in range(SOLVED):
                 t0 = time.time()
                 res = None
@@ -1875,9 +1887,11 @@ def _requests(search, t_begin, whole=None):
                 hit = (d, way) in set(map(tuple, dg2.get("trail", ())))
                 n["took"] += hit
                 keep(w2, dg2, f"decision {d} (line {search.line.get(d)}) made "
-                     f"to go {'true' if way else 'false'} by what "
-                     f"{len(ks)} requests give (the routine of each gone "
-                     f"through by itself), from the run of w{w.id or 0:04d}")
+                     f"to go {'true' if way else 'false'} by what " + (
+                         f"{len(ks)} requests give (the routine of each "
+                         f"gone through by itself)" if ks else
+                         "a statement of its own gives") +
+                     f", from the run of w{w.id or 0:04d}")
                 if hit or (d, way) in g.covered:
                     break
         # (the ways most wait behind first; of those that count alone the
@@ -1898,9 +1912,10 @@ def _requests(search, t_begin, whole=None):
             kind = is_dark({q[0] for q in parts})
             pack, vals = [], {}
             for y, ps in rows[i:] if x not in asked and size[kind] > 1 \
-                    else ():
+                    and x not in own else ():
                 of = {q[0] for q in ps}
-                if y in g.covered or y in asked or is_dark(of) != kind \
+                if y in g.covered or y in asked or y in own \
+                        or is_dark(of) != kind \
                         or kind and chain.dead is not None \
                         and max(of) > chain.dead:
                     continue
@@ -2011,19 +2026,21 @@ def _requests(search, t_begin, whole=None):
             for i, q in enumerate(ma.what):
                 if q[0] and isinstance(q[0], tuple) and q[0][0] == "ans":
                     where.setdefault((q[0][1], *q[1]), []).append(i)
-            plan, at_ = {}, {}
+            plan, at_, own = {}, {}, {}
             for ti, d, way, new in out_a:
                 if tries.get((d, way), 0) >= TRIES:
                     continue
-                if any(not (isinstance(ma.what[i][0], tuple)
-                            and ma.what[i][0][0] == "ans") for i in new):
-                    # (bytes of the tape itself, read by the program's
-                    # own code: follow.py's turn asks about those)
+                # (bytes of the tape itself, read by the program's own code)
+                mine = {i: v for i, v in new.items()
+                        if not (isinstance(ma.what[i][0], tuple)
+                                and ma.what[i][0][0] == "ans")}
+                if mine:
                     n["answers_of_bytes"] = n.get("answers_of_bytes", 0) + 1
-                    continue
+                    if not GATE:
+                        continue
                 keys = sorted({(ma.what[i][0][1], *ma.what[i][1])
-                               for i in new}, reverse=True)
-                if not keys:
+                               for i in new if i not in mine}, reverse=True)
+                if not keys and not mine:
                     # (an answer that changes nothing no request gave:
                     # the model has the decision another way than the
                     # run; nothing to make a tape of)
@@ -2049,6 +2066,8 @@ def _requests(search, t_begin, whole=None):
                     continue
                 if len(keys) > PARTS:
                     continue
+                if mine:
+                    own[d, way] = mine
                 plan[d, way] = [(k, base, lo, [new.get(i, ma.conc[i])
                                                for i in where[k, base, lo]])
                                 for k, base, lo in keys]
@@ -2061,7 +2080,7 @@ def _requests(search, t_begin, whole=None):
             if GATE:
                 # (nothing is followed again: the routine of a request
                 # is gone through from what the run had when it began)
-                through(w, f, ma, plan, at_, where, until, chain)
+                through(w, f, ma, plan, at_, where, until, chain, own)
                 lights(w, dg, f, ma, real, chain, until, lit)
                 log(f"requests: w{w.id or 0:04d} followed: {count()} counted "
                     f"outcomes at {time.time() - t_begin:.1f} s; {len(pend)} "

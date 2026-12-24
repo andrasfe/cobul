@@ -1053,6 +1053,31 @@ def test_answers_that_are_not_in_each_others_way_are_one_run(
     assert re.search(r"[5-8] open outcomes at once", log_of(out))
 
 
+@pytest.mark.parametrize("method, seed", [
+    ("requests", 1), ("requests", 2), ("follow", 1), ("units", 1)])
+def test_a_status_is_one_the_statement_can_give(tmp_path_factory, method,
+                                                seed):
+    """programs/TWOWAY.cbl reads its files by key where a switch is off,
+    and asks a routine where it is on.  All the work is behind INVALID
+    KEY, which reads the first byte of the status only: after a READ that
+    worked (00) the second has to change with it (23, there is no 20).
+    What a statement of the counted code itself gives is changed by the
+    search that asks about requests as well."""
+    pytest.importorskip("z3")
+    out, rep = search(tmp_path_factory, "twoway", own_program("TWOWAY"),
+                      method=method, seconds=40,
+                      more=("--seed", str(seed), "--skip-paragraphs",
+                            "^(START-SLIPS|NEXT-SLIP|READ-SLIP)$"))
+    assert rep["goal_outcomes_covered"] == rep["goal_outcomes_possible"] == 28
+    assert rep["stats"]["real_mismatch"] == 0
+    for w in witnesses(out):
+        for r in w["results"]:
+            if " READ" in r.get("_cmd", "") and r.get("status", "")[:1] == "2":
+                assert r["status"] in ("21", "23"), r
+    if method == "requests":
+        assert "by what a statement of its own gives" in log_of(out)
+
+
 def test_requests_without_uncounted_code_is_the_follow_search(
         tmp_path_factory):
     """--method requests where all code is counted: there is no

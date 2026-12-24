@@ -489,6 +489,10 @@ class Tables:
         mine = sorted(m.inputs_of(goal))
         lims = list({id(c): c for c in map(m.lim.get, mine)
                      if c is not None and type(c) is T.N}.values())
+        # (with the bytes that it is said of together: the two of a file
+        # status, see follow.Asker.tied())
+        mine = sorted({*mine, *(n.a[0] for c in lims for n in T.cone([c])
+                                if n.op == "var")})
         digits = {}
         for n in T.cone([goal]):
             x = n.a[0] if n.op in ("digit", "within") else None
