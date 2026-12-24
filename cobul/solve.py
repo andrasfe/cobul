@@ -2829,7 +2829,7 @@ def bytes_of(program, f, v):
         t = str(v).strip()
         sign, t = (b"-" if t[:1] == "-" else b"+"), t.lstrip("+-")
         whole, _, part = t.partition(".")
-        if (whole + part).isdigit():
+        if (whole + part).isdecimal():
             c = calc(program.truncate)
             return c.move((sign + (whole + part).encode(),
                            (DISPLAY, len(whole + part), len(part),

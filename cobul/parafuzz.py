@@ -113,7 +113,7 @@ class Table:
         return name
 
     def field(self, name: str):
-        if name[:1] == "#" and name[1:].isdigit():
+        if name[:1] == "#" and name[1:].isdecimal():
             return self.fields[int(name[1:])]
         found = self.by_name.get(name.partition("(")[0].upper(), [])
         return found[0] if found else None
@@ -194,7 +194,7 @@ def text_values(other: str, op: str) -> list[str]:
     out = [other, "X" if other.strip() != "X" else "Y"]
     if op in ORDERED:
         body = other.rstrip(" \x00")
-        if body.isdigit():
+        if body.isdecimal():
             for v in (int(body) + 1, int(body) - 1):
                 if v >= 0 and len(str(v)) <= len(body):
                     out.append(str(v).zfill(len(body)))
@@ -539,7 +539,7 @@ class Explorer:
             if p.get(side + "_field") == name or before.get(place) == v:
                 continue
             got = None
-            if f["type"] == "numeric" or x.strip().isdigit():
+            if f["type"] == "numeric" or x.strip().isdecimal():
                 if same_number(v, x) and (len(x.strip()) > 1 or tracer):
                     # a number shows without its leading zeros
                     n = len(x.strip()) if f["type"] != "numeric" else 0
@@ -585,12 +585,12 @@ class Explorer:
                 f = self.table.field(name)
                 part = n and (frm or n < f["size"])
                 if f["type"] == "numeric" and not part:
-                    if not text.strip().lstrip("-").replace(".", "", 1).isdigit():
+                    if not text.strip().lstrip("-").replace(".", "", 1).isdecimal():
                         return None
                     sets[name] = ("value", text.strip())
                     continue
                 piece = text[at:at + n] if n else text
-                if n and text.strip().isdigit() and not at and len(text.strip()) <= n:
+                if n and text.strip().isdecimal() and not at and len(text.strip()) <= n:
                     piece = text.strip().zfill(n)       # a number, as digits
                 if piece and len(piece) < n:
                     # the whole part: spaces, or the same figurative value

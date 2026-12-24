@@ -210,6 +210,17 @@ def text(rows, head, most=MOST):
     return out
 
 
+def spent(total):
+    """What each search found, the seconds it had, and the errors that
+    stopped it (places in this program, not in the one searched)"""
+    all_ = (total.get("spent") or {}).items()
+    return ["  " + ", ".join(
+        f"{name} {t} s" + (f" (found {n})" if n else "")
+        for name, (n, t, *_) in all_)] * bool(all_) + [
+        f"  {name} was stopped by {x}" for name, (_, _, *errs) in all_
+        for x in errs]
+
+
 def write(s):
     """The two files of a round"""
     g = s.g
@@ -217,12 +228,14 @@ def write(s):
     last = s.gains[-1] if s.gains else (0.0, 0)
     had = sum(1 for d, _ in g.covered if g.is_goal(d))
     total = {"covered": had, "open": left, "nothing": nothing,
+             "spent": getattr(s, "spent", {}),
              "seconds": round(time.time() - g.t0), "last": round(last[0]),
              "gains": [[round(t), n] for t, n in s.gains[-200:]]}
     head = [f"asked for: {had} covered, {left} open"
             + (f", {nothing} of them with nothing above them come to"
                if nothing else ""),
-            f"the last new one after {total['last']} of {total['seconds']} s"]
+            f"the last new one after {total['last']} of {total['seconds']} s",
+            *spent(total)]
     with open(g.out / "stalls.jsonl", "w") as f:
         f.write(json.dumps(total) + "\n")
         for r in rows:
@@ -240,6 +253,7 @@ def added(dirs):
         head.append(f"round {i}: {total['covered']} covered, "
                     f"{total['open']} open, the last new one after "
                     f"{total['last']} of {total['seconds']} s")
+        head += spent(total)
         for r in rows:
             k = r["decision"], r["way"]
             rounds[k] += 1

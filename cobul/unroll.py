@@ -1530,7 +1530,7 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
         st["passes"] += 1
         # (how the pass ended, without its numbers: counted for the log)
         kind = "an answer" if got else "".join(
-            "N" if c.isdigit() else c for c in m.why.split(":")[0])
+            "N" if c.isdecimal() else c for c in m.why.split(":")[0])
         while "NN" in kind:
             kind = kind.replace("NN", "N")
         search.uwhy[kind] = search.uwhy.get(kind, 0) + 1

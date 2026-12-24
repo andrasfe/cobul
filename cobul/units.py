@@ -50,6 +50,7 @@ DEEP = 3                # loops one after the other such a run is led out of
 LEAST = 0.1             # of a turn's time, for each search
 OWES = 1 / 2            # of the turns' time, one may wait for what it owes
 RUNS = 40               # runs whose places are asked from, at one time
+ERRORS = 3              # errors of a search in a round, and it has no more turns
 SAME = 3                # times an outcome's answers did not take it
 
 
@@ -290,7 +291,7 @@ class Tables:
             if self.odd:
                 self.end_it(*self.odd.pop(), until)
                 continue
-            job = self.next(open_)
+            job = self.next(open_, until)
             if job is None:
                 break
             self.ask(*job, open_, until)
@@ -303,18 +304,23 @@ class Tables:
                   default=1)
         return top.bit_length() // 2
 
-    def next(self, open_):
+    def next(self, open_, until=float("inf")):
         """(place, run, arrival): of the places runs came to with an open
         outcome further on in them, the one asked fewest times so far; of
         two alike the one with fewer decisions from there on (the nearest
-        to what is asked for)"""
-        ds = {d for d, _ in open_}
+        to what is asked for).  To see where runs come to has half of the
+        time until then; the runs left are looked at the next time."""
+        ds, now = {d for d, _ in open_}, time.time()
         if self.places_at != (len(self.g.witnesses), len(ds)):
             self.places_at = (len(self.g.witnesses), len(ds))
             self.places = {}
             rows = sorted(self.g.witnesses, key=lambda w: -len(
                 {(d, not v) for d, v in w.cov} & open_.keys()))
             for w in rows[:RUNS]:
+                if self.places and w.key() not in self.comes \
+                        and time.time() > now + (until - now) / 2:
+                    self.places_at = None
+                    continue
                 for r in self.arrivals(w)[0]:
                     if self.inner(r[1]) & ds:
                         self.places.setdefault(r[1], []).append((w, r))
@@ -668,10 +674,15 @@ def in_turns(g, steps, seconds, paid):
             except Exception as e:      # noqa: BLE001
                 import traceback
                 at = traceback.extract_tb(e.__traceback__)[-1]
-                g.log(f"units: {name} is stopped by {type(e).__name__} at "
-                      f"{at.filename.rsplit('/', 1)[-1]}:{at.lineno}; the "
-                      f"others go on")
-                dead.add(i)
+                where = f"{type(e).__name__} at " \
+                        f"{at.filename.rsplit('/', 1)[-1]}:{at.lineno}"
+                errs = g.errors.setdefault(name, [])
+                errs.append(where)
+                g.log(f"units: {name} is stopped by {where}; the others go on")
+                # (what it was at is behind it: the next turn may be at
+                # something else)
+                if len(errs) >= ERRORS:
+                    dead.add(i)
             used, got = time.time() - t0, len(g.covered) - was
             over[i] = max(0.0, used - mine)
             dull[i] = 0 if got else dull[i] + 1
@@ -717,7 +728,11 @@ def run(g, seconds, source=None, context=True):
         s.lengthened = lambda w, dg: s.lit.get(w.key()) or whole(w, dg)
         ask, say = AN._requests(s, time.time(), whole)
         steps.append(("requests", ask))
+    ready = time.time() - g.t0
     total, took, paid = in_turns(g, steps, seconds, paid)
+    s.spent = {"before the search": [0, round(ready)], **{
+        name: [total[i], round(took[i]), *g.errors.get(name, ())]
+        for i, (name, _) in enumerate(steps)}}
     g.deadline = g.t0 + seconds
     d.end()
     s.end()

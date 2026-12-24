@@ -46,7 +46,7 @@ def search(tmp_path_factory, name, source, includes=(), method="direct",
 
 
 def log_of(out):
-    return (out / "logs" / "witgen.log").read_text()
+    return (out / "logs" / "witgen.log").read_text(encoding="utf-8")
 
 
 def witnesses(out):
@@ -1556,6 +1556,77 @@ def test_a_round_leaves_no_search_out(monkeypatch):
     assert [x[0] for x in order[:2]] == ["owes", "finds"]
 
 
+def test_a_search_goes_on_after_an_error(monkeypatch):
+    """units.in_turns(): what a search was at when it failed is behind it;
+    it has turns again, unless it fails time and again.  stalls.txt says
+    where it was."""
+    import types
+    import stalls
+    import units
+    now, turns = [0.0], {"once": 0, "always": 0}
+    monkeypatch.setattr(units, "time",
+                        types.SimpleNamespace(time=lambda: now[0]))
+    g = types.SimpleNamespace(t0=0.0, covered=set(), witnesses=[],
+                              deadline=0, log=print, errors={})
+
+    def step(name):
+        def turn(until):
+            now[0] = until
+            turns[name] += 1
+            if name == "always" or turns[name] == 1:
+                raise ValueError(name)
+            g.covered.add(len(g.covered))
+        return turn
+    units.in_turns(g, [(n, step(n)) for n in turns], 600, {})
+    assert turns["always"] == units.ERRORS == 3 < turns["once"]
+    assert {k: len(v) for k, v in g.errors.items()} == {"once": 1, "always": 3}
+    said = stalls.spent({"spent": {"once": [5, 60, *g.errors["once"]]}})
+    assert said[0] == "  once 60 s (found 5)"
+    assert re.fullmatch(r"  once was stopped by ValueError at test_direct\.py:"
+                        r"\d+", said[1]) and len(said) == 2
+
+
+def test_characters_that_are_digits_and_no_numbers(tmp_path_factory):
+    """programs/METERS.cbl compares with X"B2" (a small 2): what holds it
+    is no number, whatever str.isdigit() says of it."""
+    pytest.importorskip("z3")
+    out, summary = search(tmp_path_factory, "meters", own_program("METERS"),
+                          method="units", seconds=20)
+    assert summary["outcomes_covered"] == summary["outcomes_possible"]
+
+
+def test_known_runs_are_looked_at_in_the_time_there_is(monkeypatch):
+    """Direct.absorb(): runs another search or the round before found are
+    many, and each may take seconds to look at: one at least, the others
+    in the next turns.  No more runs are asked for than end in time."""
+    import types
+    import direct
+    now, looked = [0.0], []
+    monkeypatch.setattr(direct, "time",
+                        types.SimpleNamespace(time=lambda: now[0]))
+    d = object.__new__(direct.Direct)
+    d.g = types.SimpleNamespace(witnesses=list(range(9)), run_cost=0.0,
+                                threads=2)
+    d.expanded, d.rounds, d.partways = 0, set(), set()
+
+    def node_of(w):
+        now[0] += 2.0
+        looked.append(w)
+        return types.SimpleNamespace(trail=[], events=[])
+    d.node_of, d.in_rounds = node_of, lambda trail: set()
+    d.keep = d.expand = d.vary = lambda node: None
+    assert d.absorb(until=5.0) is False and looked == [0, 1, 2]
+    assert d.absorb(until=5.0) is False and looked == [0, 1, 2, 3]
+    assert d.absorb() is True and looked == list(range(9))
+    now[0] = 0.0
+    assert d.in_time(10.0) == direct.BATCH      # (not known yet)
+    d.g.run_cost = 0.001
+    assert d.in_time(10.0) == direct.BATCH
+    d.g.run_cost = 1.0
+    assert d.in_time(10.0) == 10
+    assert d.in_time(0.5) == d.in_time(-5.0) == 2
+
+
 def test_a_stall_report_says_nothing_of_the_program(tmp_path):
     """stalls.txt: what outcomes wait for and what was tried, with no
     word of the program in it; stalls.jsonl has the lines.  Rounds are
@@ -1583,7 +1654,10 @@ def test_a_stall_report_says_nothing_of_the_program(tmp_path):
     assert not [w for w in words if w.strip('"') in said]
     assert not re.search(r"\bline \d|decision \d", said)
     rows2, head = stalls.added([out, out])
-    assert len(head) == 2 and rows2[0]["rounds"] == 2
+    assert [x[:7] for x in head] == ["round 1", "  befor", "round 2",
+                                     "  befor"] and rows2[0]["rounds"] == 2
+    assert re.search(r"before the search \d+ s, direct \d+ s \(found \d+\)",
+                     said)
     a, b = rows[0]["tries"], rows2[0]["tries"]
     assert all(b[k] == 2 * n for k, n in a.items() if isinstance(n, int))
 

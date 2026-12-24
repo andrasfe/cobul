@@ -222,7 +222,7 @@ class Routes:
                 return x
             if k == "c":
                 return 0 if x == "zero" else None
-            return int(x) if x.isdigit() and x.isascii() else None
+            return int(x) if x.isdecimal() else None
         n = r[2] - r[1]
         if k == "s":
             return (x + " " * n)[:n]

@@ -179,7 +179,7 @@ class Steer:
                             continue
                         o, ln = fmap[name]
                         vals = [v]
-                        if v.isdigit() and p.get("op") in ("<", ">", "<=",
+                        if v.isdecimal() and p.get("op") in ("<", ">", "<=",
                                                              ">="):
                             # (a number it is compared with: either side)
                             vals += [str(int(v) + 1).zfill(len(v))[-len(v):],

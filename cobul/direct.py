@@ -100,7 +100,7 @@ def as_number(text):
 def step_text(text, by):
     """The text next to this one: one more or less, as a number when it
     is written with digits only, else by its last character."""
-    if text.isdigit():
+    if text.isdecimal():
         n = int(text) + by
         if n < 0:
             return None
@@ -1971,7 +1971,7 @@ class Direct:
                     # one gets the value these bytes read as
                     text = some.decode("latin-1")
                     if item["type"] == "numeric" or sub.f["type"] == "numeric":
-                        if not text.isdigit():
+                        if not text.isdecimal():
                             continue    # (no number says that)
                         text = str(int(text))
                     some = self.encode(sub.f, text)
@@ -3398,9 +3398,14 @@ class Direct:
                               f"({what[0]} {what[1]!r})"))
         return cands + g.more_rounds(w)
 
-    def absorb(self):
-        g = self.g
+    def absorb(self, until=None):
+        """The witnesses found since are looked at, until a time (one at
+        least; the others the next time).  Is there none left?"""
+        g, first = self.g, True
         while self.expanded < len(g.witnesses):
+            if until is not None and not first and time.time() >= until:
+                return False
+            first = False
             node = self.node_of(g.witnesses[self.expanded])
             self.rounds |= self.in_rounds(node.trail)
             self.partways |= {(e["id"], parts_sig(e)) for e in node.events}
@@ -3408,6 +3413,16 @@ class Direct:
             self.expand(node)
             self.vary(node)
             self.expanded += 1
+        return True
+
+    def in_time(self, until):
+        """How many runs are asked for at a time: BATCH, and where runs
+        take long no more than end by then, one for each worker at least"""
+        g = self.g
+        if not g.run_cost:
+            return BATCH
+        return max(g.threads, min(BATCH, int(
+            (until - time.time()) / g.run_cost)))
 
     def sweep(self, only_new=False, seconds=None):
         """Run what is on the list; with only_new, only the changes
@@ -3418,11 +3433,15 @@ class Direct:
         until = g.deadline if seconds is None \
             else min(g.deadline, time.time() + seconds)
         while time.time() < until:
-            self.absorb()
+            # (to look at a run with many decisions may take as long as to
+            # make it: half of the time is for those there are, and half
+            # for new ones)
+            now = time.time()
+            every = self.absorb(now + (until - now) / 2)
             if not self.open_targets():
                 return False        # every outcome is taken or out of reach
-            batch = []
-            while len(batch) < BATCH:
+            batch, most = [], self.in_time(until)
+            while len(batch) < most:
                 if self.pending:
                     batch.append(self.pending.popleft())
                     continue
@@ -3484,7 +3503,9 @@ class Direct:
                         prio, target, w2, f"{why} with {how}, for decision "
                         f"{e['id']} at line {e['at']['line']}"))
             if not batch:
-                return False
+                if every:
+                    return False
+                continue
             self.stats["runs"] += len(batch)
             digests = self.plays([w2 for _, _, w2, _ in batch])
             for (_, _, w2, why), dg in zip(batch, digests):
@@ -3493,7 +3514,8 @@ class Direct:
                     if g.consider(w2, dg, why, how="direct") is not None:
                         self.stats["kept"] += 1
                 self.step_stone(w2, dg)
-        return bool(self.pending) or bool(self.heap) and self.heap[0][0] == 0
+        return bool(self.pending) or self.expanded < len(g.witnesses) \
+            or bool(self.heap) and self.heap[0][0] == 0
 
     def remember(self, w, dg):
         self.shown[w.key()] = got = (
@@ -3800,7 +3822,7 @@ class Direct:
         f = src.f
         raw = self.bytes_of(w, src)
         text = raw.decode("latin-1").replace("\0", "0").strip() or "0"
-        if not text.isdigit():
+        if not text.isdecimal():
             return None
         scale = max(int(f.get("scale") or 0), 0)
         return int(text) / (10 ** scale) if scale else int(text)
@@ -5633,7 +5655,7 @@ class Direct:
                       self.left, "effort", self.effort, flush=True)
             todo[:0] = fresh
         self.aim = None
-        self.absorb()
+        self.absorb(g.deadline)
         if target in g.covered:
             self.stats["taken"] += 1
         return target in g.covered
@@ -5839,7 +5861,7 @@ class Direct:
                 + (f" from {x['_from']}" if x.get("_from") else "")
                 + f" -> status {res.get('status', '-')}, gives "
                 + (", ".join(self.t.fields[int(f[1:])]["name"]
-                             if f.startswith("#") and f[1:].isdigit() else f
+                             if f.startswith("#") and f[1:].isdecimal() else f
                              for f in (res.get("fields") or {})) or "nothing"))
         if at is None:
             b = self.block(node.trail, target, node.last)

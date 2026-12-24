@@ -501,6 +501,7 @@ class Gen:
         # the parts of the program's storage that its runs tell the course
         # of (context.py), or None; and what is told of each such run
         self.watch = self.told = None
+        self.errors = {}            # search -> where it was stopped (units.py)
         self.run_cost = 0.0         # seconds a run takes, of late (plays())
         self.argv = [str(a) for a in argv]
         self.cwd, self.env, self.program = cwd, env, program
@@ -847,7 +848,7 @@ class Gen:
             e = {a: v for a, v in r.items() if a[0] != "_"}
             if r.get("_op") != "accept":
                 to = str(e.get("fields", {}).get(HANDLE, "0"))
-                to = int(to) if to.isdigit() else 0
+                to = int(to) if to.isdecimal() else 0
                 text = r.get("_cmd", "").partition(" ")[2]
                 no = to and self.handles.why and (
                     text and to not in self.handles.after(text)
@@ -1945,7 +1946,7 @@ class Gen:
                 elif part_at > 0 or f["size"] < sf["size"]:
                     text = payload if kind == "value" else \
                         bytes.fromhex(payload).decode("latin-1")
-                    if f["type"] == "numeric" and text.isdigit():
+                    if f["type"] == "numeric" and text.isdecimal():
                         text = text.zfill(f["size"])
                     part = [part_at, text[:f["size"]].ljust(f["size"])]
             w = self.apply_source(w, src, kind, payload, externals,
@@ -2140,7 +2141,7 @@ class Gen:
         last, pairs, times = {}, {}, {}
         def numbers(sets):
             return sorted({int(v) for vs in sets for v in vs
-                           if len(v) < 10 and v.isdigit() and 2 < int(v) <= 500})
+                           if len(v) < 10 and v.isdecimal() and 2 < int(v) <= 500})
         # the constants of decisions that are not done with come first: a
         # side that has had one value only
         done = self.closed()
@@ -2510,7 +2511,7 @@ class Gen:
             return f.get("qname") or f["name"]
 
         def named(fields):
-            return {name(int(k[1:])) if k[:1] == "#" and k[1:].isdigit()
+            return {name(int(k[1:])) if k[:1] == "#" and k[1:].isdecimal()
                     else k: v for k, v in fields.items()}
 
         out = {"entry": {k: v for k, v in wit.entry.items()
@@ -2802,7 +2803,7 @@ class WExplorer(Explorer):
                         (name, {"hex": value} if kind == "hex" else value)
             for key in list(fields):
                 f = self.table.fields[int(key[1:])] if key[:1] == "#" \
-                    and key[1:].isdigit() else self.table.field(key)
+                    and key[1:].isdecimal() else self.table.field(key)
                 if f and f["id"] in sets:
                     del fields[key]
                     key, value = sets[f["id"]]
@@ -3588,6 +3589,6 @@ def profiled(n) -> int:
 
 if __name__ == "__main__":
     collect_seldom()
-    if os.environ.get("COBUL_PROFILE", "").isdigit():
+    if os.environ.get("COBUL_PROFILE", "").isdecimal():
         sys.exit(profiled(int(os.environ["COBUL_PROFILE"])))
     sys.exit(main())
