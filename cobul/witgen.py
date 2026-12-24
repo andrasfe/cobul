@@ -562,6 +562,7 @@ class Gen:
         self.history = []
         self.local = {}             # outcome -> how a paragraph reached it
         self.unreachable = None     # outcomes reach.py shows no input takes
+        self.unended = set()        # ... taken by runs that did not end
         self.t0 = time.time()
 
     # ---------------------------------------------------------- set-up
@@ -1329,6 +1330,9 @@ class Gen:
             one = (time.time() - t0) / len(wits)
             self.run_cost += (one - self.run_cost) * (
                 0.1 if self.run_cost else 1.0)
+        for dg in out:
+            if not dg["end"]:
+                self.unended |= dg["cov"]
         if self.told is not None:
             self.told(wits, out)
         return out
@@ -2554,6 +2558,8 @@ class Gen:
                         **self.solver_said((dec["id"], o)),
                         **({"unreachable": (dec["id"], o) in self.unreachable}
                            if self.unreachable is not None else {}),
+                        **({"unended": True}
+                           if (dec["id"], o) in self.unended else {}),
                         "stmt": dec["stmt"], "line": dec["line"],
                         **({"source": dec["source"]} if "source" in dec else {}),
                         **({"asked": self.is_goal(dec["id"])}

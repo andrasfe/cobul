@@ -1836,3 +1836,95 @@ def test_a_jump_to_none_of_its_places_goes_on(tmp_path):
     r = routes.Routes(solve.Program(tmp_path, "FORKS"))
     (at,) = r.g.test.values()
     assert r.inside[at]
+
+
+def test_an_evaluate_of_many_whens_is_gone_through_at_once(tmp_path):
+    """What is known of storage at the end of an EVALUATE is what all its
+    WHENs know.  Each of 400 puts something into an item of its own: once
+    each of them made all that was known be gone through again, and a
+    program with two such EVALUATEs took minutes, whatever the time it
+    was given.  (The time is not looked at closely: it was 60 times as
+    much.)"""
+    import solve
+    from reach import Reach
+    n = 400
+    items = "".join(f"          05 W-I{i:03d} PIC X(4).\n" for i in range(n))
+    whens = "".join(f"             WHEN 'K{i:03d}'\n"
+                    f"               MOVE W-TEXT TO W-I{i:03d}\n"
+                    for i in range(n))
+    tests = "".join(f"           IF W-I{i:03d} = 'LAST' DISPLAY '{i}'.\n"
+                    for i in range(0, n, 40))
+    (tmp_path / "MANYWH.cbl").write_text(f"""\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. MANYWH.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 W-KEY PIC X(4).
+       01 W-TEXT PIC X(4).
+       01 W-KIND PIC X VALUE 'N'.
+       01 W-ITEMS.
+{items}       PROCEDURE DIVISION.
+       MAIN-P.
+           MOVE SPACES TO W-ITEMS.
+           PERFORM ONE-P 5 TIMES.
+{tests}           IF W-KIND = 'X' DISPLAY 'NEVER'.
+           STOP RUN.
+       ONE-P.
+           ACCEPT W-KEY.
+           ACCEPT W-TEXT.
+           EVALUATE W-KEY
+{whens}             WHEN OTHER
+               MOVE 'O' TO W-KIND
+           END-EVALUATE.
+""")
+    compile_prog(FORK_COBC, tmp_path / "MANYWH.cbl", tmp_path,
+                 flags=["-fcobul", "-fcobul-decisions", "-fcobul-code"])
+    p = solve.Program(tmp_path, "MANYWH")
+    init = {r: b" " * size for r, size in p.sizes.items()}
+    init[p.root[p.by_name["W-KIND"]["id"]]] = b"N"
+    t0 = time.time()
+    r = Reach(p, init)
+    # 'X' is never put into W-KIND: that alone
+    assert r.impossible() == [(n // 40, True)], r.gave_up
+    assert time.time() - t0 < 10
+    # ... and the time it is given is kept to
+    r = Reach(p, init, seconds=0.01)
+    t0 = time.time()
+    assert r.impossible() is None and "not done" in r.gave_up
+    assert time.time() - t0 < 1
+
+
+def test_pieces_of_storage(tmp_path):
+    """reach.Mem against storage worked out byte by byte: what is known
+    after writes and meetings holds for every storage there can be"""
+    import random
+    from reach import Mem, Reach, could_be
+    rnd = random.Random(5)
+    base = bytes(rnd.choice(b"AB") for _ in range(12))
+
+    class Bare(Reach):
+        def __init__(self):
+            self.init, self.flags = {1: base}, []
+    r = Bare()
+    for _ in range(300):
+        ways = []
+        for _ in range(rnd.randrange(1, 6)):
+            m, real = Mem(), bytearray(base)
+            for _ in range(rnd.randrange(5)):
+                a = rnd.randrange(12)
+                n = rnd.randrange(1, 13 - a)
+                data = bytes(rnd.choice(b"ABC") for _ in range(n))
+                known = rnd.random() < 0.7
+                m = m.put(1, a, n, ("in", frozenset([data])) if known
+                          else ("out", frozenset()))
+                real[a:a + n] = data
+            row = m.recs.get(1, [])
+            assert all(x[1] <= y[0] for x, y in zip(row, row[1:]))
+            ways.append((m, bytes(real)))
+        one = r.all_meet([m for m, _ in ways])
+        for a in range(12):
+            for n in range(1, 13 - a):
+                v = one.read(r.init, 1, a, n)
+                for _, real in ways:
+                    assert could_be(v, real[a:a + n]), (ways, a, n, v)
+        assert r.same([one], [r.all_meet([one, ways[0][0]])])

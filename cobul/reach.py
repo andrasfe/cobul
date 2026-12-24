@@ -32,6 +32,7 @@ itself (calc.py), so they are the program's own.
 """
 from __future__ import annotations
 
+import bisect
 import itertools
 import math
 import sys
@@ -162,91 +163,200 @@ def overlap(a, b):
     return a[0] == b[0] and a[1] < b[1] + b[2] and b[1] < a[1] + a[2]
 
 
+def part(v, a, b, size):
+    """What is known of the bytes a to b of an item that is known as v"""
+    if a == 0 and b == size:
+        return v
+    if is_in(v):
+        return ("in", frozenset([x[a:b] for x in v[1]]))
+    return TOP
+
+
+BLOCKS = (64, 8, 1)     # how much of two rows is held against each other
+
+
+def swept(la, lb, equal=None):
+    """Two rows of pieces [(from, to, what is known)], each in order and
+    without overlap, cut where either begins or ends: (from, to, what is
+    known in the one, in the other); None: it says nothing there.  What
+    is the same in both is not told, but put into `equal`, in its place
+    among what the caller puts there."""
+    i = j = at = 0
+    na, nb = len(la), len(lb)
+    while i < na and j < nb:
+        a, b = la[i], lb[j]
+        if a[0] == b[0] >= at:
+            for n in BLOCKS:
+                x = la[i:i + n]
+                if x == lb[j:j + n]:
+                    if equal is not None:
+                        equal += x
+                    i, j, at = i + len(x), j + len(x), x[-1][1]
+                    break
+            else:
+                n = 0
+            if n:
+                continue
+        lo = a[0] if a[0] < b[0] else b[0]
+        lo = at if at > lo else lo
+        in_a, in_b = a[0] <= lo, b[0] <= lo
+        hi, hb = a[1] if in_a else a[0], b[1] if in_b else b[0]
+        hi = hb if hb < hi else hi
+        yield (lo, hi,
+               part(a[2], lo - a[0], hi - a[0], a[1] - a[0]) if in_a else None,
+               part(b[2], lo - b[0], hi - b[0], b[1] - b[0]) if in_b else None)
+        at = hi
+        if in_a and a[1] <= hi:
+            i += 1
+        if in_b and b[1] <= hi:
+            j += 1
+    for row, k, one in ((la, i, True), (lb, j, False)):
+        for lo, hi, v in row[k:]:
+            if lo < at:
+                lo, v = at, part(v, at - lo, hi - lo, hi - lo)
+            yield lo, hi, v if one else None, None if one else v
+
+
 class Mem:
-    """What is known of storage: ranges of bytes that were written or
-    narrowed.  Everything else is as the program started.
+    """What is known of storage.  recs: record -> the pieces of it that
+    were written or narrowed, [(from, to, what is known)], in order and
+    without overlap; everything else is as the program started.  A row of
+    pieces is never changed once it is there: what two ways have not
+    touched is the same list, and is not looked at when they meet.
 
     why: (item, literal) -> what was known of other items whenever the
-    item was given that literal, as far as nothing has written to them
-    since.  While the item holds the literal, that still holds."""
-    __slots__ = ("cells", "why")
+    item was given that literal (rows of pieces as in recs), as far as
+    nothing has written to them since.  While the item holds the literal,
+    that still holds."""
+    __slots__ = ("recs", "why")
 
-    def __init__(self, cells=None, why=None):
-        self.cells = cells or {}
+    def __init__(self, recs=None, why=None):
+        self.recs = recs or {}
         self.why = why or {}
 
-    def over(self, r, off, size):
-        return [k for k in self.cells
-                if k[0] == r and k[1] < off + size and off < k[1] + k[2]]
+    @staticmethod
+    def among(row, off, end):
+        """The pieces of a row that overlap a range: from i, before j"""
+        i = bisect.bisect_left(row, (off,))
+        if i and row[i - 1][1] > off:
+            i -= 1
+        return i, bisect.bisect_left(row, (end,), i)
+
+    def touched(self, r, off, size):
+        row = self.recs.get(r)
+        if not row:
+            return False
+        i, j = self.among(row, off, off + size)
+        return i < j
 
     def read(self, init, r, off, size):
-        got = self.cells.get((r, off, size))
-        if got is not None:
-            return got
-        ks = self.over(r, off, size)
+        row, end = self.recs.get(r), off + size
         base = init.get(r)
-        if not ks:
-            if base is None or off + size > len(base):
+        i, j = self.among(row, off, end) if row else (0, 0)
+        if i == j:
+            if base is None or end > len(base):
                 return TOP
-            return ("in", frozenset([bytes(base[off:off + size])]))
+            return ("in", frozenset([bytes(base[off:end])]))
+        if j == i + 1 and row[i][0] <= off and end <= row[i][1]:
+            a, b, v = row[i]
+            return part(v, off - a, end - a, b - a)
         # put together from what covers it
-        ks.sort(key=lambda k: k[1])
-        parts, at = [], off
-        for k in ks:
-            if k[1] > at:
-                if base is None:
-                    return TOP
-                parts.append([bytes(base[at:k[1]])])
-                at = k[1]
-            if k[1] + k[2] <= at:
-                continue        # inside one already taken
-            v = self.cells[k]
+        parts, at, n = [], off, 1
+        for a, b, v in row[i:j]:
             if not is_in(v):
                 return TOP
-            a, b = at - k[1], min(off + size, k[1] + k[2]) - k[1]
-            parts.append(sorted({x[a:b] for x in v[1]}))
-            at = k[1] + b
-        if at < off + size:
-            if base is None:
-                return TOP
-            parts.append([bytes(base[at:off + size])])
-        n = 1
-        for p in parts:
-            n *= len(p)
+            if a > at:
+                if base is None:
+                    return TOP
+                parts.append([bytes(base[at:a])])
+                at = a
+            got = {x[at - a:min(end, b) - a] for x in v[1]}
+            n *= len(got)
             if n > CAP:
                 return TOP
-        return ("in", frozenset(b"".join(x) for x in itertools.product(*parts)))
+            parts.append(got)
+            at = min(end, b)
+        if at < end:
+            if base is None:
+                return TOP
+            parts.append([bytes(base[at:end])])
+        return ("in", frozenset([b"".join(x)
+                                 for x in itertools.product(*parts)]))
+
+    @staticmethod
+    def without(row, off, end, *new):
+        """A row with a range of it as told (new: a piece), or not known
+        at all"""
+        i, j = Mem.among(row, off, end)
+        if i == j and not new:
+            return row
+        out = row[:i]
+        if i < j and row[i][0] < off:
+            a, b, v = row[i]
+            out.append((a, off, part(v, 0, off - a, b - a)))
+        out += new
+        if i < j and row[j - 1][1] > end:
+            a, b, v = row[j - 1]
+            out.append((end, b, part(v, end - a, b - a, b - a)))
+        return out + row[j:]
 
     def put(self, r, off, size, v, narrow=False):
         """A new Mem in which the range is known as v.  narrow: nothing
         was written, more is known; else what was kept about these bytes
         with other items' literals is no longer so."""
-        cells = dict(self.cells)
+        recs, end = dict(self.recs), off + size
         why = self.why
         if not narrow and why:
-            here = (r, off, size)
-            why = {}
-            for (item, lit), facts in self.why.items():
-                if overlap(item, here):
+            why, done = {}, {}
+            for key, facts in self.why.items():
+                if overlap(key[0], (r, off, size)):
                     continue        # given something else, or who knows what
-                if any(overlap(c, here) for c in facts):
-                    facts = {c: a for c, a in facts.items()
-                             if not overlap(c, here)}
-                why[(item, lit)] = facts
-        for k in self.over(r, off, size):
-            if k == (r, off, size):
-                continue
-            old = cells.pop(k)
-            # what of it lies outside stays, as far as it is still known
-            for a, b in ((k[1], off), (off + size, k[1] + k[2])):
-                if a < b:
-                    if is_in(old):
-                        cells[(r, a, b - a)] = ("in", frozenset(
-                            x[a - k[1]:b - k[1]] for x in old[1]))
-                    else:
-                        cells[(r, a, b - a)] = TOP
-        cells[(r, off, size)] = v
-        return Mem(cells, why)
+                row = facts.get(r)
+                if row:
+                    # (the same row with many literals: it stays the same)
+                    left = done.get(id(row))
+                    if left is None:
+                        left = done[id(row)] = self.without(row, off, end)
+                    if left is not row:
+                        facts = {**facts, r: left}
+                why[key] = facts
+        recs[r] = self.without(recs.get(r) or [], off, end, (off, end, v))
+        return Mem(recs, why)
+
+
+def shared(fa, fb, done):
+    """What two sets of facts both say.  done: rows this was found out
+    for already"""
+    if fa is fb:
+        return fa
+    out = {}
+    for r, la in fa.items():
+        lb = fb.get(r)
+        if la is lb:
+            out[r] = la
+        elif lb:
+            row = done.get((id(la), id(lb)))
+            if row is None:
+                row = done[id(la), id(lb)] = []
+                for lo, hi, x, y in swept(la, lb, row):
+                    if x is not None and y is not None:
+                        row.append((lo, hi, join(x, y)))
+            if row:
+                out[r] = row
+    return out
+
+
+def alike(fa, fb):
+    """Do two sets of facts say the same?"""
+    if fa is fb:
+        return True
+    for r in set(fa) | set(fb):
+        la, lb = fa.get(r) or [], fb.get(r) or []
+        if la is not lb and la != lb and any(
+                (TOP if x is None else x) != (TOP if y is None else y)
+                for _, _, x, y in swept(la, lb)):
+            return False
+    return True
 
 
 class Reach:
@@ -448,7 +558,7 @@ class Reach:
         sp = self.span(x)
         f = self.p.fields[x["f"]]
         base = self.init.get(sp[0]) if sp else None
-        if sp is None or base is None or m.over(*sp) or "off" in x:
+        if sp is None or base is None or m.touched(*sp) or "off" in x:
             return TOP
         tables = self.p.tables[f["id"]]
         offs = [f["offset"]]
@@ -535,14 +645,14 @@ class Reach:
                 continue
             # what is known now goes with the literal.  If the item may
             # hold it already, only what was known then as well.
-            facts = {c: a for c, a in m.cells.items()
-                     if a != TOP and not overlap(c, item)}
+            facts = m.recs
+            if m.touched(*item):
+                facts = {**facts, r: m.without(facts[r], o, o + n)}
             if could_be(m.read(self.init, r, o, n), lit):
                 old = m.why.get((item, lit))
-                facts = {} if old is None else {
-                    c: join(a, old[c]) for c, a in facts.items() if c in old}
+                facts = {} if old is None else shared(facts, old, {})
             m = m.put(r, o, n, new)
-            m = Mem(m.cells, {**m.why, (item, lit): facts})
+            m = Mem(m.recs, {**m.why, (item, lit): facts})
         return m
 
     def initialize(self, x, m):
@@ -717,13 +827,19 @@ class Reach:
             return None
         m = m.put(*place, av, narrow=True)
         if is_in(av) and len(av[1]) == 1:
-            for c, fact in (m.why.get((place, next(iter(av[1])))) or {}).items():
-                cur = m.read(self.init, *c)
-                new = both(cur, fact)
-                if new is None:
-                    return None
-                if new != cur:
-                    m = m.put(*c, new, narrow=True)
+            facts = m.why.get((place, next(iter(av[1])))) or {}
+            for r, row in facts.items():
+                if row is m.recs.get(r):
+                    continue            # (as it is known anyway)
+                for a, b, fact in row:
+                    if fact == TOP:
+                        continue
+                    cur = m.read(self.init, r, a, b - a)
+                    new = both(cur, fact)
+                    if new is None:
+                        return None
+                    if new != cur:
+                        m = m.put(r, a, b - a, new, narrow=True)
         return m
 
     def cmp(self, x, m):
@@ -839,22 +955,49 @@ class Reach:
             return a or b
         if a is b:
             return a
-        cells = {}
-        for k in set(a.cells) | set(b.cells):
-            cells[k] = join(a.read(self.init, *k), b.read(self.init, *k))
-        why = {}
-        for key in set(a.why) | set(b.why):
+        recs = {}
+        for r in {**a.recs, **b.recs}:
+            la, lb = a.recs.get(r) or [], b.recs.get(r) or []
+            if la is lb:
+                recs[r] = la
+                continue
+            recs[r] = row = []
+            for lo, hi, x, y in self.rows(r, la, lb, row):
+                row.append((lo, hi, join(x, y)))
+        why, done = {}, {}
+        for key in () if a.why is b.why else {**a.why, **b.why}:
             item, lit = key
             fa, fb = a.why.get(key), b.why.get(key)
             if fa is not None and fb is not None:
-                why[key] = {c: join(v, fb[c]) for c, v in fa.items() if c in fb}
+                why[key] = shared(fa, fb, done)
             else:
                 # known on one way only: it holds if on the other way the
                 # item cannot hold the literal at all
                 other = b if fa is not None else a
                 if not could_be(other.read(self.init, *item), lit):
                     why[key] = fa if fa is not None else fb
-        return Mem(cells, why)
+        return Mem(recs, a.why if a.why is b.why else why)
+
+    def rows(self, r, la, lb, equal=None):
+        """swept(), with what the program started with where only one of
+        the two says something"""
+        base = self.init.get(r)
+        for lo, hi, x, y in swept(la, lb, equal):
+            if x is None or y is None:
+                was = TOP if base is None or hi > len(base) else \
+                    ("in", frozenset([bytes(base[lo:hi])]))
+                x, y = was if x is None else x, was if y is None else y
+            yield lo, hi, x, y
+
+    def all_meet(self, ms):
+        """One Mem for many ways that meet, two at a time and then again
+        two: each of the WHENs of an EVALUATE has changed something else,
+        so what is brought together one after the other gets larger with
+        each, and all of it is gone through for the next."""
+        while len(ms) > 1:
+            ms = [self.meet(ms[i], ms[i + 1]) if i + 1 < len(ms) else ms[i]
+                  for i in range(0, len(ms), 2)]
+        return ms[0]
 
     def case_of(self, m, flags=None):
         key = []
@@ -867,22 +1010,22 @@ class Reach:
         """The cases, one Mem for each.  Too many: kept apart by the
         first item only, then not at all."""
         ms = [m for m in ms if m is not None]
+        if len(ms) < 2:
+            return ms
         for n in range(len(self.flags), -1, -1):
             by = {}
             for m in ms:
-                k = self.case_of(m, self.flags[:n])
-                by[k] = self.meet(by.get(k), m)
+                by.setdefault(self.case_of(m, self.flags[:n]), []).append(m)
             if len(by) <= PARTS:
                 break
-        return list(by.values())
+        return [self.all_meet(x) for x in by.values()]
 
     def says(self, m, item, lit):
         """What goes with an item's literal in m; None: the item cannot
         hold it there, so there is nothing it could go with"""
         if not could_be(m.read(self.init, *item), lit):
             return None
-        return {c: v for c, v in (m.why.get((item, lit)) or {}).items()
-                if v != TOP}
+        return m.why.get((item, lit)) or {}
 
     def same(self, a, b):
         """Nothing is known otherwise in a than in b: neither of the
@@ -896,11 +1039,15 @@ class Reach:
             return False
         for k, m in ka.items():
             n = kb[k]
-            for c in set(m.cells) | set(n.cells):
-                if m.read(self.init, *c) != n.read(self.init, *c):
+            for r in {**m.recs, **n.recs}:
+                la, lb = m.recs.get(r) or [], n.recs.get(r) or []
+                if la is not lb and la != lb and any(
+                        x != y for _, _, x, y in self.rows(r, la, lb)):
                     return False
-            for key in set(m.why) | set(n.why):
-                if self.says(m, *key) != self.says(n, *key):
+            for key in () if m.why is n.why else {**m.why, **n.why}:
+                x, y = self.says(m, *key), self.says(n, *key)
+                if (x is None) != (y is None) or x is not None \
+                        and not alike(x, y):
                     return False
         return True
 
@@ -914,16 +1061,27 @@ class Reach:
             if o is None:
                 out.append(m)
                 continue
-            cells = dict(m.cells)
-            for c in set(m.cells) | set(o.cells):
-                if m.read(self.init, *c) != o.read(self.init, *c):
-                    cells[c] = TOP
+            recs = {}
+            for r in {**m.recs, **o.recs}:
+                la, lb = m.recs.get(r) or [], o.recs.get(r) or []
+                if la is lb:
+                    recs[r] = la
+                    continue
+                recs[r] = row = []
+                for lo, hi, x, y in self.rows(r, la, lb, row):
+                    row.append((lo, hi, x if x == y else TOP))
             why = {}
             for key, facts in m.why.items():
                 was = self.says(o, *key)
-                why[key] = facts if was is None else {
-                    c: v for c, v in facts.items() if was.get(c) == v}
-            out.append(Mem(cells, why))
+                if was is not None and was is not facts:
+                    had, facts = facts, {}
+                    for r, la in had.items():
+                        facts[r] = row = []
+                        for lo, hi, x, y in swept(la, was.get(r) or [], row):
+                            if x is not None and x == y:
+                                row.append((lo, hi, x))
+                why[key] = facts
+            out.append(Mem(recs, why))
         return self.tidy(out)
 
     # ------------------------------------------------ statements
@@ -931,6 +1089,8 @@ class Reach:
     def decide(self, d, x, ms):
         """Every case asked which way a decision can go"""
         yes, no = [], []
+        if self.until is not None and time.time() > self.until:
+            raise TimeoutError
         if d is not None and d >= 0:
             self.seen.add(d)
         for m in ms:
@@ -1114,13 +1274,19 @@ class Reach:
         if "label" in b:
             return self.tidy(ms + jumps.pop(b["label"], []))
         if "if" in b:
-            d = b.get("id", -1)
-            if d is None or d < 0:
-                d = search
-            yes, no = self.decide(d, b["if"], ms)
-            yes = self.body(b.get("then"), yes, jumps, depth, search)
-            no = self.body(b.get("else"), no, jumps, depth, search)
-            return self.tidy(yes + no)
+            out = []
+            while True:
+                d = b.get("id", -1)
+                if d is None or d < 0:
+                    d = search
+                yes, ms = self.decide(d, b["if"], ms)
+                out += self.body(b.get("then"), yes, jumps, depth, search)
+                rest = b.get("else") or []
+                if len(rest) != 1 or not isinstance(rest[0], dict) \
+                        or "if" not in rest[0] or "stmt" in rest[0]:
+                    break
+                b = rest[0]             # the next WHEN of an EVALUATE
+            return self.tidy(out + self.body(rest, ms, jumps, depth, search))
         if "search" in b:
             return self.search(b, ms, jumps, depth)
         if "perform" in b:

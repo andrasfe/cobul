@@ -221,19 +221,30 @@ def spent(total):
         for x in errs]
 
 
+def unended(total):
+    """What is open although runs took it: no witness, for none of these
+    runs came to an end"""
+    n = total.get("unended")
+    return [f"  {n} of the open ones are taken, but only by runs that did "
+            f"not end (they go round for ever, or were stopped for their "
+            f"length)"] * bool(n)
+
+
 def write(s):
     """The two files of a round"""
     g = s.g
     rows, left, nothing = gates(s)
     last = s.gains[-1] if s.gains else (0.0, 0)
     had = sum(1 for d, _ in g.covered if g.is_goal(d))
+    on = sum(1 for x in s.open() if g.is_goal(x[0]) and x in g.unended)
     total = {"covered": had, "open": left, "nothing": nothing,
-             "spent": getattr(s, "spent", {}),
+             "spent": getattr(s, "spent", {}), "unended": on,
              "seconds": round(time.time() - g.t0), "last": round(last[0]),
              "gains": [[round(t), n] for t, n in s.gains[-200:]]}
     head = [f"asked for: {had} covered, {left} open"
             + (f", {nothing} of them with nothing above them come to"
                if nothing else ""),
+            *unended(total),
             f"the last new one after {total['last']} of {total['seconds']} s",
             *spent(total)]
     with open(g.out / "stalls.jsonl", "w") as f:
@@ -253,7 +264,7 @@ def added(dirs):
         head.append(f"round {i}: {total['covered']} covered, "
                     f"{total['open']} open, the last new one after "
                     f"{total['last']} of {total['seconds']} s")
-        head += spent(total)
+        head += unended(total) + spent(total)
         for r in rows:
             k = r["decision"], r["way"]
             rounds[k] += 1
