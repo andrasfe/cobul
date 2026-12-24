@@ -217,6 +217,15 @@ class Map:
                         self.lost.add(key)
 
 
+def asked(g):
+    """What Gen.watch has to be for the runs to tell of the context"""
+    try:
+        p = solve.Program(g.cwd, g.program, g.ends)
+    except (OSError, KeyError, ValueError):
+        return None             # (the search says why)
+    return [list(x) for x in parts(p)] or None
+
+
 def watch(search):
     """From now on the runs of a search tell of their context, and the map
     of it is kept (search.map), where the program's runtime can do that."""
@@ -224,9 +233,12 @@ def watch(search):
     m = Map(search)
     if not m.parts:
         return
-    g.watch = [list(x) for x in m.parts]
-    ws = list(g.witnesses)
-    dgs = g.plays(ws)
+    ws, want = list(g.witnesses), [list(x) for x in m.parts]
+    if g.watch == want and all(w.steps is not None for w in ws):
+        dgs = [{"end": True, "trail": w.trail, "steps": w.steps} for w in ws]
+    else:
+        g.watch = want
+        dgs = g.plays(ws)
     if not any(dg.get("steps") for dg in dgs):
         g.watch = None
         g.log("context: the program's runtime does not tell of it: it is of "

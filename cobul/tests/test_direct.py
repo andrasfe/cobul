@@ -1352,6 +1352,44 @@ def test_a_round_goes_on_from_where_the_one_before_was(tmp_path, capsys):
     assert summary["outcomes_covered"] == 58
 
 
+def test_the_witnesses_of_the_round_before_are_run_once(tmp_path,
+                                                        monkeypatch):
+    """The preparation of a round is not to take the time of its search:
+    the runs that are made of the witnesses given tell of the context too
+    (context.py), their real runs are made at the same time, and what a
+    run shows is read in one pass."""
+    pytest.importorskip("z3")
+    import context
+    import witgen
+    first, then = tmp_path / "first", tmp_path / "then"
+    common = ["--source", str(own_program("PERMIT")), "--method", "units",
+              "--solvers", "0", "--threads", "2"]
+    witgen.main([*common, "--out", str(first), "--seconds", "8"])
+    n, made, watch = len(witnesses(first)), [], context.watch
+    assert n > 3
+    for f in sorted((first / "logs").glob("w*.trace.jsonl")):
+        g = object.__new__(witgen.Gen)
+        g.program = "PERMIT"
+        events = [json.loads(x) for x in f.read_text().splitlines()]
+        got = g.seen(events)
+        assert got["trail"] and got["cov"] == g.coverage(events)
+        assert got["ctx"] == g.contexts(events)
+        assert got["sites"] == [x[:2] for x in g.arrivals(events)]
+
+    def counted(s):
+        before = s.g.stats["plays"], s.g.stats["real_runs"]
+        watch(s)
+        made.append((before, s.g.stats["plays"], s.map.seen))
+    monkeypatch.setattr(context, "watch", counted)
+    witgen.main([*common, "--out", str(then), "--seconds", "5", "--from",
+                 str(first / "witnesses.jsonl")])
+    (plays, real), after, told = made[0]
+    assert real == n and after == plays and told
+    assert not list(then.rglob("given*"))
+    assert {tuple(x) for w in witnesses(first) for x in w["outcomes"]} <= {
+        tuple(x) for w in witnesses(then) for x in w["outcomes"]}
+
+
 def test_a_run_gone_on_from_in_rounds_before_is_worth_less():
     """follow.Search.pick(): the witnesses are the same in the next round,
     and so would be their order."""

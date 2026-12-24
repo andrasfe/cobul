@@ -46,6 +46,7 @@ input reaches an outcome, which ends the search sooner.
 from __future__ import annotations
 
 import functools
+import gc
 import json
 import os
 import random
@@ -105,8 +106,8 @@ NO_MORE = [
 def parts_sig(e):
     """Which parts of a decision's condition were looked at and how
     each came out, as in "1T2F"."""
-    return "".join(f"{p['n']}{'T' if p['result'] else 'F'}"
-                   for p in e.get("parts", ()))
+    return "".join([f"{p['n']}{'T' if p['result'] else 'F'}"
+                    for p in e.get("parts", ())])
 
 
 class Witness:
@@ -142,6 +143,49 @@ class Witness:
         return json.dumps([self.entry, self.results]
                           + ([self.rules] if self.rules else []),
                           sort_keys=True)
+
+
+class still:
+    """No collection of garbage while the events of a run are read: they
+    may be some hundred thousand, none of them garbage before the end, and
+    to look for some in them again and again takes most of the time."""
+
+    def __enter__(self):
+        self.was = gc.isenabled()
+        gc.disable()
+
+    def __exit__(self, *exc):
+        if self.was:
+            gc.enable()
+
+
+def collect_seldom(share=0.05):
+    """Full collections of garbage take this share of the time at most.
+    They look at all there is, which grows as the search goes on: some
+    seconds each, and Python makes one every few.  One is made sooner
+    when the process has grown by a quarter since the last."""
+    import resource
+    young, some, all_ = gc.get_threshold()
+    at = {"began": 0.0, "due": 0.0, "size": 0}
+
+    def size():
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+
+    def turned(phase, info):
+        now = time.time()
+        if info["generation"] == 2:
+            if phase == "start":
+                at["began"] = now
+            else:
+                at["due"] = now + (now - at["began"]) / share
+                at["size"] = size()
+                gc.set_threshold(max(young, 20000), some, 1 << 30)
+        elif phase == "stop" and at["due"] and (
+                now >= at["due"] or size() > 1.25 * at["size"]):
+            at["due"] = 0.0
+            gc.set_threshold(max(young, 20000), some, all_)
+    gc.callbacks.append(turned)
+    return turned
 
 
 class Run:
@@ -185,9 +229,19 @@ def _worker_play(task):
     """A whole run of a witness, and what it showed."""
     entry, results, closed, most, rules, _WORKER.watch = task
     closed = set(closed)
-    _, run = _WORKER.play(Witness(entry, results, rules=rules), closed=closed,
-                          most=most)
-    return _WORKER.digest(run, closed)
+    with still():
+        _, run = _WORKER.play(Witness(entry, results, rules=rules),
+                              closed=closed, most=most)
+        return _WORKER.digest(run, closed)
+
+
+def _worker_real(task):
+    """A real run of a witness, or None: it is made again where it is
+    asked for, and what is wrong is said there."""
+    try:
+        return _WORKER.real_run(task)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
 
 
 def _worker_values(task):
@@ -1163,90 +1217,88 @@ class Gen:
                          now.get(e["at"]["para"], (0, 0))))
         return out
 
-    def new_values(self, events):
-        """Values that decisions still open compared for the first
-        time: (decision, part, side, value)."""
-        out = set()
-        for e in events:
-            if e["ev"] != "decision" or e.get("prog") != self.program:
-                continue
-            d = e["id"]
-            if (d, True) in self.covered and (d, False) in self.covered:
-                continue
-            for p in e.get("parts", []):
-                for side in ("left", "right"):
-                    v = p.get(side)
-                    if not p.get(side + "_field") or not isinstance(v, str):
-                        continue
-                    seen = self.values.get((d, p["n"], side), ())
-                    if v not in seen and len(seen) < VALUES:
-                        out.add((d, p["n"], side, v))
+    def new_values(self, vals):
+        """Of the values a run compared, those that decisions still open
+        compared for the first time: (decision, part, side, value)"""
+        closed, out = self.closed(), set()
+        for d, n, side, v in vals:
+            seen = self.values.get((d, n, side), ())
+            if d not in closed and v not in seen and len(seen) < VALUES:
+                out.add((d, n, side, v))
         return out
-
-    def is_new(self, events):
-        return bool(self.contexts(events) - self.ctx_covered) \
-            or bool(self.new_values(events))
 
     def closed(self):
         """The decisions that have gone both ways: their values are of
         no interest any more."""
         return {d for d, o in self.covered if (d, not o) in self.covered}
 
+    def seen(self, events, closed=(), told=False, how=True):
+        """What the events of a run show, gone through once: they may be
+        some hundred thousand.  cov, ctx, trail, paras, sites as
+        coverage(), contexts(), ... say them; vals: the values compared
+        by decisions not in closed; sigs (how): which parts of each
+        condition were looked at, and how they came out; asked: how many
+        decisions were made before each thing the program was given; steps
+        (told): the decisions made before it, and what of the context
+        changed."""
+        prog, count, now = self.program, {}, {}
+        cov, ctx, vals = set(), set(), set()
+        trail, sigs, asked, steps, paras, sites = [], [], [], [], [], []
+        n = 0
+        for e in events:
+            ev = e["ev"]
+            if ev == "external":
+                if self.is_outbound(e):
+                    asked.append(n)
+            if e.get("prog") != prog:
+                continue
+            if told and e.get("ctx"):
+                steps.append((n, [(i, bytes.fromhex(x))
+                                  for i, x in e["ctx"]]))
+            if ev == "decision":
+                d, o = got = e["id"], e["outcome"]
+                n += 1
+                trail.append(got)
+                cov.add(got)
+                ctx.add((d, o, now.get(e["at"]["para"], (0, 0))))
+                parts = e.get("parts")
+                if how:
+                    sigs.append(parts_sig(e) if parts else "")
+                if parts and d not in closed:
+                    for p in parts:
+                        for side in ("left", "right"):
+                            v = p.get(side)
+                            if p.get(side + "_field") and isinstance(v, str):
+                                vals.add((d, p["n"], side, v))
+            elif ev == "prog_enter" or (ev == "boundary"
+                                        and e["kind"] != "return"):
+                p, line = e["to"]["para"], self.entered_from(e)
+                k = count.get((p, line), 0)
+                count[p, line] = k + 1
+                now[p] = line, min(k, ARRIVALS - 1)
+                paras.append(p)
+                sites.append((p, (line, k)))
+        return {"cov": cov, "ctx": ctx, "vals": vals, "trail": trail,
+                "sigs": sigs, "asked": asked, "steps": steps, "paras": paras,
+                "sites": sites}
+
     def digest(self, run, closed=None):
         """What a run showed, in the little that is needed to judge it:
         made where the run was made, so that the events themselves need
         not travel between processes."""
-        closed = self.closed() if closed is None else closed
-        vals = set()
-        for e in run.events:
-            if e["ev"] != "decision" or e.get("prog") != self.program \
-                    or e["id"] in closed:
-                continue
-            for p in e.get("parts", []):
-                for side in ("left", "right"):
-                    v = p.get(side)
-                    if p.get(side + "_field") and isinstance(v, str):
-                        vals.add((e["id"], p["n"], side, v))
-        # (how many of the program's decisions were made before each
-        # thing it was given was asked for)
-        asked, n = [], 0
-        for e in run.events:
-            if e["ev"] == "decision" and e.get("prog") == self.program:
-                n += 1
-            elif e["ev"] == "external" and self.is_outbound(e):
-                asked.append(n)
-        # (the decisions made before it, what of the context changed then)
-        steps, n = [], 0
-        for e in run.events if self.watch else ():
-            if e.get("prog") != self.program:
-                continue
-            if e.get("ctx"):
-                steps.append((n, [(i, bytes.fromhex(x))
-                                  for i, x in e["ctx"]]))
-            n += e["ev"] == "decision"
-        return {"end": run.end is not None, "cov": self.coverage(run.events),
-                **({"steps": steps} if self.watch else {}),
-                "ctx": self.contexts(run.events), "vals": vals,
-                "externals": run.externals, "asked_at": asked,
+        got = self.seen(run.events, self.closed() if closed is None
+                        else closed, bool(self.watch))
+        return {"end": run.end is not None, "cov": got["cov"],
+                **({"steps": got["steps"]} if self.watch else {}),
+                "ctx": got["ctx"], "vals": got["vals"],
+                "externals": run.externals, "asked_at": got["asked"],
                 # the decisions in order: direct.py follows a run by them
-                "trail": [(e["id"], e["outcome"]) for e in run.events
-                          if e["ev"] == "decision"
-                          and e.get("prog") == self.program],
-                # ... and which parts of each condition were looked at,
-                # and how they came out
-                "sigs": [parts_sig(e) for e in run.events
-                         if e["ev"] == "decision"
-                         and e.get("prog") == self.program]}
+                "trail": got["trail"], "sigs": got["sigs"]}
 
     def shows_new(self, dg):
         if dg["ctx"] - self.ctx_covered:
             return True
-        closed = self.closed()
-        for d, n, side, v in dg["vals"]:
-            seen = self.values.get((d, n, side), ())
-            if d not in closed and v not in seen and len(seen) < VALUES:
-                return True
-        return False
+        return bool(self.new_values(dg["vals"]))
 
     def plays(self, wits, most=None):
         """Whole runs of witnesses: the digest of each, in order.  most:
@@ -1254,9 +1306,11 @@ class Gen:
         expected to end soon or not at all)."""
         wits = list(wits)
         if self.procs is None or len(wits) < 2:
-            closed = self.closed()
-            out = [self.digest(self.play(w, closed=closed, most=most)[1],
-                               closed) for w in wits]
+            closed, out = self.closed(), []
+            for w in wits:
+                with still():
+                    out.append(self.digest(self.play(
+                        w, closed=closed, most=most)[1], closed))
         else:
             self.stats["plays"] += len(wits)
             closed = sorted(self.closed())
@@ -1279,12 +1333,6 @@ class Gen:
             [(w.entry, w.results, para, list(n), refs)
              for w, para, n, refs in tasks],
             chunksize=max(len(tasks) // (self.threads * 4), 1)))
-
-    def paragraphs(self, events):
-        return [e["to"]["para"] for e in events
-                if e.get("prog") == self.program
-                and (e["ev"] == "prog_enter"
-                     or (e["ev"] == "boundary" and e["kind"] != "return"))]
 
     # ------------------------------------------------- the entry buffer
 
@@ -1440,8 +1488,9 @@ class Gen:
                                   if k[0] != "_" and (k != "fields" or v)}})
         return "".join(json.dumps(x) + "\n" for x in lines)
 
-    def real_run(self, wit, name):
-        """The witness as a real run: its tape, no controller."""
+    def real_task(self, wit, name):
+        """The witness as a real run, its tape and no controller: what
+        real_run() needs to make it"""
         self.stats["real_runs"] += 1
         tape = self.out / f"{name}.tape.jsonl"
         trace, shown = self.log_files(name)
@@ -1451,16 +1500,44 @@ class Gen:
                     "COBUL_TAPE_CALLS": "!" + self.program,
                     "COBUL_TAPE_OPS": self.ops,
                     "COBUL_TRACE": str(trace)})
-        p = subprocess.run(self.argv, cwd=self.cwd, env=env,
+        return (self.argv, self.cwd, env, str(trace), str(shown),
+                sorted(self.closed()))
+
+    def real_run(self, task):
+        """(its return code, what it showed: seen()) of a real run"""
+        argv, cwd, env, trace, shown, closed = task
+        p = subprocess.run(argv, cwd=cwd, env=env,
                            capture_output=True, timeout=60)
-        events = [json.loads(line) for line in trace.read_text().splitlines()]
+        with still():
+            events = json.loads("[" + ",".join(
+                Path(trace).read_text().splitlines()) + "]")
+            got = self.seen(events, set(closed), how=False)
+            del events
         # kept with the witness: what the run did and, when it displayed
         # anything, what
+        shown = Path(shown)
         if p.stdout:
             shown.write_bytes(p.stdout)
         else:
             shown.unlink(missing_ok=True)
-        return p.returncode, events
+        return p.returncode, {k: got[k] for k in (
+            "cov", "ctx", "vals", "trail", "paras", "sites")}
+
+    def files_of(self, name):
+        return [self.out / f"{name}.tape.jsonl", *self.log_files(name)]
+
+    def real_runs(self, wits):
+        """{number in wits: (name, return code, what it showed)}: several
+        real runs at once, each under a name of its own for now"""
+        if self.procs is None or len(wits) < 2:
+            return {}
+        names = [f"given{i}" for i in range(len(wits))]
+        out = {}
+        for i, got in enumerate(self.procs.map(_worker_real, [
+                self.real_task(w, n) for w, n in zip(wits, names)])):
+            if got is not None:
+                out[i] = (names[i], *got)
+        return out
 
     def given(self, source):
         """The witnesses of an earlier search are run and kept (--from):
@@ -1472,9 +1549,19 @@ class Gen:
         self.stats.setdefault("by_given", 0)
         for i in range(0, len(wits), 64):
             part = wits[i:i + 64]
-            for w, dg in zip(part, self.plays(part)):
-                if dg.get("end"):
-                    self.consider(w, dg, w.origin or "given", how="given")
+            part = [(w, dg) for w, dg in zip(part, self.plays(part))
+                    if dg.get("end")]
+            fits = [(w, dg) for w, dg in part if self.shows_new(dg)]
+            for w, dg in fits:
+                self.answered(w, dg)
+            real = self.real_runs([w for w, _ in fits])
+            real = {id(fits[k][0]): v for k, v in real.items()}
+            for w, dg in part:
+                self.consider(w, dg, w.origin or "given", how="given",
+                              real=real.get(id(w)))
+            for name, *_ in real.values():
+                for f in self.files_of(name):
+                    f.unlink(missing_ok=True)
         self.log(f"{len(rows)} witnesses given, {len(self.witnesses)} kept: "
                  f"{len(self.covered)} outcomes")
 
@@ -1483,9 +1570,18 @@ class Gen:
     def is_goal(self, dec):
         return self.goals is None or dec in self.goals
 
-    def consider(self, wit, run, why, how="lift"):
+    @staticmethod
+    def answered(wit, dg):
+        """The witness has the results its run was given"""
+        wit.results = [{**x["result"], "_cmd": x["_cmd"], "_name": x["_name"],
+                        **({"_op": x["_op"]} if x["_op"] != "call" else {}),
+                        **({"_from": x["_from"]} if x.get("_from") else {})}
+                       for x in dg["externals"]]
+
+    def consider(self, wit, run, why, how="lift", real=None):
         """A candidate that ran to its end in a copy.  It becomes a
-        witness when the real run of its tape shows something new."""
+        witness when the real run of its tape shows something new.
+        real: that run, if it was made already (real_runs())"""
         dg = run if isinstance(run, dict) else self.digest(run)
         # (the first run that ends is a witness whatever it shows: a
         # program without a decision has one run, and that is its test)
@@ -1493,10 +1589,7 @@ class Gen:
         if not dg["end"] or not (first or self.shows_new(dg)):
             return None
         cov = dg["cov"]
-        wit.results = [{**x["result"], "_cmd": x["_cmd"], "_name": x["_name"],
-                        **({"_op": x["_op"]} if x["_op"] != "call" else {}),
-                        **({"_from": x["_from"]} if x.get("_from") else {})}
-                       for x in dg["externals"]]
+        self.answered(wit, dg)
         if wit.key() in self.seen_keys:
             return None
         self.seen_keys.add(wit.key())
@@ -1506,8 +1599,15 @@ class Gen:
                 for r, e in zip(wit.results, self.answers(wit))):
             return None             # it took a label CICS would not have
         name = f"w{len(self.witnesses):04d}"
-        rc, events = self.real_run(wit, name)
-        real = self.coverage(events)
+        if real is None:
+            rc, showed = self.real_run(self.real_task(wit, name))
+        else:
+            was, rc, showed = real
+            for a, b in zip(self.files_of(was), self.files_of(name)):
+                b.unlink(missing_ok=True)
+                if a.exists():
+                    a.rename(b)
+        real = showed["cov"]
         if rc == 96:
             # the tape is not a run of the program (it ended before the
             # program did, or an entry is for another call): nothing to
@@ -1521,8 +1621,8 @@ class Gen:
             self.stats["real_mismatch"] += 1
             self.log(f"   real run of {name} differs from its copy: "
                      f"status {rc}, {len(real)} against {len(cov)} outcomes")
-        ctx = self.contexts(events)
-        values = self.new_values(events)
+        ctx = showed["ctx"]
+        values = self.new_values(showed["vals"])
         if not (ctx - self.ctx_covered) and not values and not first:
             (self.out / f"{name}.tape.jsonl").unlink()
             for f in self.log_files(name):
@@ -1542,10 +1642,8 @@ class Gen:
                      for x in dg["externals"]]
         wit.id = len(self.witnesses)
         wit.cov, wit.ctx, wit.steps = real, ctx, dg.get("steps")
-        wit.trail = [(e["id"], e["outcome"]) for e in events
-                     if e["ev"] == "decision" and e.get("prog") == self.program]
-        wit.paras = self.paragraphs(events)
-        wit.sites = [(p, site) for p, site, _ in self.arrivals(events)]
+        wit.trail = showed["trail"]
+        wit.paras, wit.sites = showed["paras"], showed["sites"]
         wit.origin = why
         self.witnesses.append(wit)
         self.covered |= real
@@ -3370,6 +3468,10 @@ def main(argv=None) -> int:
     try:
         try:
             if a.follow_from and a.method not in ("follow", "requests"):
+                if a.method == "units" and not a.no_context:
+                    # (told by the runs that are made now, not by others)
+                    import context
+                    g.watch = context.asked(g)
                 g.given(a.follow_from)
             if a.method in ("direct", "both"):
                 from direct import Direct
@@ -3475,6 +3577,7 @@ def profiled(n) -> int:
 
 
 if __name__ == "__main__":
+    collect_seldom()
     if os.environ.get("COBUL_PROFILE", "").isdigit():
         sys.exit(profiled(int(os.environ["COBUL_PROFILE"])))
     sys.exit(main())

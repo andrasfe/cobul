@@ -5851,10 +5851,12 @@ class Direct:
 
     def explain(self, target, seconds=40):
         """One pursuit of an outcome once more, with what was done on
-        the way in the log (no names: decisions by number and line)."""
+        the way in the log (no names: decisions by number and line).
+        It is for the log only, after the search: a small part of the
+        time that had."""
         g = self.g
         was = g.deadline
-        g.deadline = time.time() + seconds
+        g.deadline = time.time() + min(seconds, max(0.02 * self.seconds, 2.0))
         self.trace = []
         try:
             r0 = self.stats["runs"]
