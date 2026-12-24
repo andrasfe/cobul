@@ -166,6 +166,27 @@ def test_what_needs_more_rounds_is_not_called_impossible(
     assert all(said[x] in ("loops", "time") for x in FAR)
 
 
+@z3
+def test_rounds_that_are_as_they_are_are_not_counted(tmp_path):
+    """programs/LATEOPEN.cbl: a loop is run LOOPS times where its end is
+    for the input to say; the rounds before that, which it goes whatever
+    it is given, are none of these (a routine that read twenty records
+    may read one more)."""
+    p, start = machine("LATEOPEN", tmp_path)
+
+    def ask():
+        s = solve.Solver(
+            p, start, unknown=[p.by_name["WS-IN"]], buffer=None, bufsize=0,
+            log=lambda *a: None).explore()
+        assert not s.m.widened
+        return [s.solve(s.ways.get((d["id"], True), []), 5)
+                for d in p.decisions if d["stmt"] == "IF"
+                and d["line"] in (16, 18, 26, 28)]
+    third, never, fourth, never2 = solve.deep(ask)
+    assert never[1] == never2[1] == "impossible"
+    assert third[0] is not None and fourth[0] is not None
+
+
 # --------------------------------------------------------------- CardDemo
 
 @z3

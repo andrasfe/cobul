@@ -629,8 +629,11 @@ def realize(search, ma, f, tape, k, wants, until, note=lambda *a: None,
                 yield put(j, n, c)
             elif c + n <= of(j)[1]:
                 yield j, tape, c, c + n, True, way
-        for j in back:
-            yield j, tape, 0, FAR, False, None
+        # (to hold all it was given for unknown is little where it was
+        # given a record or two; of many, the time was up before)
+        if rng not in slow:
+            for j in back:
+                yield j, tape, 0, FAR, False, None
         for n in (1, 2, 4, 8):
             for j in back:
                 size = of(j)[1]
@@ -640,8 +643,12 @@ def realize(search, ma, f, tape, k, wants, until, note=lambda *a: None,
                                (k - j, n, size - c, False))
                     if way != (k - j, n, size - c, True):
                         yield put(j, n, c)
+        if rng in slow:
+            for j in back:
+                yield j, tape, 0, FAR, False, None
 
     rng = ma.req_of[k][0]
+    slow = search.__dict__.setdefault("slow_ranges", set())
     did = search.__dict__.setdefault("did_ways", {})
     for j, res, c, to, every, way in tapes():
         if left <= 0 or time.time() > t_end:
@@ -650,10 +657,15 @@ def realize(search, ma, f, tape, k, wants, until, note=lambda *a: None,
         left -= 1
         note("gate_paths")
         first = ma.req_in[j][2]
+        by, now = t_end, time.time()
+        if to == FAR and rng not in slow:
+            by = now + (t_end - now) / 4
         mr, out, why, rets, ends = gone_through(
-            search, steps(j), storage(j), res, first, c, to, every, t_end)
+            search, steps(j), storage(j), res, first, c, to, every, by)
         if why:
             note(why)
+        if to == FAR and time.time() > by:
+            slow.add(rng)
         if out is None or not mr.loose \
                 or any(i not in rets[-1] for i in read):
             continue
@@ -665,7 +677,9 @@ def realize(search, ma, f, tape, k, wants, until, note=lambda *a: None,
             conv.add([b for b, _ in same])
             must, may = wanted(z3, ma, conv, rets, wants, kept)
             return must, may + [conv.one(b, "b") == v for b, v in same]
-        new = solved(z3, mr, out, hard, note, t_end)
+        new = solved(z3, mr, out, hard, note, by)
+        if to == FAR and time.time() > by:
+            slow.add(rng)
         if new is None or not new and res is tape:
             continue
         # (is it so, as the model works it out?)
@@ -981,7 +995,7 @@ class Chain:
                 self.stats["steps"] += 1
                 wants, vain = [], 0
                 for x, w in many.get(i, ()):
-                    if vain == VAIN or x in lost:
+                    if vain == (VAIN if took else 1) or x in lost:
                         lost.add(x)
                         continue
                     new = self.step(i, mem, (wants + w, []), min(
@@ -1522,6 +1536,9 @@ def _requests(search, t_begin, whole=None):
             n["kept"] += 1
             lit_[w2.key()] = dg2
 
+    size = {False: TOGETHER, True: TOGETHER}    # answers in one tape (see
+    #             through()): before the end of a run's input, and after it
+
     def pick(op):
         """The run to go on from: of the witnesses (those of follow.py
         too) the one with most open outcomes that are asked for on the
@@ -1750,7 +1767,7 @@ def _requests(search, t_begin, whole=None):
                 for x, w in asks[k]:
                     # (where one had to go back to an earlier request this
                     # one is not where it was any more)
-                    if x in lost or vain == VAIN \
+                    if x in lost or vain == (VAIN if took else 1) \
                             or n.get("gate_back", 0) > back:
                         got = None
                     else:
@@ -1872,7 +1889,9 @@ def _requests(search, t_begin, whole=None):
         worth = search.wanted()
         rows = sorted(plan.items(), key=lambda x: (
             -worth.get(x[0], 0), len(x[1])))
-        size, asked = {False: TOGETHER, True: TOGETHER}, set()
+        asked = set()
+        for kind in size:
+            size[kind] = max(size[kind], 2)
         for i, (x, parts) in enumerate(rows):
             if x in g.covered or time.time() > until:
                 continue

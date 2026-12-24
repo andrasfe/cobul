@@ -1698,13 +1698,15 @@ def test_known_runs_are_looked_at_in_the_time_there_is(monkeypatch):
     assert d.in_time(0.5) == d.in_time(-5.0) == 2
 
 
-def test_a_stall_report_says_nothing_of_the_program(tmp_path):
+def test_a_stall_report_says_nothing_of_the_program(tmp_path, monkeypatch):
     """stalls.txt: what outcomes wait for and what was tried, with no
     word of the program in it; stalls.jsonl has the lines.  Rounds are
-    added up."""
+    added up.  (Without reach.py, which shows that no input takes the one
+    outcome that is open here: a large program may have it out of time.)"""
     pytest.importorskip("z3")
     import stalls
     import witgen
+    monkeypatch.setattr(witgen.Gen, "find_unreachable", lambda *a, **k: None)
     out = tmp_path / "out"
     source = own_program("ERRANDS")
     witgen.main(["--source", str(source), "--out", str(out), "--seconds",

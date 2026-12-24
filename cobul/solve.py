@@ -454,7 +454,8 @@ class Machine:
             self.give_up(s, "PERFORMs too deep")
             self.where.pop()
             return None
-        jumps, done, visits = {}, None, {}
+        jumps, done, visits, back = {}, None, {}, None
+        unsure, came = {}, {}       # rounds an input decided on; guards
         while True:
             if s is None:
                 # go on at the earliest place something jumped to
@@ -463,6 +464,7 @@ class Machine:
                     break
                 pos = min(at[x] for x in todo)
                 visits[pos] = visits.get(pos, 0) + 1
+                back = pos
             if pos >= len(code):
                 self.ended.append(s.guard)
                 s = None
@@ -477,10 +479,19 @@ class Machine:
                     if s is not None and visits.get(pos, 0) > ASK \
                             and self.feasible and not self.feasible(s.guard):
                         s = None
-                    if s is not None and visits.get(pos, 0) > (
-                            LOOPS if type(s.guard) is N else self.rounds):
-                        self.give_up(s, f"line {self.line}: loop")
-                        s = None
+                    # (a round that nothing left the loop in, whatever is
+                    # given, is none of those whose end depends on inputs)
+                    if s is not None:
+                        open_ = type(s.guard) is N
+                        if back == pos and open_ \
+                                and s.guard is not came.get(pos):
+                            unsure[pos] = unsure.get(pos, 0) + 1
+                        back, came[pos] = None, s.guard
+                        if unsure.get(pos, 0) > LOOPS and open_ \
+                                or visits.get(pos, 0) > (
+                                    ROUNDS if open_ else self.rounds):
+                            self.give_up(s, f"line {self.line}: loop")
+                            s = None
             elif "ret" in x:
                 if thru is not None and x["ret"] == thru:
                     done, s = join(done, s), None
@@ -787,7 +798,7 @@ class Machine:
         """Level k of PERFORM VARYING ... AFTER ..."""
         if k == len(varying):
             return self.once(x, s, jumps)
-        v, out, n = varying[k], None, 0
+        v, out, n, unsure = varying[k], None, 0, 0
         nxt = varying[k + 1] if k + 1 < len(varying) else None
         while s is not None:
             if nxt and "name" in nxt:
@@ -811,9 +822,10 @@ class Machine:
                 s = None        # no input makes it go round once more
                 break
             open_ = type(s.guard) is N and yes is not None
-            if n > (self.rounds if not open_ else 2 if self.wide else
-                    NESTED if self.inside and len(T._made) > MANY
-                    else LOOPS):
+            unsure += open_     # (those before it were as they were)
+            if unsure > (2 if self.wide else
+                         NESTED if self.inside and len(T._made) > MANY
+                         else LOOPS) if open_ else n > self.rounds:
                 out = join(out, self.wider(x, varying, k, s, jumps))
                 break
             if not x["after"]:
