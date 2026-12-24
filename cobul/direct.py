@@ -115,6 +115,35 @@ def step_text(text, by):
     return None
 
 
+def holds(cond, has):
+    """Does a condition hold where the items of `has` hold what it says
+    (item -> its text or its whole number, None: not known)?  None: that
+    does not say it."""
+    if not isinstance(cond, dict):
+        return None
+    for op, sure in (("and", False), ("or", True)):
+        if op in cond:
+            got = [holds(c, has) for c in cond[op]]
+            return sure if sure in got else None if None in got else not sure
+    if "not" in cond:
+        v = holds(cond["not"], has)
+        return None if v is None else not v
+    if "cmp" not in cond:
+        return None
+    a, b = ((has.get(x["f"]) if isinstance(x, dict) and list(x) == ["f"]
+             else Static.whole(x) if isinstance(x, dict) and "n" in x
+             else x.get("s") if isinstance(x, dict) and "s" in x
+             else "" if isinstance(x, dict) and x.get("c") == "space"
+             else None) for x in (cond.get("l"), cond.get("r")))
+    if a is None or b is None or isinstance(a, str) != isinstance(b, str):
+        return None
+    if isinstance(a, str):
+        n = max(len(a), len(b))
+        a, b = a.ljust(n), b.ljust(n)
+    return {"=": a == b, "<>": a != b, "<": a < b, "<=": a <= b, ">": a > b,
+            ">=": a >= b}.get(cond["cmp"])
+
+
 class Static:
     """What the code says without being run: which decision encloses
     which, and which items the statements under a decision write."""
@@ -137,6 +166,10 @@ class Static:
                 self.status[f["name"]] = r[:3]
         self.sets = []          # every write: (range, what a MOVE brings,
         #                         arm it is right under, label, its place)
+        self.fixed = {}         # arm -> [(range, the literal a MOVE
+        #                         right under it puts there, "init" for an
+        #                         INITIALIZE, None for anything else)]
+        self._fits = {}         # fits()
         self._site_above = {}
         self._set_at = {}       # decision -> set_at()
         self.copies = []        # (record, from, to) <- (record, from, size, item)
@@ -476,7 +509,7 @@ class Static:
                 self.items_in(v, out)
         return out
 
-    def wrote(self, operand, stack, label, what=None):
+    def wrote(self, operand, stack, label, what=None, fixed=None):
         r = self.ranges(operand)
         if r is None:
             return
@@ -487,6 +520,7 @@ class Static:
             self.arm_w.setdefault(arm, set()).add(r)
         if stack:
             self.own_w.setdefault(stack[-1], set()).add(r)
+            self.fixed.setdefault(stack[-1], []).append((r, fixed))
             if self._feed is not None:
                 self.arm_feed.setdefault(stack[-1], self._feed)
 
@@ -603,13 +637,14 @@ class Static:
                                          stack[-1] if stack else None,
                                          self._feed))
                 self.wrote(o, stack, label, repr(b.get("from"))
-                           if b["op"] == "move" else None)
+                           if b["op"] == "move" else None,
+                           b.get("from") if b["op"] == "move" else None)
                 r = self.ranges(o)
                 if r is not None:
                     self.defs.append((r, reads | self.items_in(
                         o.get("subs") if isinstance(o, dict) else None, set())))
         elif "init" in b:
-            self.wrote(b["init"], stack, label)
+            self.wrote(b["init"], stack, label, fixed="init")
         elif "call" in b:
             for a in b.get("args") or []:
                 if isinstance(a, dict) and a.get("by") == "reference":
@@ -1012,6 +1047,57 @@ class Static:
             self._set_under[d] = got
         return got
 
+    def fits(self, d, way, arm):
+        """Can what is written right under an arm make a decision go
+        that way?  True: a value is brought in there, or a fixed one is
+        put there that does; False: only fixed ones that do not; None:
+        it is not known (it is worked out, or it is written by what is
+        performed from there)."""
+        key = d, way, arm
+        if key in self._fits:
+            return self._fits[key]
+        rs = {f: r for f in self.fields_of.get(d, ())
+              if (r := self.ranges({"f": f}))}
+        got, seen = False, False
+        if self.copied_under(arm, list(rs.values())):
+            got = True
+        else:
+            for (root, lo, hi), what in self.fixed.get(arm, ()):
+                has = {}
+                for f, (r2, l2, h2) in rs.items():
+                    if r2 == root and l2 < hi and lo < h2:
+                        seen = True
+                        has[f] = self.put(f, what, l2 - lo, hi - lo) \
+                            if lo <= l2 and h2 <= hi else None
+                if has:
+                    v = holds(self.cond.get(d), has)
+                    if v is way:
+                        got = True
+                        break
+                    if v is None:
+                        got = None
+            if not seen:
+                got = None
+        self._fits[key] = got
+        return got
+
+    def put(self, fid, what, at, size):
+        """What an item holds (its text or its number) after a fixed
+        value is put into the `size` bytes it is in at `at`, or None"""
+        f = self.t.fields[fid]
+        number = f["type"] == "numeric"
+        if what == "init":
+            return 0 if number else " " * f["size"]
+        if not isinstance(what, dict):
+            return None
+        if what.get("c") == "space":
+            return None if number else " " * f["size"]
+        if number:
+            return self.whole(what) if at == 0 and size == f["size"] else None
+        if isinstance(what.get("s"), str):
+            return what["s"].ljust(size)[at:at + f["size"]]
+        return None
+
     def set_at(self, d):
         """Where something a decision tests is written, all over the
         program: [(what a MOVE brings or None, the arm it is right
@@ -1298,6 +1384,10 @@ class Direct:
         self.hurried = False        # ... as this one was, in a part of it
         self.stuck_one = None       # (the time of one such run, its latest end)
         self.failed = {}            # pursuits that took nothing (turns())
+        self.strays = {}            # what only runs that do not end take ->
+        #                             one of them (stray())
+        self.led = set()            # ... those looked at (follow.py's led_out)
+        self.far = ()               # the trail of the run unstick() was at
         self.pair_secs = 0.0        # time given to two inputs at once
         self.range_secs = 0.0       # time given to ranges (ranged)
         self.range_seen = {}        # (decision, way) -> times worked out
@@ -2374,9 +2464,12 @@ class Direct:
             if self.once_more:
                 # (nothing else is left to do: see again_for())
                 share = float("inf")
-            if unstick and not dg.get("end") and self.unstuck < UNSTICK \
-                    and time.time() < g.deadline \
-                    and self.stuck_secs < share:
+            if not unstick or dg.get("end"):
+                continue
+            if self.unstuck >= UNSTICK or time.time() >= g.deadline \
+                    or self.stuck_secs >= share:
+                self.stray(w, dg.get("trail", ()))
+            else:
                 # (runs that do not end get a share of the time, and each
                 # of them a little of it: in a large program what is done
                 # for them would take all of it)
@@ -2398,6 +2491,7 @@ class Direct:
                 # long as that by itself; see unstick())
                 self.stuck_one = (one, min(was, left))
                 asked, got, self.hurried = w.clone(), None, False
+                self.far = dg.get("trail", ())
                 try:
                     got = self.unstick(w, dg)
                 finally:
@@ -2409,7 +2503,19 @@ class Direct:
                 if got is not None:
                     w.results, digests[i] = got[0].results, got[1]
                     w.rules = list(got[0].rules)
+                else:
+                    self.stray(asked, self.far)
         return digests
+
+    def stray(self, w, trail):
+        """A run that does not end and that nothing here ended: kept, if
+        it takes an outcome that no run that ends does (follow.py's
+        led_out() asks for its way out)"""
+        g = self.g
+        new = frozenset(x for x in set(map(tuple, trail))
+                        if x not in g.covered and g.is_goal(x[0]))
+        if new and new not in self.strays and new not in self.led:
+            self.strays[new] = w.clone()
 
     def again_for(self, wits):
         """plays(), for runs that did not end and were let go of for
@@ -2494,6 +2600,8 @@ class Direct:
             self.replayed(depth)
             trail = [(e["id"], e["outcome"]) for e in r.events
                      if e.get("ev") == "decision" and e.get("prog") == g.program]
+        if not depth:
+            self.far = trail
         tail = trail[-4000:]
         if len(tail) < 50:
             return None

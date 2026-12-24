@@ -1119,6 +1119,8 @@ PURSUE = 4          # ... and of the runs made from one run
 # followed (0: not at all), and the share of the time for that
 U_EACH = int(os.environ.get("FOLLOW_PAST", 3))
 U_SHARE = 0.3
+LED_SHARE = 0.2     # ... for the way out of loops that runs stay in
+LED_ON = 3          # times such a run is gone on with that does not end yet
 U_SHORT = 3         # runs gone on from for an outcome, before the one
 #                     that was just followed (Search.from_which)
 U_ASKED = 3         # runs an outcome was asked on
@@ -1770,7 +1772,9 @@ class Search:
         self.followed_as = None     # the digest of the run followed last
         # runs followed past their records (unroll.py)
         self.graph = None
-        self.ustats = dict(t_unmade=0.0, passes=0, questions=0, answers=0, runs=0, kept=0,
+        self.ustats = dict(t_unmade=0.0, t_led=0.0, led=0, led_runs=0, led_passes=0,
+                           led_kept=0, passes=0, questions=0, answers=0,
+                           runs=0, kept=0,
                            took=0, choices=0, t_pass=0.0, t_ask=0.0,
                            t_run=0.0, gates=0, puts=0, put_kept=0)
         self.asked_on = {}          # outcome -> runs it was asked on
@@ -2630,6 +2634,90 @@ class Search:
             self.new.append(w2)
         return x in trail
 
+    def led_out(self, until, idle=False):
+        """Runs that do not end and take what no run that ends does
+        (direct.py's strays, whichever search made them): followed past
+        their input toward the way out of the loop they stay in, and to
+        the end of the program (unroll.py).  A loop that asks a routine
+        for the next thing until it is told that there is no more, one
+        such loop in another: what tells it so is asked for, with
+        everything that is on the way to it.  That is the way on for
+        all that comes after the loop, and nothing else gives it.  Is
+        there a run to follow now?"""
+        import unroll as U
+        g, d, st = self.g, self.direct, self.ustats
+        if self.graph is None:
+            self.graph = U.Graph(self.p, g.ends)
+        log = g.log if os.environ.get("FOLLOW_TRACE") else None
+        while d.strays and time.time() < until - 1 and (
+                idle or st["t_led"] <= LED_SHARE * self.own_time() + 1.0):
+            t0 = time.time()
+            # (the one that has most of what is open)
+            key = max(d.strays, key=lambda k: (len(k - g.covered), -len(k)))
+            w = d.strays.pop(key)
+            d.led.add(key)
+            if not key - g.covered:
+                continue
+            st["led"] += 1
+            w2 = w
+            for _ in range(LED_ON):
+                w2 = self.led_on(w2, key, until, log)
+                if w2 is None or not w2.stays:
+                    break
+            if w2 is None and time.time() > until - 1:
+                # (it was out of time, not of ways: again the next time)
+                d.strays[key] = w
+                d.led.discard(key)
+            st["t_led"] += time.time() - t0
+        return bool(self.new)
+
+    def led_on(self, w, key, until, log):
+        """(led_out(): one run led to its end.  The run made of it:
+        w.stays, if it does not end either)"""
+        import unroll as U
+        g, d, st = self.g, self.direct, self.ustats
+        r = d.partial(w)
+        node = d.as_node(w, r.events, r.externals)
+        trail, ext = node.trail, node.ext
+        # (what it was given, up to the first thing there was none for
+        # after the last there was)
+        res = node.wit.results
+        last = max((i for i, x in enumerate(res) if x.get("fields")
+                    and str(x.get("status", "00"))[:1] == "0"), default=-1)
+        f = node.wit.clone()
+        f.id, f.results = w.id, res[:last + 2]
+        w1 = w.clone(w.origin)
+        w1.id = w.id
+        # (what it took that no other run does, in the order it did:
+        # what of that comes after its input ended is asked for again)
+        first = {}
+        for i, x in enumerate(trail):
+            if x in key and x not in g.covered:
+                first.setdefault(x, i)
+        want = [x for x, i in sorted(first.items(), key=lambda y: y[1])
+                if ext[i] > last + 1 and x[0] in self.graph.test]
+        w2 = U.leave(self, w1, f, trail, set(self.open()), log, until, want)
+        if w2 is None or w2.key() in self.done:
+            return None
+        self.done.add(w2.key())
+        dg = d.plays([w2], unstick=False)[0]
+        st["led_runs"] += 1
+        w2.stays = not dg.get("end")
+        if log:
+            log(f"unroll: led out: the run "
+                f"{'does not end' if w2.stays else 'ends'}, "
+                f"{len(dg.get('trail', ()))} decisions")
+        if not w2.stays:
+            if not g.shows_new(dg) or g.consider(
+                    w2, dg, f"a run from w{w.id or 0:04d} that did not end, "
+                    f"led to its end", how="follow") is None:
+                return None
+            st["led_kept"] += 1
+            w2.depth = 0
+            w2.flipset = self.flipped(w2)
+            self.new.append(w2)
+        return w2
+
     def read_by(self, m, f, c):
         """The READ that gave the record a condition of the followed
         run read (the last of them, where it read several): its number
@@ -3412,17 +3500,22 @@ class Search:
                         g.consider(w, dg, w.origin or "given", how="follow")
             log(f"follow: {len(rows)} witnesses given, {len(g.witnesses)} "
                 f"kept: {len(g.covered)} outcomes")
-        if not g.witnesses:
+        if not g.witnesses and not dr.strays:
             zero = Witness(origin="nothing set")
             dg = self.plays([zero])[0]
             if dg.get("end"):
                 g.consider(zero, dg, "nothing set", how="follow")
+        self.queue, self.new = [], []
+        self.took, self.turn_at = 0.0, None     # own_time()
+        if not g.witnesses and dr.strays:
+            # (a loop that waits for an input to say that there is no
+            # more: the first run is one that is told so)
+            self.led_out(g.t0 + seconds, True)
+            self.new = []
         if not g.witnesses:
             log("follow: the run with nothing set does not end, and no "
                 "other is known")
             return False
-        self.queue, self.new = [], []
-        self.took, self.turn_at = 0.0, None     # own_time()
         self.queued = 0             # witnesses of g that are in the queue
         return True
 
@@ -3458,6 +3551,11 @@ class Search:
             open_ = self.open()
             if not any(g.is_goal(d) for d, _ in open_):
                 break
+            if self.led_out(until):
+                self.queue.extend(self.new)
+                self.new = []
+                self.queued = len(g.witnesses)
+                continue
             w = self.pick(queue, open_)
             if w is None:
                 # Nothing is left to follow.  A run of an answer that
@@ -3466,6 +3564,11 @@ class Search:
                 # what direct.py gives it): with the time that is left
                 # it is made once more.
                 if self.unended and self.retried(until):
+                    continue
+                if self.direct.strays and self.led_out(until, True):
+                    self.queue.extend(self.new)
+                    self.new = []
+                    self.queued = len(g.witnesses)
                     continue
                 # Then the runs are followed past their records, for
                 # every outcome that is open, until one gives a run to
@@ -3625,6 +3728,10 @@ class Search:
                 f"the outcome, {u['kept']} kept; {u['puts']} times with a "
                 f"record put in before one the run had, {u['put_kept']} "
                 f"kept; {u['t_pass']:.1f} s")
+            log(f"unroll: {u['led']} runs that did not end were led out of "
+                f"the loop they stayed in: {u['led_runs']} run, "
+                f"{u['led_kept']} kept; {u['t_led']:.1f} s; "
+                f"{len(self.direct.strays)} more not looked at")
             log("unroll: the passes ended: " + "; ".join(
                 f"{n} {why}" for why, n in sorted(
                     self.uwhy.items(), key=lambda x: -x[1])[:10]))

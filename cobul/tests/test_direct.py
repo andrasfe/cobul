@@ -17,6 +17,7 @@ one outcome that no input takes; COSGN00C is a CICS program.
 """
 import json
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -1420,9 +1421,14 @@ def test_a_round_goes_on_from_where_the_one_before_was(tmp_path, capsys):
     first, then = tmp_path / "first", tmp_path / "then"
     common = ["--source", str(own_program("PERMIT")), "--method", "units",
               "--solvers", "0", "--threads", "2"]
-    # (too short for the sixteen fields)
-    witgen.main([*common, "--out", str(first), "--seconds", "5"])
-    kept = json.loads((first / "memory.json").read_text())
+    # (too short for the sixteen fields; on a busy machine too short for
+    # anything to be asked at all: longer then)
+    for seconds in (5, 10, 20):
+        shutil.rmtree(first, ignore_errors=True)
+        witgen.main([*common, "--out", str(first), "--seconds", str(seconds)])
+        kept = json.loads((first / "memory.json").read_text())
+        if kept["asked"]:
+            break
     assert kept["program"] == "PERMIT" and kept["asked"]
     witnesses = (first / "witnesses.jsonl").read_text()
     assert all(set(r) == {"decision", "way", "by", "entry", "results",
@@ -2319,3 +2325,47 @@ def test_runs_gone_on_from_have_a_share_of_the_followers_own_time():
     assert s.pick([many, on], {key}) is on
     s.turn_at = time.time() - 60
     assert 99 < s.own_time() < 102
+
+
+@pytest.mark.parametrize("method, values", [
+    ("units", ("GE", "GB")), ("units", ("QX", "ZP")), ("follow", ("GE", "GB"))])
+def test_loops_that_wait_to_be_told_there_is_no_more(tmp_path_factory, method,
+                                                     values):
+    """programs/SEGLOOPS.cbl: a loop in a loop, each asking for the next
+    thing until a status says that there is none.  Once the cards that
+    give the status are used up every request is "fine", so the run with
+    nothing set never ends, nor does any other that goes into the loops.
+    Such a run is led past its input to its end (unroll.leave()): what
+    is wanted at the loop's test is followed back to what sets it.  (No
+    outcome at all without this.)  Which values the status has is the
+    program's own: with others it is the same."""
+    pytest.importorskip("z3")
+    d = tmp_path_factory.mktemp("segloops")
+    text = own_program("SEGLOOPS").read_text()
+    assert text.count("'GE'") == 1 and text.count("'GB'") == 2
+    (d / "SEGLOOPS.cbl").write_text(text.replace(
+        "'GE'", f"'{values[0]}'").replace("'GB'", f"'{values[1]}'"))
+    out, rep = search(tmp_path_factory, "seg", d / "SEGLOOPS.cbl",
+                      method=method, seconds=60, more=("--seed", "1"))
+    assert rep["outcomes_possible"] == 42
+    assert rep["outcomes_covered"] >= 37
+    assert rep["stats"]["real_mismatch"] == 0
+    assert "that did not end, led to its end" in log_of(out)
+
+
+def test_what_a_fixed_value_makes_of_a_condition():
+    """direct.holds(): a condition where items hold a known value"""
+    from direct import holds
+    eq = {"cmp": "=", "l": {"f": 1}, "r": {"s": "GE"}}
+    assert holds(eq, {1: "GE"}) is True and holds(eq, {1: "  "}) is False
+    assert holds(eq, {}) is None and holds(eq, {1: None}) is None
+    neither = {"and": [{"cmp": "<>", "l": {"f": 1}, "r": {"c": "space"}},
+                       {"cmp": "<>", "l": {"f": 1}, "r": {"s": "GB"}}]}
+    assert holds(neither, {1: "GE"}) is True
+    assert holds(neither, {1: "  "}) is False
+    assert holds({"or": [eq, {"cmp": ">", "l": {"f": 2}, "r": {"n": "5"}}]},
+                 {2: 6}) is True
+    assert holds({"not": eq}, {1: "GE"}) is False
+    # (what is not one item against a literal is not known)
+    assert holds({"cmp": "=", "l": {"f": 1, "off": {"n": "0"}},
+                  "r": {"s": "G"}}, {1: "GE"}) is None

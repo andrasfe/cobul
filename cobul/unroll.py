@@ -62,11 +62,17 @@ MOST = 4096             # ... where those were too few: twice as many
 #                         each time, up to this
 ASKED = 600             # questions, a pass
 ARRIVALS = 6            # times the gate is come to and not turned, a pass
+VAIN = 8                # times a question that had no answer is asked again
+#                         in a loop, with no record more
+LAPS = 300              # times round a loop when no more records are given
 AGAIN = 40              # times round a loop that is to be left and is not
+FEW_TIMES = 10          # ... on the first passes of leave()
 PASSES = 8              # passes for one gate from one run
 GATE_SECONDS = 3.0      # ... and their time, at least
 WRITERS = 4             # ways that write what a decision tests, tried for it
 DEEP = 5                # outcomes gone toward in a row, the gate with them
+AGAINST = 2             # ways gone that stood against an outcome, turned
+OUT = 8                 # ... and after the gate, on the way to the run's end
 MADE = 4                # decisions that made what a decision tests what it
 #                         is: so many are to go the other way
 PASS_SECONDS = 4.0      # one pass, at least
@@ -442,11 +448,17 @@ class Unroll(FL.Follow):
         self.had = False            # the gate's outcome is had: now to the end
         self.loops = False          # ... and it does not come to it
         self.again = {}             # (decision, way) not to be had -> times
+        self.vain = {}              # decision whose other way was asked for in
+        #                             vain -> (records then, times in a row)
+        self.laps = {}              # decision -> times, since there are no more
+        #                             records to give
         self.missed = None          # (choices made, outcome, place in the
-        #                              trail) come to, not turned
+        #                              trail, core) come to, not turned
         self.failed = []            # (choices made, decision, way, outcome
-        #                              gone toward, place in the trail)
-        #                              wanted and not to be had
+        #                              gone toward, place in the trail,
+        #                              core) wanted and not to be had
+        self.core = []              # the ways gone before that stood against
+        #                             what was asked for last, the last first
         self.changed = set()
         self.phantoms = []          # (first status byte, first record byte, n)
         self.st_was = {}            # first status byte -> the status it had
@@ -688,10 +700,30 @@ class Unroll(FL.Follow):
             s.add(self.z3.Implies(b, self.zc(c if v else T.inv(c))))
             self.kept.append(b)
 
+    def against(self, s):
+        """The ways gone at decisions before that the solver names
+        against what it was asked: [(decision, the other way)], the last
+        first"""
+        try:
+            names = [str(b) for b in s.unsat_core()]
+        except self.z3.Z3Exception:
+            return []
+        out = []
+        for i in sorted((int(b[1:]) for b in names if b[:1] == "c"),
+                        reverse=True):
+            at = self.pc[i][3] if i < len(self.pc) else -1
+            n = self.pc[i][2] if i < len(self.pc) else None
+            if n is not None and n >= 0 and 0 <= at < len(self.trail):
+                x = self.trail[at]
+                if x[0] == n and (n, not x[2]) not in out:
+                    out.append((n, not x[2]))
+        return out
+
     def repair(self, goal):
         """Inputs that do not exist yet with which `goal` holds and the
         path so far is kept: the values beside them become those.  Only
         the inputs the goal reads are changed where that is enough."""
+        self.core = []
         if known(goal):
             return bool(goal)
         if self.ev(goal):
@@ -722,6 +754,7 @@ class Unroll(FL.Follow):
                 s.pop()
                 self.nq += 1
                 if not self.goes(s, free):
+                    self.core = self.against(s)
                     return False
                 model = s.model()
                 asked = self.zfree
@@ -769,7 +802,8 @@ class Unroll(FL.Follow):
             self.tnode = self.graph.test.get(self.target[0])
             return True
         self.arrivals += 1
-        self.missed = (len(self.choices), self.target, len(self.trail))
+        self.missed = (len(self.choices), self.target, len(self.trail),
+                       self.core)
         if self.arrivals >= ARRIVALS:
             self.why = f"decision {self.target[0]} was come to and not turned"
             raise Stop
@@ -854,7 +888,7 @@ class Unroll(FL.Follow):
             if keep is False:
                 if len(self.failed) < 8:
                     self.failed.append((k, n, not v, self.target,
-                                        len(self.trail)))
+                                        len(self.trail), []))
                 self.again[n, v] = self.again.get((n, v), 0) + 1
                 if self.again[n, v] > AGAIN:
                     self.why = f"a loop is not left at decision {n}"
@@ -873,6 +907,12 @@ class Unroll(FL.Follow):
         if self.nq >= self.asked_most:
             self.why = "too many questions"
             raise Stop
+        if self.more <= 0:
+            self.laps[n] = self.laps.get(n, 0) + 1
+            if self.laps[n] > LAPS:
+                self.why = f"a loop is not left at decision {n}"
+                self.loops = True
+                raise Stop
         if keep is None:
             self.why = f"decision {self.target[0]} is not come to from " \
                 f"decision {n}"
@@ -883,9 +923,19 @@ class Unroll(FL.Follow):
                 went = not v
             else:
                 self.failed.append((k, n, not v, self.target,
-                                    len(self.trail)))
+                                    len(self.trail), self.core))
                 if dv >= INF:
                     self.why = f"no way on at decision {n}"
+                    raise Stop
+                # (round a loop that is to be left, with no record more
+                # than the last time: what was not to be had then is
+                # not to be had now, a few times at most)
+                last, times = self.vain.get(n, (-1, 0))
+                times = times + 1 if last == len(self.phantoms) else 1
+                self.vain[n] = len(self.phantoms), times
+                if times > VAIN:
+                    self.why = f"a loop is not left at decision {n}"
+                    self.loops = True
                     raise Stop
         self.again.pop((n, not went), None)
         self.had_after(n, went)
@@ -931,7 +981,7 @@ class Unroll(FL.Follow):
                 went = not is_ok
             else:
                 self.failed.append((k, n, not is_ok, self.target,
-                                    len(self.trail)))
+                                    len(self.trail), self.core))
         self.choices.append((k, n, went, is_ok, keep is False,
                              do if went == is_ok else dv))
 
@@ -959,6 +1009,11 @@ WINDOW = 4              # records that do not exist whose bytes can still be
 LIT = 20000             # questions, for a run given input to its end
 LOST = 40               # ... of its own decisions not had, in a row: its end
 IDLE = 512              # ... records read without coming to its next one
+ARMS = 64               # ways that write what a decision tests (Leave)
+WANTS = 24              # decisions wanted another way at a time
+COUNTS = 20000          # rounds of a loop that nothing but its step ends
+BACK = 3                # ... and records it was given taken back for that
+LEFT = 400              # records for a run that is led to its end
 STAYS = 3               # times a loop is not left before the READ in it
 #                         is let find the end, where that writes what the
 #                         loop tests
@@ -1065,6 +1120,9 @@ class Relight(Unroll):
                     # what was given before it is what it is from here on
                     self.renew()
         return got
+
+    def against(self, s):
+        return []                   # (its conditions have other names)
 
     def renew(self):
         """A solver of its own for the records from the begun-th on:
@@ -1371,6 +1429,397 @@ class Relight(Unroll):
             self.must(good, True)
 
 
+class Leave(Unroll):
+    """A run that does not end, followed past its input to its end.
+
+    It goes round a loop that waits to be told that there is no more,
+    and what it is given when its input is used up says "fine" each
+    time.  Every READ that gave nothing gives a record that does not
+    exist, the values say the way as long as the run comes nearer to
+    its end so, and what is not had says itself what it lacks (want()):
+
+    - the test of a loop that is to be left and is not, for it reads
+      nothing that can be asked for (a flag): the ways under which
+      something is written that it tests are gone toward from then on;
+    - such a way, at its own decision, when that reads nothing that can
+      be asked for either (a status that was not given yet): the ways
+      that write what that one tests, in the same way;
+    - a way that was asked for and is not to be had: the ways gone
+      before it that the solver names against it, the other way, the
+      next time they are come to.
+
+    What was wanted last is gone toward first, and is forgotten, with
+    all that was wanted for it, once it is had.  So one pass finds the
+    way out of a loop in as many rounds as things have to be told, and
+    of the loops around it and after it."""
+    asked_most = LIT
+
+    def __init__(self, *a, static, first=(), new=(), again=AGAIN,
+                 on=False, **k):
+        self.static = static
+        self.patience = again          # times a way is wanted and not had
+        self.onward = on                # toward(): on to what a way waits for
+        self.first = set(first)     # outcomes to be had on the way
+        self.new = new              # outcomes no run has taken
+        self.wants = {}             # decision -> the way wanted, for which
+        #                             decision, times not had; the last last
+        self.arms = {}              # decision -> the ways that write what it
+        #                             tests: [(way, its place)]
+        self.gone = {}              # (decision, such a way) -> times it was
+        #                             gone, or gone toward, and gave nothing
+        self.aimed = {}             # decision -> the way gone toward for it
+        self.idle = {}              # decision of a loop no way ends -> rounds
+        self.stood = {}             # (loop, way in it) -> in_here()
+        self.ready = set()          # decisions wanted for which a way that
+        #                             can make them go so was gone since
+        super().__init__(*a, targets=[(None, None)], **k)
+        self.merge = False          # (each decision is steered: Relight)
+        self.had, self.why = True, "the run ended"
+        self.target, self.tnode = (None, None), self.graph.final
+
+    def arms_of(self, n):
+        got = self.arms.get(n)
+        if got is None:
+            # (those right under which it is written, then those that
+            # perform something that writes it)
+            arm, right = self.graph.arm, set(self.static.writers(n))
+            got = self.arms[n] = [
+                (a, arm[a], a not in right) for a in self.static.set_arms(n)
+                if a in arm and a[0] != n][:ARMS]
+        return got
+
+    def want(self, n, way, of=None):
+        """The decision n is to go `way` and did not (of: for which)"""
+        was = self.wants.get(n)
+        arms = self.arms_of(n)
+        if of is None and not arms:
+            # (a loop that nothing but its own step ends: it counts)
+            self.idle[n] = self.idle.get(n, 0) + 1
+            if self.idle[n] > COUNTS:
+                self.stay(n)
+            return
+        times = was[2] + 1 if was is not None and was[0] == way else 1
+        if of is None or was is None:
+            if times > self.patience:
+                self.stay(n)
+        elif times > self.patience:
+            return
+        if was is None and len(self.wants) >= WANTS:
+            return
+        self.ready.discard(n)
+        arm = self.aimed.pop(n, None)
+        if arm is not None:
+            self.gone[n, arm] = self.gone.get((n, arm), 0) + 1
+        # (after all others, with what is wanted for it after it: that
+        # is to be had before it)
+        self.wants[n] = (way, was[1] if was is not None else of, times)
+        for x in [n, *self.under(n)]:
+            self.wants[x] = self.wants.pop(x)
+
+    def under(self, n):
+        """What is wanted for the decision n, or for that, and so on"""
+        got = []
+        for x, w in self.wants.items():
+            y = w[1]
+            for _ in self.wants:
+                if y == n:
+                    got.append(x)
+                    break
+                y = self.wants[y][1] if y in self.wants else None
+        return got
+
+    def stay(self, n):
+        self.why = f"a loop is not left at decision {n}"
+        self.loops = True
+        raise Stop
+
+    def is_had(self, n):
+        """(what was wanted for it is not wanted any more)"""
+        self.idle.pop(n, None)
+        for x in [*self.under(n), n]:
+            self.wants.pop(x, None)
+            self.ready.discard(x)
+
+    def toward(self, here, there):
+        """Of two places to go on at, the one from which something
+        wanted is written soonest: (is it the second, for which
+        decision, the way that writes it), or None.  What was wanted
+        last comes first; of the ways that write it those that can make
+        it go as wanted (Static.fits), gone least often, that no run has
+        gone, and the nearest.  Once such a way was gone: the decision
+        itself, before something else is written there.  With `on`: where
+        that way is wanted itself, for whichever decision, what writes
+        what its own decision tests comes before it."""
+        for n in reversed(self.wants):
+            got, seen = None, set()
+            while n is not None and n not in seen:
+                seen.add(n)
+                best = self.nearest(n, here, there)
+                if best is None:
+                    break
+                got = best[1], n, best[2]
+                if best[2] is None:
+                    break
+                d, way = best[2]
+                n = d if self.onward and self.wants.get(d, (None,))[0] is way \
+                    else None
+            if got is not None:
+                if got[2] is not None:
+                    self.aimed[got[1]] = got[2]
+                return got
+        return None
+
+    def in_here(self, n, here, there):
+        """Is a loop to be stayed in for now, for something wanted is
+        written in it?  (Not more than a few times for the same.)"""
+        best = self.toward(here, there)
+        if best is None or best[0] or best[2] is None:
+            return False
+        key = n, best[2]
+        self.stood[key] = k = self.stood.get(key, 0) + 1
+        if k % (STAYS + 1):
+            return True
+        self.gone[best[1], best[2]] = self.gone.get(best[1:], 0) + 1
+        return False
+
+    def nearest(self, n, here, there):
+        """toward(), for one decision: (how good, is it the second of
+        the two places, the way that writes what it tests), or None;
+        that way is None where the decision itself is gone toward"""
+        best, way = None, self.wants[n][0]
+        if n in self.ready:
+            place = self.graph.test.get(n)
+            for fwd in (True, False):       # (round a loop again: if it must)
+                ds = [INF if a is None or place is None else
+                      self.distance(a, fwd, tnode=place)
+                      for a in (here, there)]
+                if min(ds) < INF:
+                    return min(ds), ds[1] < ds[0], None
+        for arm, place, far in self.arms_of(n):
+            fits = self.static.fits(n, way, arm)
+            for other, a in ((False, here), (True, there)):
+                if a is None:
+                    continue
+                d = 0 if a == place else \
+                    1 + self.distance(a, True, tnode=place)
+                if d < INF:
+                    k = (fits is False, self.gone.get((n, arm), 0),
+                         not fits, far, arm not in self.new, d, other)
+                    if best is None or k < best[0]:
+                        best = k, other, arm
+        return best
+
+    def go(self, n, v, free, goal, other):
+        """At a decision with something said about the way to go: the
+        way it goes.  goal: what makes it go the other way."""
+        w = self.wants.get(n)
+        if w is not None:
+            if v == w[0] or free and self.ask(goal, n):
+                self.is_had(n)
+                return w[0]
+            self.want(n, w[0])
+            return v
+        if not free:
+            return v
+        if other and self.ask(goal, n):
+            return not v
+        return v
+
+    def ask(self, goal, n):
+        """repair(); where it is not to be had, what stands against it
+        is wanted the other way"""
+        if self.nq >= self.asked_most:
+            self.why = "too many questions"
+            raise Stop
+        if self.repair(goal):
+            return True
+        for d, way in reversed(self.core[:AGAINST]):
+            if d != n and d not in self.wants:
+                self.want(d, way, n)
+        return False
+
+    def passed(self, n, went):
+        """(a way that writes something wanted was gone)"""
+        for x, w in self.wants.items():
+            for arm, _, far in self.arms_of(x):
+                if arm == (n, went):
+                    self.aimed[x] = arm
+                    fits = self.static.fits(x, w[0], arm)
+                    if fits or fits is None and not far:
+                        self.ready.add(x)
+        self.first.discard((n, went))
+
+    def steer(self, n, c, s):
+        if self.free0 is None or n is None or n < 0 or self.merging:
+            return
+        if time.time() > self.until_:
+            self.why = "its time was up"
+            raise Stop
+        g, v = self.graph, bool(self.ev(c))
+        av, ao = g.arm.get((n, v)), g.arm.get((n, not v))
+        free = not known(c) and self.top(c) >= self.free0
+        keep = self.as_values(av, ao, self.tnode)
+        if keep is None:
+            self.why = f"the end is not come to from decision {n}"
+            raise Stop
+        k, goal = len(self.choices), T.inv(c) if v else c
+        if keep is False:
+            # (the test of a loop, or a way from which there is no end)
+            if n not in self.wants and self.in_here(n, av, ao):
+                went = v
+            elif free and self.ask(goal, n):
+                self.is_had(n)
+                went = not v
+            else:
+                self.want(n, not v)
+                went = v
+        else:
+            best = self.toward(av, ao) if n not in self.wants else None
+            other = best[0] if best is not None else \
+                (n, not v) in self.first and (n, v) not in self.first
+            went = self.go(n, v, free, goal, other)
+            if best is not None and best[2] == (n, not v) and went == v \
+                    and n not in self.wants and len(self.wants) < WANTS:
+                # (that way itself is what is wanted, and nothing can
+                # be asked, or what was asked is not to be had: what
+                # writes what it tests)
+                self.want(n, not v, best[1])
+        self.passed(n, went)
+        if free:
+            self.choices.append((k, n, went, v, went != v, 0))
+
+    def steer_file(self, x, good, exc, s):
+        if self.free0 is None or known(good) or self.top(good) < self.free0:
+            return
+        n, g = x.get("id", -1), self.graph
+        ok, on = g.farm.get(id(x), (None, None))
+        is_ok = bool(self.ev(good))
+        # (a record is there, if records are given at all or something
+        # is wanted; none, where that is what writes what is wanted
+        # and other ways did not give it)
+        to = self.there or bool(self.wants)
+        w = self.wants.get(n)
+        if w is not None:
+            to = not w[0]
+        for y, (_, _, times) in reversed(self.wants.items()):
+            arms = self.arms_of(y)
+            if any(a[0] == (n, True) for a in arms):
+                to = times < STAYS and any(a[0][0] != n for a in arms)
+                break
+        if self.distance(ok if to else on) >= INF:
+            to = not to
+        k = len(self.choices)
+        if to != is_ok:
+            goal = good if to else exc if not known(exc) else T.inv(good)
+            if self.ask(goal, n):
+                is_ok = to
+        if n is not None and n >= 0:
+            if w is not None and is_ok != w[0]:
+                self.is_had(n)
+            self.passed(n, not is_ok)
+        self.choices.append((k, n, is_ok, to, True, 0))
+        if is_ok:
+            # (the record is there, and stays: Relight)
+            self.must(good, True)
+
+    def against(self, s):
+        return Unroll.against(self, s)
+
+
+def leave(search, w, f, real, new, log=None, until=None, first=()):
+    """The run of w (f: as it was given; real: its decisions), which
+    does not end, led to its end (Leave): the witness to run, or None.
+    new: the outcomes no run has taken; first: those it is to take on
+    its way past its input, if it can.
+
+    Where the run asks for nothing more in its loop, what it was given
+    last may be why (a record that says there are none after it): it is
+    led on from before that record then, or from before the one before."""
+    f = bare(f)
+    if search.static is None:
+        return None
+    end = time.time() + 3 * max(PASS_SECONDS, search.seconds / 100)
+    end = end if until is None else min(end, until - 0.5)
+    for _ in range(BACK + 1):
+        w2, deaf = leave_(search, w, f, real, new, log, end, first)
+        if not deaf:
+            return w2
+        at = [i for i, r in enumerate(f.results) if r.get("_op") == "file"
+              and " READ" in r.get("_cmd", "")
+              and str(r.get("status", "00"))[:1] == "0"]
+        if not at:
+            return None
+        f2 = f.clone()
+        f2.id, f2.results, f, real = f.id, f.results[:at[-1]], f2, None
+    return None
+
+
+def leave_(search, w, f, real, new, log, end, first):
+    """leave(), with what the run was given as it is: (the witness or
+    None, does the run ask for nothing more in its loop?)"""
+    g, p, st = search.g, search.p, search.ustats
+    results, start, entry = search.given_to(w, f)
+    if start is None:
+        return None, False
+    stmts = [(r["_name"], r["_cmd"].partition(":")[2].split(" ")[1])
+             if r.get("_op") == "file" and r.get("_cmd") else None
+             for r in f.results]
+    graph = search.graph
+    graph.forget()
+    had = [r.get("status") for r in f.results]
+    one = max(PASS_SECONDS, search.seconds / 100)
+    # (each way to go about it for a few rounds first: one that gets
+    # out does so soon, one that does not goes round for good)
+    modes = [(True, first), (False, first), (True, ())] if first else \
+        [(True, ()), (False, ())]
+    modes = [(there, first_, on) for there, first_ in modes
+             for on in (False, True)]
+    for again, part in ((FEW_TIMES, 0.25), (AGAIN, 1.0)):
+        dead = []
+        for mode in modes:
+            there, first_, on = mode
+            if time.time() > end:
+                return None, False
+            T.reset()
+            t0 = time.time()
+            try:
+                m = Leave(p, {k: list(v) for k, v in start.items()}, results,
+                          entry, real, graph=graph, z3=search.z3, there=there,
+                          records=LEFT, seconds=one * part, stmts=stmts,
+                          had=had, static=search.static, first=first_,
+                          new=new, again=again, on=on)
+            except solve.Unsupported:
+                return None, False
+            try:
+                solve.deep(m.run, by=m.by)
+            except Stop:
+                pass
+            except Exception as e:      # noqa: BLE001
+                m.why = f"{type(e).__name__}: {e}"
+            got = m.why == "the run ended" and not m.loops and m.changed
+            st["led_passes"] += 1
+            st["questions"] += m.nq
+            if log:
+                log(f"unroll: w{w.id or 0:04d} led out"
+                    + (", records there" if there else "")
+                    + (", on to what a way waits for" if on else "") + ": "
+                    + ("an answer; " if got else "") + m.why
+                    + f"; {len(m.phantoms)} records that do not exist, "
+                    f"{len(m.choices)} choices "
+                    f"({sum(1 for c in m.choices if c[4])} asked), {m.nq} "
+                    f"questions, wanted {dict(list(m.wants.items())[-6:])}, "
+                    f"{time.time() - t0:.2f} s")
+            if got:
+                return FL.child_of(p, m, given_as(m, f, None),
+                                   m.answer()), False
+            if not m.phantoms and m.why != "the run ended":
+                return None, True
+            if m.why == "the run ended" or not m.wants:
+                dead.append(mode)       # (more time gives no more)
+        modes = [x for x in modes if x not in dead]
+    return None, False
+
+
 def bare(f):
     """f, its READs that got no record without one.  (A tape may say
     "no record" and have one all the same, left from the run it was
@@ -1460,7 +1909,7 @@ def given_as(m, f, put):
 
 
 def unroll(search, w, f, real, target, log=None, until=None, put=None,
-           first=(), only=False, passes=None, step=False):
+           first=(), only=False, passes=None, step=False, before=()):
     """The run of w followed toward `target` (decision, way) past its
     records.  Gives the witness to run, or None; search.ustats counts.
 
@@ -1477,6 +1926,10 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
     the things the target wants, and the next is asked for on the run
     that has this one.
 
+    before: outcomes that are to be had before the target is gone
+    toward (what the run is made for, where the target is the way out
+    of a loop).
+
     put: the number, among the things the run was given, of a READ.  A
     record that does not exist is put in before the one that READ had,
     and the run is followed from there toward the target with what it
@@ -1489,7 +1942,12 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
     the gate) that does not depend on what does not exist yet.  The
     ways right under which something is written that such a decision
     tests (Static.set_arms) are then gone toward first, one in each
-    further pass, and after it toward what was gone toward before."""
+    further pass, and after it toward what was gone toward before.
+
+    A run that has the gate's outcome and does not come to its end (a
+    loop after it that waits for an input to say there is no more) is
+    no answer: the way out is wanted after the gate, and what writes
+    what the loop tests is gone toward there."""
     g, p = search.g, search.p
     st = search.ustats
     f = bare(f)
@@ -1516,8 +1974,9 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
         modes = [True]
     # (the passes to make, those of the first list first)
     some = 1 if only == 2 else RECORDS
-    qs = [[(t, [target], some) for t in modes], [], [], [], []]
-    seen, n_pass = {(target,)}, 0
+    base = [*before, target]
+    qs = [[(t, base, some) for t in modes], [], [], [], []]
+    seen, n_pass = {tuple(base)}, 0
     why, ways, grown = {}, search.uways, set()
     for chain in reversed(first):
         new = [*chain, target]
@@ -1602,17 +2061,32 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
                     had.remove(arm)
                 had.insert(0, arm)
             return FL.child_of(p, m, given_as(m, f, put), m.answer())
+        if m.had and m.loops and m.changed:
+            # (the outcome is had, and the run stays in a loop after
+            # it: one to be led to its end, if that was not tried)
+            d, key = search.direct, frozenset([target])
+            if d is not None and key not in d.led:
+                w2 = FL.child_of(p, m, given_as(m, f, put), m.answer())
+                d.strays.setdefault(key, w2)
+                return part
         if m.free0 is None or sx is None:
             return part             # (no READ without a record on it)
         # What was wanted and not to be had, in the order of the run: a
         # way before the gate (out of a loop, on to the gate), the
         # gate's outcome at the gate.  The first is what the next
         # passes are for; then the second.
-        events = [(k, n, t, (n, way), j) for k, n, way, t, j in m.failed]
+        events = [(k, n, t, (n, way), j, core)
+                  for k, n, way, t, j, core in m.failed]
         if m.missed is not None:
             events.append((m.missed[0], m.missed[1][0], m.missed[1], None,
-                           m.missed[2]))
+                           m.missed[2], m.missed[3]))
         events.sort(key=lambda x: x[0])
+        if m.had:
+            # (round a loop after the gate: what was wanted there the
+            # last time, when the run was in it for good)
+            events = [e for i, e in enumerate(events) if e[2][0] is not None
+                      or not any(y[1] == e[1] and y[2][0] is None
+                                 for y in events[i + 1:])]
         events = events[:2]
         if m.more <= 0 and records < MOST and not only \
                 and (there, records, *targets) not in grown:
@@ -1623,14 +2097,16 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
             qs[1 if m.out_at is not None and not any(
                 e[0] < m.out_at for e in events) else 4].append(
                     (there, targets, min(records * 2, MOST)))
-        for i, (k, n, toward, want, j_) in enumerate(events):
+        for i, (k, n, toward, want, j_, core) in enumerate(events):
+            out = toward[0] is None     # (all are had: to the run's end)
             at = targets.index(toward) if toward in targets \
-                else len(targets) - 1
+                else len(targets) if out else len(targets) - 1
             # (the way that was not to be had is gone toward after the
             # way that writes what it tests: that one is to be had
             # before it, as late as it can)
-            then = [want] if want is not None and want not in targets \
-                and want[0] is not None else []
+            then = [want] if want is not None and want[0] is not None \
+                and (out or want not in targets) else []
+            most_ = DEEP + OUT if out or before else DEEP
             # (what made it what it is on this pass: those decisions the
             # other way.  One that read something that does not exist yet
             # can be asked to; one that read none, after a way that
@@ -1641,7 +2117,7 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
                     MADE) if FL.UNMADE else ():
                 d, c, went = m.trail[j] if j < j_ else (n, None, None)
                 turn = [(d, not went)] if j < j_ else []
-                if turn and (d == n or turn[0] in targets
+                if turn and (d == n or turn[0] in targets and not out
                              or graph.test.get(d) is None):
                     continue
                 if place is None:
@@ -1649,22 +2125,39 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
                         made.append(turn)
                     continue
                 made += [[arm, *turn] for arm in sx.writing((place,))[
-                    :WRITERS] if arm not in targets and arm[0] != d
+                    :WRITERS] if (out or arm not in targets) and arm[0] != d
                     and graph.test.get(arm[0]) is not None]
+            # (what stood against it, as the solver says: the last of
+            # those decisions the other way, before anything else.  A
+            # record whose kind was let be what it was is one of the
+            # kind that the outcome wants)
+            stand = [x for x in core if graph.test.get(x[0]) is not None
+                     and (x[0] != n or then)][:AGAINST]
+            for x in reversed(stand):
+                new = targets[:at] + [x] + then + targets[at:]
+                if (there, *new) not in seen and len(new) <= most_ + OUT:
+                    seen.add((there, *new))
+                    qs[0].insert(0, (there, new, records))
             for lead in made:
                 new = targets[:at] + lead + then + targets[at:]
-                if (there, *new) not in seen and len(new) <= DEEP:
+                if (there, *new) not in seen and len(new) <= most_:
                     seen.add((there, *new))
                     qs[1 if len(lead) == 1 else 3].append(
                         (there, new, records))
             known_ = [a for a in ways.get(n, ())]
-            for arm in known_ + [a for a in sx.set_arms(n)[:WRITERS]
+            # (those that put a fixed value there that does not make it
+            # go so come last)
+            way = (want or toward)[1]
+            arms_ = sorted(sx.set_arms(n), key=lambda a:
+                           sx.fits(n, way, a) is False)
+            for arm in known_ + [a for a in arms_[:WRITERS]
                                  if a not in known_]:
-                if arm in targets or graph.test.get(arm[0]) is None:
+                if arm in targets and not out \
+                        or graph.test.get(arm[0]) is None:
                     continue
                 for j, mid in enumerate([then, []] if then else [[]]):
                     new = targets[:at] + [arm] + mid + targets[at:]
-                    if (there, *new) not in seen and len(new) <= DEEP:
+                    if (there, *new) not in seen and len(new) <= most_:
                         seen.add((there, *new))
                         why.setdefault(arm, n)
                         qs[1 if arm in known_ and not j else 2 if i == 0

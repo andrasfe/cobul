@@ -718,7 +718,10 @@ def run(g, seconds, source=None, context=True):
     with the map of the program's context (context.py)"""
     from direct import Direct
     d, s = Direct(g), FL.Search(g)
-    if not (d.begin(seconds) and s.begin(seconds, None, d)):
+    # (where the run with nothing set does not end, follow.py leads one
+    # to its end: that is a run for direct.py too)
+    d.begin(seconds)
+    if not s.begin(seconds, None, d):
         return
     if context:
         CX.watch(s)
