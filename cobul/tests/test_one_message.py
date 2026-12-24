@@ -380,6 +380,41 @@ def test_the_map_is_the_same_worked_out_one_outcome_at_a_time(tmp_path):
     assert len(seen) == 24 and max(seen) > 1, seen
 
 
+def test_a_text_and_a_constant_are_compared_as_the_machine_does(tmp_path):
+    """context.Map.would: most tests are of a text in a fixed place with a
+    constant; those are answered without the machine, as it does"""
+    pytest.importorskip("z3")
+    import itertools
+
+    import context
+    n = []
+
+    def look(g, d, s):
+        m, slow = context.Map(s), context.Map(s)
+        slow.text_test = lambda d: None
+        for x in sorted(m.cond):
+            ps = m.reads(x)
+            if ps is None or m.text_test(x) is None:
+                continue
+            size = sum(m.parts[i][2] for i in ps)
+            texts = {t[2] for t in map(m.text_test, m.cond) if t}
+            for t, end in itertools.product(sorted(texts), (
+                    b" ", b"\0", b"X", b"\xff")):
+                for row in (t.ljust(size, end), end + t.ljust(size, b" ")):
+                    data, at = [], 0
+                    for i in ps:
+                        data.append(row[at:at + m.parts[i][2]])
+                        at += m.parts[i][2]
+                    if len(row) >= size:
+                        a = m.would(x, tuple(data))
+                        assert a is slow.would(x, tuple(data)) \
+                            and a is not None, (x, data)
+                        n.append(a)
+            assert m.would(x, (None,) * len(ps)) is None
+    searched(tmp_path, "TEXTS", look)
+    assert len(n) > 100 and len(set(n)) == 2
+
+
 def test_the_map_knows_where_what_a_way_needs_was_had(tmp_path):
     """context.Map: at a decision itself it says what the program did; and
     of a way no run has gone, after which decision of which run the context

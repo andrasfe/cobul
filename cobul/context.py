@@ -129,6 +129,7 @@ class Map:
         self.parts = parts(self.p)
         self.cond = routes.Places(self.p).cond
         self.needs = {}             # decision -> the parts it reads, or None
+        self.tests = {}             # decision -> text_test()
         self.told = {}              # (decision, those parts' bytes) -> way
         self.gives = {}             # parts -> {their bytes: the outcomes
         #                             that were open and have what they need}
@@ -159,9 +160,44 @@ class Map:
         got = self.needs[d] = tuple(sorted(out)) if out else None
         return got
 
+    def text_test(self, d):
+        """A decision that asks whether a text in a fixed place is or is
+        not a constant (each WHEN of most EVALUATEs): (its first byte
+        among those of the parts it reads, the one after its last, the
+        constant without the spaces at its end, the way where it is
+        that); None: another kind of test, which solve.Machine makes"""
+        c, way = self.cond.get(d), True
+        while isinstance(c, dict) and "not" in c:
+            c, way = c["not"], not way
+        if not isinstance(c, dict) or c.get("cmp") not in ("=", "<>") \
+                or c.get("via") == "cob_cmp_numdisp":
+            return None
+        x, k = (c["l"], c["r"]) if "f" in c["l"] else (c["r"], c["l"])
+        if "f" not in x or x.get("all") or len(operands(x, [])) != 1 \
+                or "s" not in k or k.get("all"):
+            return None
+        try:
+            rec, lo, n, attr = self.m.place(x, self.m.s0)
+        except Exception:               # noqa: BLE001
+            return None
+        first = self.parts[self.reads(d)[0]]
+        if attr[0] not in (solve.GROUP, solve.ALNUM) or first[0] != rec:
+            return None
+        return (lo - first[1], lo - first[1] + n,
+                k["s"].encode("latin-1").rstrip(b" "),
+                way is (c["cmp"] == "="))
+
     def would(self, d, data):
         """The way a decision goes where the parts it reads are so; None:
         not known"""
+        if d not in self.tests:
+            self.tests[d] = self.text_test(d)
+        t = self.tests[d]
+        if t is not None:
+            if None in data:
+                return None
+            x = data[0] if len(data) == 1 else b"".join(data)
+            return (x[t[0]:t[1]].rstrip(b" ") == t[2]) is t[3]
         key = d, data
         if key not in self.told:
             got = None
