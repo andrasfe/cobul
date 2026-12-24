@@ -56,6 +56,7 @@ CAP = 256           # values of one item that are told apart
 PAIRS = 8192        # comparisons made for one condition
 PARTS = 512         # cases kept apart
 DEPTH = 40          # PERFORMs inside each other
+AGAIN = 32          # times a range was gone through that are kept
 TOP = ("out", frozenset())
 
 
@@ -371,6 +372,7 @@ class Reach:
         self.possible = set()
         self.seen = set()           # decisions that were looked at
         self.gave_up = None         # why nothing can be said
+        self.ran = {}               # range -> [(cases, what came of them)]
         self.after_call = []
         for name in LEFT_BY_CALLS:
             f = program.by_name.get(name)
@@ -1336,6 +1338,25 @@ class Reach:
     # ------------------------------------------------- the code
 
     def run(self, pos, thru, ms, depth):
+        """through(), or what came of it when it was gone through with
+        the same before: a loop is gone round until nothing changes any
+        more, and what it performs was often begun with just that."""
+        if len({self.case_of(m) for m in ms}) < len(ms):
+            # (same() tells cases by what they hold in the flags)
+            return self.through(pos, thru, ms, depth)
+        had = self.ran.setdefault((pos, thru), [])
+        for i, (old, done, out) in enumerate(had):
+            if len(old) == len(ms) and self.same(ms, old):
+                if i:
+                    had.insert(0, had.pop(i))
+                return list(done), dict(out)
+        done, out = self.through(pos, thru, ms, depth)
+        if self.gave_up is None:
+            had.insert(0, (list(ms), list(done), dict(out)))
+            del had[AGAIN:]
+        return done, out
+
+    def through(self, pos, thru, ms, depth):
         """The code from a place on, until the return of `thru`:
         (the cases that get there, {label outside: cases that jump})."""
         code, at = self.p.code, self.p.at
