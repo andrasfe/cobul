@@ -317,13 +317,17 @@ class Tables:
             rows = sorted(self.g.witnesses, key=lambda w: -len(
                 {(d, not v) for d, v in w.cov} & open_.keys()))
             for w in rows[:RUNS]:
-                if self.places and w.key() not in self.comes \
+                # (a run's key is a long text: made once for all its
+                # arrivals, of which there may be ten thousands)
+                key = w.key()
+                if self.places and key not in self.comes \
                         and time.time() > now + (until - now) / 2:
                     self.places_at = None
                     continue
                 for r in self.arrivals(w)[0]:
                     if self.inner(r[1]) & ds:
-                        self.places.setdefault(r[1], []).append((w, r))
+                        self.places.setdefault(r[1], []).append(
+                            (w, r, key))
         ahead = {u: self.ahead(u, open_) for u in self.places}
         best = None
         for u, rows in self.places.items():
@@ -332,15 +336,15 @@ class Tables:
                 best = (key, u)
         while best is not None:
             u = best[1]
-            rows = [(w, r) for w, r in self.places[u]
-                    if (u, w.key(), r[0]) not in self.seen]
+            rows = [x for x in self.places[u]
+                    if (u, x[2], x[1][0]) not in self.seen]
             if rows:
                 # (one after which the run was still given something
                 # before one after which it asked for nothing more; the
                 # last time it was there, then the first)
                 rows = [x for x in rows if x[1][3]] or rows
-                w, r = rows[-1] if self.tried[u] % 2 == 0 else rows[0]
-                self.seen.add((u, w.key(), r[0]))
+                w, r, key = rows[-1] if self.tried[u] % 2 == 0 else rows[0]
+                self.seen.add((u, key, r[0]))
                 return u, w, r
             del self.places[u]
             best = min((((self.tried[v] - ahead[v], len(self.inner(v)), v[0]), v)

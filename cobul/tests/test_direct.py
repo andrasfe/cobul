@@ -1384,6 +1384,9 @@ def test_the_witnesses_of_the_round_before_are_run_once(tmp_path,
         watch(s)
         made.append((before, s.g.stats["plays"], s.map.seen))
     monkeypatch.setattr(context, "watch", counted)
+    # (what they showed is there to be read, if it were not for this:
+    # test_runs_are_taken_over_from_the_round_before)
+    (first / "memory.runs").unlink()
     witgen.main([*common, "--out", str(then), "--seconds", "5", "--from",
                  str(first / "witnesses.jsonl")])
     (plays, real), after, told = made[0]
@@ -2000,3 +2003,96 @@ def test_a_run_of_many_events(tmp_path):
     rows = g.trace_of(types.SimpleNamespace(id=0))
     assert rows[0]["ev"] == "prog_enter" and rows[-1]["ev"] == "prog_exit"
     assert sum(x["ev"] == "decision" for x in rows) == 80001
+
+
+def test_runs_are_taken_over_from_the_round_before(tmp_path, monkeypatch):
+    """What the runs of the witnesses given showed is read, not made
+    again, but for a few; the round is the same as one that makes them
+    all.  Where one of the few shows anything else, all are made."""
+    pytest.importorskip("z3")
+    import marshal
+    import zlib
+
+    import kept
+    import units
+    common = ["--source", str(own_program("PERMIT")), "--method", "units",
+              "--solvers", "0", "--threads", "2"]
+    first = tmp_path / "first"
+    witgen.main([*common, "--out", str(first), "--seconds", "8"])
+    n = len(witnesses(first))
+    assert n > 2 * kept.SAMPLE
+    seen = {}
+
+    def only_given(g, *a, **k):
+        # (no search: what is there when it begins)
+        seen[g.out.name] = {
+            w.key(): (w.cov, w.ctx, w.trail, w.steps, w.paras, w.sites,
+                      g.trace_of(w)) for w in g.witnesses}, {
+            # (of a decision that went both ways none is asked for)
+            k: v for k, v in g.values.items() if k[0] not in g.closed()
+        }, g.covered, g.ctx_covered, g.stats["real_runs"]
+        assert len(list(g.logs.glob("w*.trace.jsonl"))) == len(g.witnesses)
+    monkeypatch.setattr(units, "run", only_given)
+    for out in ("over", "again", "other"):
+        if out == "again":
+            (first / "memory.runs").rename(tmp_path / "kept")
+        if out == "other":
+            at = json.loads((first / "memory.json").read_text())["runs"]["at"]
+            rows = bytearray()
+            data = (tmp_path / "kept").read_bytes()
+            for k, (lo, size, name) in at.items():
+                dg, showed = marshal.loads(zlib.decompress(
+                    data[lo:lo + size]))
+                dg["trail"].append((0, True))
+                row = zlib.compress(marshal.dumps((dg, showed)))
+                at[k] = [len(rows), len(row), name]
+                rows += row
+            (first / "memory.runs").write_bytes(rows)
+            m = json.loads((first / "memory.json").read_text())
+            m["runs"]["at"] = at
+            (first / "memory.json").write_text(json.dumps(m))
+        witgen.main([*common, "--out", str(tmp_path / out), "--seconds", "8",
+                     "--from", str(first / "witnesses.jsonl")])
+    assert seen["again"][:4] == seen["other"][:4]
+    assert seen["over"][1:4] == seen["again"][1:4]
+    # (some are kept only for a value of a decision that is settled later:
+    # which ones depends on when that was)
+    over, again = seen["over"][0], seen["again"][0]
+    both = over.keys() & again.keys()
+    assert len(both) > 0.7 * max(len(over), len(again))
+    assert all(over[k] == again[k] for k in both)
+    assert seen["over"][4] == 0 and seen["again"][4] >= len(again)
+    assert "do not show what they showed" in log_of(tmp_path / "other")
+    assert "do not show what they showed" not in log_of(tmp_path / "over")
+    # (its files are its own: the tape is there, and what it displayed)
+    tapes = list((tmp_path / "over").glob("w*.tape.jsonl"))
+    assert len(tapes) == len(over) and all(x.read_bytes() for x in tapes)
+
+
+def test_a_place_with_many_arrivals_is_found_at_once(tmp_path, monkeypatch):
+    """The key of a run is a long text; to choose a place to ask from is
+    not to make it for each of the arrivals of the run"""
+    pytest.importorskip("z3")
+    import units
+    made = []
+    turn = units.Tables.next
+
+    def next_(self, open_, *a):
+        key, n = witgen.Witness.key, [0]
+
+        def counted(w):
+            n[0] += 1
+            return key(w)
+        monkeypatch.setattr(witgen.Witness, "key", counted)
+        try:
+            return turn(self, open_, *a)
+        finally:
+            monkeypatch.setattr(witgen.Witness, "key", key)
+            made.append((n[0], sum(map(len, self.places.values())),
+                         len(self.g.witnesses)))
+    monkeypatch.setattr(units.Tables, "next", next_)
+    witgen.main(["--source", str(own_program("TILLROLL")), "--method",
+                 "units", "--solvers", "0", "--threads", "2", "--seconds",
+                 "12", "--out", str(tmp_path / "out")])
+    assert made and any(rows > 3 * n for _, rows, n in made), made
+    assert all(keys <= 3 * n + 3 for keys, _, n in made), made

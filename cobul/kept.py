@@ -14,12 +14,24 @@ exception is what reach.py showed to be impossible: it would show the same
 again, so it is read where the program, what it starts with and the
 analysis itself are the same to the byte (same()), and it is held against
 the outcomes that were taken like any other time.
+
+What the runs of its witnesses showed is kept too (Runs, memory.runs): to
+make them all again, in a copy and for real, may take most of the next
+round's time.  Some are made again, and where one of them shows anything
+else, all are.
 """
 import hashlib
 import json
+import marshal
+import os
 import pathlib
+import shutil
+import sys
+import zlib
 
 NAME = "memory.json"
+RUNS = "memory.runs"
+SAMPLE = 8              # of the runs taken over so many are made again
 EACH = 3                # runs kept for an outcome whose context they had
 MOST = 200              # ... in all
 
@@ -32,14 +44,14 @@ def run_id(w):
     return hashlib.sha1(w.key().encode()).hexdigest()[:16]
 
 
-def same(g, init):
-    """What an analysis of a program depends on: the program's code and
-    items, what its storage holds at the start, and the analysis.  None
-    where that cannot be told."""
+def digest_of(g, *more):
+    """Something that is another where the program, its tables or the
+    tools (more: those of this directory) are others; None where that
+    cannot be told"""
     here, h = pathlib.Path(__file__).parent, hashlib.sha1()
     at = pathlib.Path(g.cwd)
     try:
-        for x in (here / "reach.py", here / "solve.py", here / "terms.py",
+        for x in (*(here / f"{n}.py" for n in more),
                   at / f"{g.program}.cobul.code.json"):
             h.update(hashlib.sha1(x.read_bytes()).digest())
         # (it also says where the program was compiled, and when)
@@ -49,6 +61,16 @@ def same(g, init):
     for k in ("fields", "files", "paragraphs", "decisions"):
         h.update(json.dumps(t.get(k), sort_keys=True).encode())
     h.update(repr(sorted(g.ends or ())).encode())
+    return h
+
+
+def same(g, init):
+    """What an analysis of a program depends on: the program's code and
+    items, what its storage holds at the start, and the analysis.  None
+    where that cannot be told."""
+    h = digest_of(g, "reach", "solve", "terms")
+    if h is None:
+        return None
     for r, data in sorted(init.items()):
         h.update(repr((r, None if data is None else bytes(data))).encode())
     return h.hexdigest()
@@ -66,6 +88,101 @@ def said(source, of):
         return None
     got = data.get("impossible") or {}
     return got if got.get("of") == of else None
+
+
+class Runs:
+    """What the runs of a round's witnesses showed, in a file next to
+    them, and that of the round before (source: its witnesses.jsonl).  It
+    is read where the program (its text too: what it displays is in no
+    table), the tools and what was asked of a run are the same."""
+
+    def __init__(self, g, source=None):
+        self.g, self.at, self.old = g, {}, {}
+        self.path = pathlib.Path(g.out) / RUNS
+        h = digest_of(g, "witgen", "cobulctl", "context", "files")
+        if h is not None:
+            for x in sorted(pathlib.Path(g.cwd).glob("*.cbl")):
+                h.update(x.read_bytes())
+            h.update(repr((sys.version, g.watch, g.ops, g.max_events)
+                          ).encode())
+        self.of = h and h.hexdigest()
+        self.path.unlink(missing_ok=True)
+        if not source or self.of is None:
+            return
+        self.dir = pathlib.Path(source).parent
+        try:
+            got = json.loads((self.dir / NAME).read_text()).get("runs") or {}
+            if got.get("of") == self.of and self.dir.resolve() \
+                    != self.path.parent.resolve():
+                self.logs = pathlib.Path(got["logs"])
+                self.data = open(self.dir / RUNS, "rb")
+                self.old = got["at"]
+        except (OSError, ValueError, KeyError):
+            self.old = {}
+
+    def get(self, w):
+        """(what the run of a witness showed, what its real run did, the
+        name of its files) or None"""
+        at = self.old.get(run_id(w))
+        if at is None:
+            return None
+        try:
+            dg, showed = marshal.loads(zlib.decompress(self.row(at)))
+        except (OSError, ValueError, EOFError, TypeError, zlib.error):
+            return None
+        return dg, {k: dg[k] if v is None else v
+                    for k, v in showed.items()}, at[2]
+
+    def row(self, at):
+        self.data.seek(at[0])
+        return self.data.read(at[1])
+
+    def link(self, name, new):
+        """The files of a real run of the round before are also this
+        one's, under another name.  Are they there?"""
+        to = self.g.files_of(new)       # (the tape, the others are logs)
+        for i, b in enumerate(to):
+            a = (self.logs if i else self.dir) / (name + b.name[len(new):])
+            b.unlink(missing_ok=True)
+            if a.exists():
+                try:
+                    os.link(a, b)
+                except OSError:
+                    shutil.copyfile(a, b)
+        return to[0].exists() and (to[1].exists() or to[3].exists())
+
+    def agree(self, had, dgs):
+        """Did the runs that were made again show what they showed?  If
+        not, nothing of the round before is believed."""
+        if all(was and dg.get("end") and dg["trail"] == was[0]["trail"]
+               and dg["cov"] == was[0]["cov"] for was, dg in zip(had, dgs)):
+            return True
+        self.old = {}
+        return False
+
+    def add(self, w, dg, showed):
+        """A witness that was kept, with what its run and its real run
+        showed"""
+        if self.of is None:
+            return
+        key = run_id(w)
+        if key in self.old:
+            row = self.row(self.old[key])
+        else:
+            # (most of what the real run showed is the same: None)
+            showed = {k: None if k in dg and dg[k] == v else v
+                      for k, v in showed.items()}
+            try:
+                row = zlib.compress(marshal.dumps((dg, showed)), 1)
+            except ValueError:
+                return
+        with open(self.path, "ab") as f:
+            self.at[key] = [f.tell(), len(row), f"w{w.id:04d}"]
+            f.write(row)
+
+    def told(self):
+        return {"of": self.of, "logs": str(pathlib.Path(self.g.logs)
+                                           .resolve()), "at": self.at}
 
 
 def _run(w):
@@ -93,7 +210,8 @@ def save(g, s, t, c, paid=None):
                 had[w.key()] = w
     data = {
         "program": g.program, "decisions": len(g.table.decisions),
-        "impossible": g.said, "asked": _rows(FL.HIST), "units": _rows(t.fail),
+        "impossible": g.said, "runs": g.runs and g.runs.told(),
+        "asked": _rows(FL.HIST), "units": _rows(t.fail),
         "places": [[list(u), n] for u, n in sorted(
             t.tried.items(), key=repr)],
         "had": [_run(w) for w in had.values()],

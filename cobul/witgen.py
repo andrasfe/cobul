@@ -576,6 +576,7 @@ class Gen:
         self.local = {}             # outcome -> how a paragraph reached it
         self.unreachable = None     # outcomes reach.py shows no input takes
         self.said = None            # ... for the next round: kept.said()
+        self.runs = None            # what runs showed, for it: kept.Runs
         self.unended = set()        # ... taken by runs that did not end
         self.made, self.cut = 0, {}     # runs; those without an end: why
         self.t0 = time.time()
@@ -1276,8 +1277,10 @@ class Gen:
         compared for the first time: (decision, part, side, value)"""
         closed, out = self.closed(), set()
         for d, n, side, v in vals:
+            if d in closed:
+                continue
             seen = self.values.get((d, n, side), ())
-            if d not in closed and v not in seen and len(seen) < VALUES:
+            if v not in seen and len(seen) < VALUES:
                 out.add((d, n, side, v))
         return out
 
@@ -1299,7 +1302,7 @@ class Gen:
         # (a decision in a loop goes the same way thousands of times: one
         # pair for all of them, here and in what is sent to who asked)
         ways, one = {}, sys.intern
-        cov, ctx, vals = set(), set(), set()
+        cov, ctx, vals = set(), set(), {}
         trail, sigs, asked, steps, paras, sites = [], [], [], [], [], []
         n = 0
         for e in events:
@@ -1327,7 +1330,12 @@ class Gen:
                         for side in ("left", "right"):
                             v = p.get(side)
                             if p.get(side + "_field") and isinstance(v, str):
-                                vals.add((d, p["n"], side, v))
+                                # (a counter may have thousands; more
+                                # than VALUES have at least a new one)
+                                some = vals.setdefault((d, p["n"], side),
+                                                       set())
+                                if len(some) <= VALUES:
+                                    some.add(v)
             elif ev == "prog_enter" or (ev == "boundary"
                                         and e["kind"] != "return"):
                 p, line = e["to"]["para"], self.entered_from(e)
@@ -1336,6 +1344,7 @@ class Gen:
                 now[p] = line, min(k, ARRIVALS - 1)
                 paras.append(p)
                 sites.append((p, (line, k)))
+        vals = {(*k, v) for k, some in vals.items() for v in some}
         return {"cov": cov, "ctx": ctx, "vals": vals, "trail": trail,
                 "sigs": sigs, "asked": asked, "steps": steps, "paras": paras,
                 "sites": sites}
@@ -1617,6 +1626,21 @@ class Gen:
                 out[i] = (names[i], *got)
         return out
 
+    def taken_over(self, wits):
+        """Is what these witnesses' runs showed in the round before what
+        they show now?  Some of them are made again to see that."""
+        import kept
+        if self.runs is None or not self.runs.old:
+            return False
+        some = [w for w in wits if kept.run_id(w) in self.runs.old]
+        some = some[::max(len(some) // kept.SAMPLE, 1)][:kept.SAMPLE]
+        if self.runs.agree([self.runs.get(w) for w in some],
+                           self.plays(some)):
+            return bool(some)
+        self.log("the witnesses given do not show what they showed in the "
+                 "round before: all of them are run again")
+        return False
+
     def given(self, source):
         """The witnesses of an earlier search are run and kept (--from):
         this one goes on from them."""
@@ -1625,23 +1649,37 @@ class Gen:
         wits = [Witness(r.get("entry"), r.get("results"),
                         r.get("origin", ""), r.get("rules")) for r in rows]
         self.stats.setdefault("by_given", 0)
+        had = self.taken_over(wits)
         for i in range(0, len(wits), 64):
-            part = wits[i:i + 64]
-            part = [(w, dg) for w, dg in zip(part, self.plays(part))
-                    if dg.get("end")]
-            fits = [(w, dg) for w, dg in part if self.shows_new(dg)]
-            for w, dg in fits:
-                self.answered(w, dg)
-            real = self.real_runs([w for w, _ in fits])
-            real = {id(fits[k][0]): v for k, v in real.items()}
-            for w, dg in part:
-                self.consider(w, dg, w.origin or "given", how="given",
-                              real=real.get(id(w)))
-            for name, *_ in real.values():
-                for f in self.files_of(name):
-                    f.unlink(missing_ok=True)
+            with still():
+                self.given_some(wits[i:i + 64], had)
         self.log(f"{len(rows)} witnesses given, {len(self.witnesses)} kept: "
                  f"{len(self.covered)} outcomes")
+
+    def given_some(self, part, had):
+        """(given())"""
+        was = {id(w): x for w in part
+               for x in [had and self.runs.get(w)] if x}
+        new = [w for w in part if id(w) not in was]
+        shown = {id(w): dg for w, dg in zip(new, self.plays(new))}
+        part = [(w, was[id(w)][0] if id(w) in was else shown[id(w)])
+                for w in part]
+        part = [(w, dg) for w, dg in part if dg.get("end")]
+        fits = [(w, dg) for w, dg in part if self.shows_new(dg)]
+        for w, dg in fits:
+            self.answered(w, dg)
+        real = {id(w): (f"had{k}", 0, was[id(w)][1])
+                for k, (w, _) in enumerate(fits) if id(w) in was
+                and self.runs.link(was[id(w)][2], f"had{k}")}
+        fits = [w for w, _ in fits if id(w) not in real]
+        real.update((id(fits[k]), v)
+                    for k, v in self.real_runs(fits).items())
+        for w, dg in part:
+            self.consider(w, dg, w.origin or "given", how="given",
+                          real=real.get(id(w)))
+        for name, *_ in real.values():
+            for f in self.files_of(name):
+                f.unlink(missing_ok=True)
 
     goals = None                # see goals_of(): None is every decision
 
@@ -1725,6 +1763,8 @@ class Gen:
         wit.origin = why
         self.witnesses.append(wit)
         self.covered |= real
+        if self.runs is not None and real == cov:
+            self.runs.add(wit, dg, showed)
         self.ctx_covered |= ctx
         new_paras = set(wit.paras) - self.paras_covered
         self.paras_covered |= set(wit.paras)
@@ -3560,11 +3600,14 @@ def main(argv=None) -> int:
         return 0
     try:
         try:
-            if a.follow_from and a.method not in ("follow", "requests"):
-                if a.method == "units" and not a.no_context:
+            if a.method == "units":
+                import context
+                import kept
+                if not a.no_context:
                     # (told by the runs that are made now, not by others)
-                    import context
                     g.watch = context.asked(g)
+                g.runs = kept.Runs(g, a.follow_from)
+            if a.follow_from and a.method not in ("follow", "requests"):
                 g.given(a.follow_from)
             if a.method in ("direct", "both"):
                 from direct import Direct
