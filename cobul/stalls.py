@@ -3,9 +3,11 @@
 Many open outcomes wait for the same thing.  Each is followed to it: to
 the nearest way above it that no run has gone (Search.above_open()), and
 from there along its route (routes.py) to the way that has to be gone
-first.  That way is the gate.  For every gate: how many outcomes asked
-for wait behind it, how far, what its test is like, where what it tests
-comes from, what every search tried there and how that ended.
+first.  That way is the gate.  It is the first on the cheapest route the
+search knows, which need not be the only one: an outcome may be had past
+its gate.  For every gate: how many outcomes asked for wait behind it, how
+far, what its test is like, where what it tests comes from, what every
+search tried there and how that ended.
 
 A round writes two files:
 
@@ -177,7 +179,8 @@ def text(rows, head, most=MOST):
     out += ["", "open outcomes by where what their gate tests comes from:"]
     out += [f"  {n:5}  {k}" for k, n in src.most_common(12)]
     out += ["", f"gates, the {min(most, len(rows))} of {len(rows)} with "
-            "most behind them:"]
+            "most behind them (each the first on the cheapest way known, "
+            "not always the only one):"]
     for i, r in enumerate(rows[:most], 1):
         out.append(f"  G{i}  {r['behind']} behind it"
                    + (", itself asked for" if r["itself"] else "")

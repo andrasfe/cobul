@@ -2181,12 +2181,14 @@ the program, its tables and the tools are the same as they were.
 Every round of `follow` and `units` ends with two files in its `--out`:
 
 - `stalls.txt`: how many open outcomes wait behind which gate (the way
-  that has to be gone first, found along the routes above), how far they
-  are from it, what kind of test the gate is, where what it tests comes
-  from (a file, constants, a computation, a called program), whether a run
-  ever had the context it needs (never; at another place; at the gate's own
-  way, and lost before it), what each search tried there and how that ended. Counts and kinds only. No name,
-  line, value or statement of the program is in it; gates are `G1`, `G2`.
+  that has to be gone first on the cheapest route known, found along the
+  routes above; there may be others), how far they are from it, what
+  kind of test the gate is, where what it tests comes from (a file,
+  constants, a computation, a called program), whether a run ever had
+  the context it needs (never; at another place; at the gate's own way,
+  and lost before it), what each search tried there and how that ended.
+  Counts and kinds only. No name, line, value or statement of the
+  program is in it; gates are `G1`, `G2`.
 - `stalls.jsonl`: the same with decisions and lines, to look a gate up in
   the source.
 
