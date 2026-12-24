@@ -1998,6 +1998,19 @@ was given is seen by going through it once with its inputs as they are,
 any of them that are looked at after the last): 23 of 26 outcomes
 without this, 26 with it.
 
+Where only the first message is kept, what a late check says is seen by a
+run in which every earlier check found nothing to say. On the run at hand
+the decision reads no input, for an earlier check wrote the item it tests.
+`Follow.made_under` tells, from the run's own writes and copies, under which
+decisions that was written, nearest first, and `Search.unmade` proposes a
+record put in that makes such a decision go the other way: one under which
+what it tests is written, those that copy a value in before those that
+clear. A chain of them is had step by step: a run that has the step and not
+yet the outcome is no witness, but it is gone on from toward that outcome,
+up to `DEPTH` steps. `tests/programs/FIRSTMSG.cbl` (a form of four fields,
+in any order, checked one after the other): 38 of 44 possible outcomes with
+`--method follow` without this, 44 with it.
+
 A program may go on for long after a READ told it there is no more: one
 that asks one file for what each of its steps is given, and takes "no
 more" as "nothing special". A run with ten records then makes nearly

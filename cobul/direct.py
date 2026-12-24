@@ -923,23 +923,34 @@ class Static:
         value in), then those that put a literal there."""
         got = self._writers.get(d)
         if got is None:
-            ranges = [r for r in (self.ranges({"f": fid})
-                                  for fid in self.fields_of.get(d, ())) if r]
-            if self._by_root is None:
-                self._by_root = {}
-                for arm, wrote in self.own_w.items():
-                    for root, lo, hi in wrote:
-                        self._by_root.setdefault(root, []).append((lo, hi, arm))
-                self._copied = {(c[0], c[8]) for c in self.copies if c[8]}
-            first, then = [], []
-            for root, lo, hi in ranges:
-                for lo2, hi2, arm in self._by_root.get(root, ()):
-                    if lo < hi2 and lo2 < hi and arm[0] != d \
-                            and arm not in first and arm not in then:
-                        (first if (root, arm) in self._copied
-                         else then).append(arm)
-            got = self._writers[d] = first + then
+            got = self._writers[d] = [arm for arm in self.writing(
+                r for r in (self.ranges({"f": fid})
+                            for fid in self.fields_of.get(d, ())) if r)
+                if arm[0] != d]
         return got
+
+    def writing(self, places):
+        """The arms right under which something is written into one of
+        the places (root, from, to), in the order of writers()"""
+        if self._by_root is None:
+            self._by_root = {}
+            for arm, wrote in self.own_w.items():
+                for root, lo, hi in wrote:
+                    self._by_root.setdefault(root, []).append((lo, hi, arm))
+            self._copied = {(c[0], c[8]) for c in self.copies if c[8]}
+        first, then = {}, {}
+        for root, lo, hi in places:
+            for lo2, hi2, arm in self._by_root.get(root, ()):
+                if lo < hi2 and lo2 < hi and arm not in first \
+                        and arm not in then:
+                    (first if (root, arm) in self._copied
+                     else then)[arm] = None
+        return [*first, *then]
+
+    def copies_in(self, arm, place):
+        """Is something copied into the place right under the arm, not
+        a fixed value put there?  (after writing())"""
+        return (place[0], arm) in self._copied
 
     def set_under(self, d):
         """The decisions right under an arm of which something a

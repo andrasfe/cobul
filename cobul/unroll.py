@@ -67,6 +67,8 @@ PASSES = 8              # passes for one gate from one run
 GATE_SECONDS = 3.0      # ... and their time, at least
 WRITERS = 4             # ways that write what a decision tests, tried for it
 DEEP = 5                # outcomes gone toward in a row, the gate with them
+MADE = 4                # decisions that made what a decision tests what it
+#                         is: so many are to go the other way
 PASS_SECONDS = 4.0      # one pass, at least
 
 
@@ -440,9 +442,11 @@ class Unroll(FL.Follow):
         self.had = False            # the gate's outcome is had: now to the end
         self.loops = False          # ... and it does not come to it
         self.again = {}             # (decision, way) not to be had -> times
-        self.missed = None          # (choices made, outcome) come to, not turned
+        self.missed = None          # (choices made, outcome, place in the
+        #                              trail) come to, not turned
         self.failed = []            # (choices made, decision, way, outcome
-        #                              gone toward) wanted and not to be had
+        #                              gone toward, place in the trail)
+        #                              wanted and not to be had
         self.changed = set()
         self.phantoms = []          # (first status byte, first record byte, n)
         self.st_was = {}            # first status byte -> the status it had
@@ -765,7 +769,7 @@ class Unroll(FL.Follow):
             self.tnode = self.graph.test.get(self.target[0])
             return True
         self.arrivals += 1
-        self.missed = (len(self.choices), self.target)
+        self.missed = (len(self.choices), self.target, len(self.trail))
         if self.arrivals >= ARRIVALS:
             self.why = f"decision {self.target[0]} was come to and not turned"
             raise Stop
@@ -849,7 +853,8 @@ class Unroll(FL.Follow):
             # and is not to be had is what the next pass begins with)
             if keep is False:
                 if len(self.failed) < 8:
-                    self.failed.append((k, n, not v, self.target))
+                    self.failed.append((k, n, not v, self.target,
+                                        len(self.trail)))
                 self.again[n, v] = self.again.get((n, v), 0) + 1
                 if self.again[n, v] > AGAIN:
                     self.why = f"a loop is not left at decision {n}"
@@ -877,7 +882,8 @@ class Unroll(FL.Follow):
             if self.repair(T.inv(c) if v else c):
                 went = not v
             else:
-                self.failed.append((k, n, not v, self.target))
+                self.failed.append((k, n, not v, self.target,
+                                    len(self.trail)))
                 if dv >= INF:
                     self.why = f"no way on at decision {n}"
                     raise Stop
@@ -924,7 +930,8 @@ class Unroll(FL.Follow):
             if self.repair(goal):
                 went = not is_ok
             else:
-                self.failed.append((k, n, not is_ok, self.target))
+                self.failed.append((k, n, not is_ok, self.target,
+                                    len(self.trail)))
         self.choices.append((k, n, went, is_ok, keep is False,
                              do if went == is_ok else dv))
 
@@ -1438,8 +1445,22 @@ def relight(search, w, f, real, at, until=None):
     return FL.child_of(p, m, f2, m.answer()), m
 
 
+def given_as(m, f, put):
+    """What the run was given, as a pass took it: with the record put
+    in, and without what was for other statements"""
+    if m.cut is None and put is None:
+        return f
+    f2 = f.clone()
+    f2.id = f.id
+    if put is not None:
+        f2.results = f.results[:put] + [{}] + f.results[put:]
+    if m.cut is not None:
+        f2.results = f2.results[:m.cut]
+    return f2
+
+
 def unroll(search, w, f, real, target, log=None, until=None, put=None,
-           first=(), only=False):
+           first=(), only=False, passes=None, step=False):
     """The run of w followed toward `target` (decision, way) past its
     records.  Gives the witness to run, or None; search.ustats counts.
 
@@ -1449,6 +1470,12 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
     only: the READs after the record put in that gave the run no record
     are given as many records as a first pass gives, and no more (1);
     none at all (2).
+    passes: at most so many (PASSES).
+    step: only the ways of `first` are gone toward, and where they are
+    all had and the target is not, that is an answer too, if there is
+    no other (the witness has `step` set then): one record gives one of
+    the things the target wants, and the next is asked for on the run
+    that has this one.
 
     put: the number, among the things the run was given, of a READ.  A
     record that does not exist is put in before the one that READ had,
@@ -1500,13 +1527,16 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
             for arm, nxt in zip(new, new[1:]):
                 why.setdefault(arm, nxt[0])
             qs[0].insert(0, (True, new, some))
+    if step:
+        qs[0] = [q for q in qs[0] if len(q[1]) > 1]
+    part = None
     began = time.time()
     # (a pass follows the run up to its records first: in a large
     # program that alone takes a while, so the times are a part of the
     # search's where that is more)
     one = max(PASS_SECONDS, search.seconds / 200)
     most = max(GATE_SECONDS, search.seconds / 100)
-    while any(qs) and n_pass < PASSES and time.time() < began + most:
+    while any(qs) and n_pass < (passes or PASSES) and time.time() < began + most:
         if until is not None and time.time() > until - 0.5:
             break
         there, targets, records = next(q for q in qs if q).pop(0)
@@ -1554,6 +1584,10 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
                 f"{len(m.choices)} choices "
                 f"({sum(1 for c in m.choices if c[4])} asked), "
                 f"{m.nq} questions, {time.time() - t0:.2f} s")
+        if step and not got and part is None and m.changed \
+                and 0 < m.ti == len(targets) - 1:
+            part = FL.child_of(p, m, given_as(m, f, put), m.answer())
+            part.step = targets[-2]
         if got:
             if not m.changed:
                 return None
@@ -1567,24 +1601,17 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
                 if arm in had:
                     had.remove(arm)
                 had.insert(0, arm)
-            f2 = f
-            if m.cut is not None or put is not None:
-                f2 = f.clone()
-                f2.id = f.id
-                if put is not None:
-                    f2.results = f.results[:put] + [{}] + f.results[put:]
-                if m.cut is not None:
-                    f2.results = f2.results[:m.cut]
-            return FL.child_of(p, m, f2, m.answer())
+            return FL.child_of(p, m, given_as(m, f, put), m.answer())
         if m.free0 is None or sx is None:
-            return None             # (no READ without a record on it)
+            return part             # (no READ without a record on it)
         # What was wanted and not to be had, in the order of the run: a
         # way before the gate (out of a loop, on to the gate), the
         # gate's outcome at the gate.  The first is what the next
         # passes are for; then the second.
-        events = [(k, n, t, (n, way)) for k, n, way, t in m.failed]
+        events = [(k, n, t, (n, way), j) for k, n, way, t, j in m.failed]
         if m.missed is not None:
-            events.append((m.missed[0], m.missed[1][0], m.missed[1], None))
+            events.append((m.missed[0], m.missed[1][0], m.missed[1], None,
+                           m.missed[2]))
         events.sort(key=lambda x: x[0])
         events = events[:2]
         if m.more <= 0 and records < MOST and not only \
@@ -1596,7 +1623,7 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
             qs[1 if m.out_at is not None and not any(
                 e[0] < m.out_at for e in events) else 4].append(
                     (there, targets, min(records * 2, MOST)))
-        for i, (k, n, toward, want) in enumerate(events):
+        for i, (k, n, toward, want, j_) in enumerate(events):
             at = targets.index(toward) if toward in targets \
                 else len(targets) - 1
             # (the way that was not to be had is gone toward after the
@@ -1604,6 +1631,32 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
             # before it, as late as it can)
             then = [want] if want is not None and want not in targets \
                 and want[0] is not None else []
+            # (what made it what it is on this pass: those decisions the
+            # other way.  One that read something that does not exist yet
+            # can be asked to; one that read none, after a way that
+            # writes what it tests)
+            made = []
+            for j, place in m.made_under(
+                    search.tested(n), j_, search.tested, search.above_of,
+                    MADE) if FL.UNMADE else ():
+                d, c, went = m.trail[j] if j < j_ else (n, None, None)
+                turn = [(d, not went)] if j < j_ else []
+                if turn and (d == n or turn[0] in targets
+                             or graph.test.get(d) is None):
+                    continue
+                if place is None:
+                    if not known(c):
+                        made.append(turn)
+                    continue
+                made += [[arm, *turn] for arm in sx.writing((place,))[
+                    :WRITERS] if arm not in targets and arm[0] != d
+                    and graph.test.get(arm[0]) is not None]
+            for lead in made:
+                new = targets[:at] + lead + then + targets[at:]
+                if (there, *new) not in seen and len(new) <= DEEP:
+                    seen.add((there, *new))
+                    qs[1 if len(lead) == 1 else 3].append(
+                        (there, new, records))
             known_ = [a for a in ways.get(n, ())]
             for arm in known_ + [a for a in sx.set_arms(n)[:WRITERS]
                                  if a not in known_]:
@@ -1617,4 +1670,4 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
                         qs[1 if arm in known_ and not j else 2 if i == 0
                            and there and not j else 3].append(
                                (there, new, records))
-    return None
+    return part

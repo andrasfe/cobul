@@ -1098,6 +1098,25 @@ def test_invalid_key_of_a_file_whose_access_mode_is_not_said(
     assert rep["stats"]["real_mismatch"] == 0
 
 
+@pytest.mark.parametrize("method, seed", [("follow", 1), ("follow", 2),
+                                          ("units", 1)])
+def test_only_the_first_message_is_kept(tmp_path_factory, method, seed):
+    """programs/FIRSTMSG.cbl checks a form field by field, and a check
+    says something only where none before it did.  What a late check says
+    is had only by a run in which every field before it was given and is
+    right, and such a run is made step by step: what the run at hand says
+    instead was written under a decision, that one is made to go the
+    other way, and the run of it is gone on from though it has nothing
+    new.  (Two outcomes cannot be.)"""
+    pytest.importorskip("z3")
+    out, rep = search(tmp_path_factory, "firstmsg", own_program("FIRSTMSG"),
+                      method=method, seconds=90, more=("--seed", str(seed)))
+    assert rep["outcomes_possible"] == 46
+    assert rep["outcomes_impossible"] == 2
+    assert rep["outcomes_covered"] == 44
+    assert rep["stats"]["real_mismatch"] == 0
+
+
 def test_requests_without_uncounted_code_is_the_follow_search(
         tmp_path_factory):
     """--method requests where all code is counted: there is no

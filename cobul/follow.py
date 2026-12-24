@@ -266,6 +266,66 @@ class Follow(solve.Machine):
                         todo.extend((p, (j + 1,)) for p in tests(d))
         return out[:most]
 
+    def made_under(self, places, t, tests, above, most):
+        """What the items held when the decision at place t of the trail
+        was made: why was it that?  Gives, the nearest first,
+
+          (j, None)   the decision at place j of the trail stands around
+                      what wrote it: had it gone the other way, that
+                      would not have been written then
+          (j, place)  the place it came from, where it was before a
+                      statement copied it (or the place asked about): had
+                      something else been written there, before place j
+
+        and the same of what such a decision tests in its turn, if that
+        depends on no input (then j is that decision's place).
+
+        As came_from(), but only for the decisions that stand around
+        what wrote it, not all right before it, and those that depend on
+        no input too.  above: decision -> the ways it is come to under
+        (Static.above).  most: decisions.  One that tests what is asked
+        about itself (is there a message yet?) is gone past: it went as
+        what was written before it said."""
+        out, had, seen, asked = [], set(), set(), set(places)
+        todo = collections.deque((p, (t + 1,), t) for p in places)
+        steps = 0
+        while todo and len(had) < most and steps < ORIGINS:
+            steps += 1
+            place, before, at = todo.popleft()
+            base, lo, hi = place
+            out.append((at, place))
+            log = self.origins.get(base, ())
+            i = bisect.bisect_left(log, before)
+            left, looked = hi - lo, 0
+            while i and left > 0 and looked < ORIGINS:
+                i, looked = i - 1, looked + 1
+                n, nth, a, b, src = log[i]
+                if a >= hi or b <= lo:
+                    continue
+                left -= min(b, hi) - max(a, lo)
+                if (base, i) in seen:
+                    continue
+                seen.add((base, i))
+                todo.extend((p, (n, nth), at) for p in src)
+                if not n:
+                    continue
+                over, near = above(self.trail[n - 1][0]), [n - 1]
+                for j in range(n - 2, max(n - 2 - AROUND, -1), -1):
+                    if (self.trail[j][0], self.trail[j][2]) in over:
+                        near.append(j)
+                for j in near:
+                    if j in had:
+                        continue
+                    had.add(j)
+                    d, c, _ = self.trail[j]
+                    mine = tests(d)
+                    if not asked.isdisjoint(mine):
+                        continue
+                    out.append((j, None))
+                    if known(c):
+                        todo.extend((p, (j + 1,), j) for p in mine)
+        return out
+
     # concrete beside symbolic
     def ev(self, root):
         if known(root):
@@ -937,15 +997,14 @@ class Reduced(T.ToZ3):
 
     def add(self, roots):
         z, m, lo, hi, among = self.z, self.m, self.lo, self.hi, self.among
-        span, seen, share = m.span, set(), self.share
+        span, seen, share, chain = m.span, {}, self.share, self.chain
         stack = [r for r in roots if type(r) is N]
         made = []
         while stack:
             n = stack.pop()
             k = n.id
-            if k in z or k in seen or k in self.chain:
+            if k in z or k in seen or k in chain:
                 continue
-            seen.add(k)
             a, b = span(n)
             if b < lo or a > hi or n.op == "var" and among is not None \
                     and n.a[0] not in among:
@@ -958,8 +1017,9 @@ class Reduced(T.ToZ3):
             else:
                 if share is not None and a >= lo:
                     made.append(k)
+                seen[k] = n
                 stack.extend(T._args(n))
-        r = super().add(roots)
+        r = super().add(roots, [seen[k] for k in sorted(seen)])
         for k in made:
             if k in z:              # (not a chain that is not made yet)
                 share[k] = z[k]
@@ -1090,6 +1150,15 @@ PUT_IN = int(os.environ.get("FOLLOW_PUT_IN", 2))
 # unrolls() has them, more records each pass; 1 as many as a first
 # pass gives; 2 none)
 PUT_ONLY = int(os.environ.get("FOLLOW_PUT_ONLY", 1))
+# decisions of a run that made what an outcome tests what it is and read
+# no input themselves: so many of them are to go the other way, on a
+# record put in for what they test (Search.unmade; 0: none)
+UNMADE = int(os.environ.get("FOLLOW_UNMADE", 6))
+UNMADE_SHARE = 0.15     # ... of the time, for those
+UNMADE_EACH = 16        # ... records put in for one outcome on one run
+UNMADE_PASSES = 2       # ... and passes for one of them
+AROUND = 64         # ... decisions of a run looked back at for those that
+#                     stand around what wrote it (Follow.made_under)
 # (measurement: 0 looks at the twelve arms nearest above a writer only,
 # as it was)
 ABOVE_ALL = int(os.environ.get("FOLLOW_ABOVE_ALL", 1))
@@ -1631,7 +1700,7 @@ class Search:
         self.followed_as = None     # the digest of the run followed last
         # runs followed past their records (unroll.py)
         self.graph = None
-        self.ustats = dict(passes=0, questions=0, answers=0, runs=0, kept=0,
+        self.ustats = dict(t_unmade=0.0, passes=0, questions=0, answers=0, runs=0, kept=0,
                            took=0, choices=0, t_pass=0.0, t_ask=0.0,
                            t_run=0.0, gates=0, puts=0, put_kept=0)
         self.asked_on = {}          # outcome -> runs it was asked on
@@ -1655,7 +1724,10 @@ class Search:
                        "lost": 0, "no_end": 0}
         self.lit = {}               # tape -> (the witness with more input,
         #                             its run), or None (lengthened())
+        self.over = {}          # decision -> above_of()
+        self.unput = {}         # outcome, ways -> times put in: unmade()
         self.to_put = []            # (outcome, READ, arms): see put_in()
+        self.to_unmake = []         # ... of unmade()
         self.gone = set()           # the ways the runs followed went
         self.gone_on = {}           # search -> the runs it went on from
         self.before = {}            # search -> {run_id(): rounds before this
@@ -2459,6 +2531,7 @@ class Search:
         st["runs"] += 1
         trail = [tuple(y) for y in dg.get("trail", ())]
         st["took"] += x in trail
+        step = getattr(w2, "step", None)
         if log:
             log(f"unroll: the answer's run: {len(trail)} decisions, "
                 f"{len(dg.get('externals', ()))} results; the "
@@ -2473,6 +2546,16 @@ class Search:
             st["kept"] += 1
             st["put_kept"] += put is not None
             w2.depth = 0
+            w2.flipset = self.flipped(w2)
+            self.new.append(w2)
+        elif step in trail and w1.depth < DEPTH and dg.get("end") \
+                and any(d == x[0] for d, _ in trail) \
+                and hash(tuple(trail)) not in self.paths:
+            # (it has one of the things the outcome wants: it is gone on
+            # from, as in written())
+            self.paths.add(hash(tuple(trail)))
+            self.stats["pursued"] += 1
+            w2.trail, w2.depth, w2.toward = trail, w1.depth + 1, x
             w2.flipset = self.flipped(w2)
             self.new.append(w2)
         return x in trail
@@ -2496,6 +2579,61 @@ class Search:
             sx = self.static
             got = self.tests[d] = [r for r in (
                 sx.ranges({"f": f}) for f in sx.fields_of.get(d, ())) if r]
+        return got
+
+    def nearest_to(self, d, at, known_):
+        """The way to a decision a run did not come to: at the nearest
+        decision around it that the run did come to and went the other
+        way at.  (However many are around it that the run did not come
+        to: a WHEN is under the other side of every WHEN before it.
+        known_: those found for the run so far.)"""
+        if d not in known_:
+            above = self.static.above(d)
+            known_[d] = next(((a, way) for a, way in (
+                above if ABOVE_ALL else above[:12])
+                if (a, not way) in at), None)
+        return known_[d]
+
+    def unmade(self, m, f, key, real, t, by, at, nearest):
+        """written(): what the outcome `key` tests was made what it is
+        under a decision that read no input either: a field that was
+        never given is blank, and the message about it is there before
+        the one that is wanted.  Nothing can be asked of such a
+        decision.  It goes the other way after a record that gives what
+        it tests: that record is put in before it, and the way it is
+        to go is had on the way to the outcome.  t: the place of the
+        outcome's decision in the run.  Gives what put_at() gives."""
+        ways, where, fixed = {}, {}, {}
+        for j, place in m.made_under(self.tested(key[0]), t, self.tested,
+                                     self.above_of, UNMADE):
+            if place is None:
+                continue
+            d, way = real[j]
+            where[-1 - j] = (j,)
+            for arm in self.static.writing((place,)):
+                a = arm if arm[0] in by else None \
+                    if (arm[0], True) in at or (arm[0], False) in at \
+                    else self.nearest_to(arm[0], at, nearest)
+                if a is not None and arm[0] != d:
+                    chain = (arm,) if j == t else (arm, (d, not way))
+                    ways.setdefault(a, []).append((chain, -1 - j))
+                    fixed[chain] = fixed.get(chain, True) \
+                        and not self.static.copies_in(arm, place)
+        out = []
+        for a, those in ways.items():
+            for one in those:
+                out += self.put_at(m, f, key, {a: one}, by, where)
+        # (those put in least often for the outcome first: runs that are
+        # alike have the same ones)
+        # (... and those that bring a value in before those that clear it)
+        out.sort(key=lambda x: (self.unput.get(x[2], 0), fixed[x[2]]))
+        return out[:UNMADE_EACH]
+
+    def above_of(self, d):
+        """The ways a decision is come to under (Static.above), as a set"""
+        got = self.over.get(d)
+        if got is None:
+            got = self.over[d] = frozenset(self.static.above(d))
         return got
 
     def put_at(self, m, f, key, ways, by, where):
@@ -2527,7 +2665,7 @@ class Search:
                 out.append((best[0], len(out), key, r, chain))
         return [x[2:] for x in sorted(out)[:WRITERS]]
 
-    def put_in(self, w, f, real, puts, until):
+    def put_in(self, w, f, real, puts, until, unmake=False):
         """written(): what an outcome tests is written under a way the
         run did not go.  Its decision, or the nearest above it that the
         run came to, went the other way on what a READ gave it, and
@@ -2537,7 +2675,9 @@ class Search:
         by the same READ and comes to that decision in the other's
         place, and it is asked to go toward the arm that writes, and
         then to the outcome; what the run was given comes after it, as
-        it was.  puts: (outcome, the READ, the arms to go toward)."""
+        it was.  puts: (outcome, the READ, the arms to go toward).
+        unmake: those of unmade(), which know what the record is for:
+        fewer passes each, and a time of their own."""
         import unroll as U
         g, st = self.g, self.ustats
         if not puts:
@@ -2547,22 +2687,41 @@ class Search:
         log = g.log if os.environ.get("FOLLOW_TRACE") else None
         for key, put, chain in puts:
             # (of the time that runs followed past their records have)
-            if time.time() > until - 1 or st["t_pass"] + st["t_run"] \
-                    > U_SHARE * self.own_time() + 1:
+            if time.time() > until - 1 or (
+                    st["t_unmade"] > UNMADE_SHARE * self.own_time() + 1
+                    if unmake else st["t_pass"] + st["t_run"]
+                    > U_SHARE * self.own_time() + 1):
                 break
             if key in g.covered or (w.key(), key, put, chain) in self.udone \
                     or key[0] not in self.graph.test:
                 continue
             self.udone.add((w.key(), key, put, chain))
+            if unmake and len(chain) > 1:
+                # (what comes of it is gone on from, for whichever
+                # outcome: once for all that want the same)
+                if (w.key(), None, put, chain) in self.udone:
+                    continue
+                self.udone.add((w.key(), None, put, chain))
             self.tell(key, "put")
             st["gates"] += 1
             st["puts"] += 1
+            had = st["t_pass"] + st["t_run"]
+            if unmake:
+                for k in (key, chain):
+                    self.unput[k] = self.unput.get(k, 0) + 1
             w2 = U.unroll(self, w, f, real, key, log, until, put, [chain],
-                          only=PUT_ONLY)
+                          only=PUT_ONLY,
+                          passes=UNMADE_PASSES if unmake else None,
+                          step=unmake)
             if w2 is not None:
                 self.tell(key, "put_ran")
             if self.ran_past(w, key, put, w2, log):
                 self.tell(key, "put_took")
+            if unmake:
+                # (not of the time the others have)
+                took = st["t_pass"] + st["t_run"] - had
+                st["t_unmade"] += took
+                st["t_pass"] -= took
 
     def ask(self, w, f, m, answers, until=None):
         """The answers for the run of w (f: as it was given) are run:
@@ -2677,6 +2836,12 @@ class Search:
                 if (n, not v) in open_ and (n, not v) not in at
                 and (n, not v) not in can
                 and (g.is_goal(n) or (n, not v) in ways)]
+        # (a run that was made as a step toward an outcome is asked for
+        # that one, however often that was in vain; the others were
+        # asked for on the run it was made from)
+        toward_ = getattr(w, "toward", None)
+        if toward_ in dull:
+            dull = [toward_]
         dull.sort(key=lambda k: (not g.is_goal(k[0]),
                                  self.told.get(k, {}).get("set", 0), k))
         ak, kids, done = Asker(m, self.z3, 0.5), [], set()
@@ -2688,7 +2853,8 @@ class Search:
             # and fewer of them, as the outcomes without an answer)
             n = self.unset.get(key, 0)
             c = self.passed["set", key] = self.passed.get(("set", key), 0) + 1
-            if n >= STALE and c % (1 << min(n // STALE, 6)):
+            if n >= STALE and c % (1 << min(n // STALE, 6)) \
+                    and key != toward_:
                 continue
             self.passed["set", key] = 0
             tried.append(key)
@@ -2717,16 +2883,14 @@ class Search:
                 d = arm[0]
                 if (d, True) in at or (d, False) in at:
                     continue
-                if d not in nearest:
-                    # (however many are around it that the run did not
-                    # come to: a WHEN is under the other side of every
-                    # WHEN before it.  Once for the run.)
-                    nearest[d] = next(
-                        ((a, way) for a, way in (
-                            sx.above(d) if ABOVE_ALL else sx.above(d)[:12])
-                         if (a, not way) in at), None)
-                if nearest[d] is not None:
-                    toward.setdefault(nearest[d], via[arm])
+                a = self.nearest_to(d, at, nearest)
+                if a is not None:
+                    toward.setdefault(a, via[arm])
+            made = [turn[j] for j in m.came_from(
+                self.tested(key[0]), t, self.tested, MADE_IT) if j in turn]
+            if PUT_IN and UNMADE:
+                self.to_unmake += self.unmade(m, f, key, real, t, by, at,
+                                              nearest)
             if PUT_IN:
                 # (a record put in: toward an arm the run had no record
                 # for, and beside the record with which it went the
@@ -2742,8 +2906,6 @@ class Search:
                 + [x for a, way in toward for x in by.get(a, ())
                    if x[3] == way and x[4] < t],
                 key=lambda x: -x[4])
-            made = [turn[j] for j in m.came_from(
-                self.tested(key[0]), t, self.tested, MADE_IT) if j in turn]
             # (those asked least often for this outcome so far, on
             # whatever run, first: runs that are alike have the same ones.
             # One that was asked again and again: on fewer and fewer)
@@ -2823,7 +2985,7 @@ class Search:
                     self.paths.add(hash(tuple(trail)))
                     self.stats["pursued"] += 1
                     more += 1
-                    w2.trail, w2.depth = trail, w.depth + 1
+                    w2.trail, w2.depth, w2.toward = trail, w.depth + 1, key
                     gave.add(key)   # (a step: it is gone on from)
                 else:
                     continue
@@ -3306,6 +3468,18 @@ class Search:
                 f"{len(self.new)} to go on from; {len(g.covered)} outcomes")
             if w.depth:
                 self.stats["t_on"] += time.time() - t_run
+            if self.to_unmake:
+                # (one for each outcome, then the next for each: the
+                # time is for all of them.  First those that had least)
+                nth, puts = {}, []
+                for x in self.to_unmake:
+                    nth[x[0]] = nth.get(x[0], -1) + 1
+                    puts.append((nth[x[0]], x[0] != getattr(
+                        w, "toward", None), self.unput.get(x[0], 0), x))
+                puts.sort(key=lambda x: x[:3])
+                self.to_unmake = []
+                self.put_in(w, f, real, [x[3] for x in puts], until,
+                            unmake=True)
             puts, self.to_put = self.to_put, []
             if puts or U_EACH and not w.depth:
                 del m, ak               # (their terms are gone after this)

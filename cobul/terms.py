@@ -13,8 +13,10 @@ expression of the Z3 solver.
 """
 from __future__ import annotations
 
+import ctypes
 import gc
 import time
+import types
 import weakref
 
 
@@ -901,9 +903,117 @@ def workspace(z3):
     return ctx
 
 
+class _Direct:
+    """The makers of Z3 expressions, called in the library itself.
+
+    What z3.py puts around each of them (are the operands of one sort, is
+    one of them a number, was there an error) takes twenty times as long
+    as making the expression, and the terms are of the right kinds
+    already.  Each gives the same expression as the operator of z3.py
+    does; a constant is made once.  The calls are so short that the
+    interpreter is not given away for them (PYFUNCTYPE): another thread would
+    have it for some milliseconds, each time."""
+
+    lib = None
+
+    def __init__(self, z3, ctx):
+        core = z3.z3core
+        if _Direct.lib is None:
+            lib = types.SimpleNamespace()
+            for name in ("mk_and mk_or mk_not mk_eq mk_ite mk_true mk_false "
+                         "mk_bvult mk_bvuge mk_bvule mk_bvslt mk_bvsgt "
+                         "mk_bvadd mk_bvsub mk_bvmul mk_bvsdiv mk_bvsrem mk_bvudiv "
+                         "mk_bvurem mk_bvneg mk_bvand mk_bvor mk_bvshl "
+                         "mk_bvlshr mk_concat mk_extract mk_zero_ext "
+                         "mk_sign_ext inc_ref").split():
+                # (z3core.py keeps the library's function with its own)
+                f = getattr(core, "Z3_" + name).__defaults__[-1].f
+                setattr(lib, "Z3_" + name, ctypes.PYFUNCTYPE(
+                    f.restype, *f.argtypes)(
+                        ctypes.cast(f, ctypes.c_void_p).value))
+            _Direct.lib = lib
+        self.z3, self.ctx, self.c = z3, ctx, ctx.ref()
+        self.Ast, self.sorts, self.nums, self.bools = core.Ast, {}, {}, {}
+        self.B, self.V, self.K = z3.BoolRef, z3.BitVecRef, z3.BitVecNumRef
+
+    def _own(self, kind, r):
+        """The library's expression r as one of z3.py's.  (At once: what
+        nothing holds is gone with the next call.)"""
+        if not r:
+            raise self.z3.Z3Exception("an expression could not be made")
+        o = kind.__new__(kind)
+        o.ast, o.ctx = r, self.ctx
+        self.lib.Z3_inc_ref(self.c, r)
+        return o
+
+    def truth(self, v):
+        r = self.bools.get(v)
+        if r is None:
+            r = self.bools[v] = self._own(self.B, (
+                self.lib.Z3_mk_true if v else self.lib.Z3_mk_false)(self.c))
+        return r
+
+    def num(self, v, width):
+        r = self.nums.get((v, width))
+        if r is None:
+            r = self.nums[v, width] = self.z3.BitVecVal(v, width, self.ctx)
+        return r
+
+    def all_(self, xs):
+        return self._own(self.B, self.lib.Z3_mk_and(
+            self.c, len(xs), (self.Ast * len(xs))(*[x.ast for x in xs])))
+
+    def any_(self, xs):
+        return self._own(self.B, self.lib.Z3_mk_or(
+            self.c, len(xs), (self.Ast * len(xs))(*[x.ast for x in xs])))
+
+    def not_(self, x):
+        return self._own(self.B, self.lib.Z3_mk_not(self.c, x.ast))
+
+    def test(self, f, x, y):
+        """a comparison"""
+        return self._own(self.B, f(self.c, x.ast, y.ast))
+
+    def same(self, x, y):
+        """x = y, a constant first (as z3.py has it: how fast the solver
+        is may depend on it)"""
+        if type(y) is self.K and type(x) is not self.K:
+            x, y = y, x
+        return self._own(self.B, self.lib.Z3_mk_eq(self.c, x.ast, y.ast))
+
+    def less(self, x, y):
+        """x < y, of signed numbers"""
+        if type(y) is self.K and type(x) is not self.K:
+            return self._own(self.B, self.lib.Z3_mk_bvsgt(
+                self.c, y.ast, x.ast))
+        return self._own(self.B, self.lib.Z3_mk_bvslt(self.c, x.ast, y.ast))
+
+    def calc(self, f, x, y):
+        """a bit vector of two"""
+        return self._own(self.V, f(self.c, x.ast, y.ast))
+
+    def pick(self, t, x, y):
+        return self._own(self.V, self.lib.Z3_mk_ite(
+            self.c, t.ast, x.ast, y.ast))
+
+    def neg(self, x):
+        return self._own(self.V, self.lib.Z3_mk_bvneg(self.c, x.ast))
+
+    def cut(self, high, low, x):
+        return self._own(self.V, self.lib.Z3_mk_extract(
+            self.c, high, low, x.ast))
+
+    def longer(self, k, x, signed=False):
+        """x with k bits more"""
+        return self._own(self.V, (
+            self.lib.Z3_mk_sign_ext if signed else self.lib.Z3_mk_zero_ext)(
+                self.c, k, x.ast))
+
+
 class ToZ3:
     def __init__(self, z3, ctx):
         self.z3, self.ctx = z3, ctx
+        self.mk = _Direct(z3, ctx)
         self.z = {}
         # (a condition is often "this and this and this ...", a chain a
         # field's bytes long: its parts are kept, and one And is made
@@ -917,30 +1027,35 @@ class ToZ3:
         if type(x) is N:
             r = self.z.get(x.id)
             if r is None:
-                r = self.z[x.id] = self.z3.And(*self.chain.pop(x.id))
+                r = self.z[x.id] = self.mk.all_(self.chain.pop(x.id))
             return r
         if kind == "t":
-            return self.z3.BoolVal(bool(x), self.ctx)
-        return self.z3.BitVecVal(x, 8 if kind == "b" else WIDTH, self.ctx)
+            return self.mk.truth(bool(x))
+        return self.mk.num(x, 8 if kind == "b" else WIDTH)
 
-    def add(self, roots):
-        z3, z = self.z3, self.z
-        If, And, Or, ULT = z3.If, z3.And, z3.Or, z3.ULT
+    def add(self, roots, nodes=None):
+        """Makes what the roots are made of.  nodes: those of them that
+        are not made yet, each after its own arguments, if the caller
+        has them (else cone())"""
+        z3, z, mk, one = self.z3, self.z, self.mk, self.one
+        L, chain = mk.lib, self.chain
+        test, calc, num, pick = mk.test, mk.calc, mk.num, mk.pick
+        EQ, UGE, ULE, ADD = (L.Z3_mk_eq, L.Z3_mk_bvuge, L.Z3_mk_bvule,
+                             L.Z3_mk_bvadd)
 
         def b(x):
-            return self.one(x, "b")
+            return one(x, "b")
 
         def t(x):
-            return self.one(x, "t")
+            return one(x, "t")
 
         def i(x):
-            return self.one(x, "i")
+            return one(x, "i")
 
-        def wide(x):
-            return z3.ZeroExt(WIDTH - 8, b(x))
+        def between(x, p, q):
+            return mk.all_((test(UGE, x, num(p, 8)), test(ULE, x, num(q, 8))))
 
-        chain = self.chain
-        for k, n in enumerate(cone(roots, z)):
+        for k, n in enumerate(cone(roots, z) if nodes is None else nodes):
             if n.id in z or n.id in chain:
                 continue
             if self.by is not None and not k & 1023 \
@@ -966,78 +1081,85 @@ class ToZ3:
                 r = self.vars[a[0]] = z3.BitVec(f"v{a[0]}", 8, self.ctx)
             elif op == "pick":
                 f = b if n.kind == "b" else i
-                r = If(t(a[0]), f(a[1]), f(a[2]))
-            elif op == "and":
-                r = And(t(a[0]), t(a[1]))
+                r = pick(t(a[0]), f(a[1]), f(a[2]))
             elif op == "or":
-                r = Or(t(a[0]), t(a[1]))
+                r = mk.any_((t(a[0]), t(a[1])))
             elif op == "not":
-                r = z3.Not(t(a[0]))
+                r = mk.not_(t(a[0]))
             elif op == "eq":
-                r = b(a[0]) == b(a[1])
+                r = mk.same(b(a[0]), b(a[1]))
             elif op == "lt":
-                r = ULT(b(a[0]), b(a[1]))
+                r = test(L.Z3_mk_bvult, b(a[0]), b(a[1]))
             elif op == "within":
                 x = b(a[0])
-                r = z3.Or(*[x == p if p == q else
-                            And(z3.UGE(x, p), z3.ULE(x, q))
-                            for p, q in a[1]], z3.BoolVal(False, self.ctx))
+                r = mk.any_([test(EQ, x, num(p, 8)) if p == q
+                             else between(x, p, q) for p, q in a[1]]
+                            + [mk.truth(False)])
             elif op in ("upper", "lower"):
                 x = b(a[0])
                 lo, hi, d = (97, 122, 224) if op == "upper" else (65, 90, 32)
-                r = If(And(z3.UGE(x, lo), z3.ULE(x, hi)), x + d, x)
+                r = pick(between(x, lo, hi), calc(ADD, x, num(d, 8)), x)
             elif op == "swap":
                 x = b(a[0])
-                r = If(Or(*[And(z3.UGE(x, p), z3.ULE(x, q))
-                            for p, q in a[1]]), b(a[2]), x)
+                r = pick(mk.any_([between(x, p, q) for p, q in a[1]]),
+                         b(a[2]), x)
             elif op == "digit":
-                r = b(a[0]) & 15
+                r = calc(L.Z3_mk_bvand, b(a[0]), num(15, 8))
             elif op == "digit_char":
-                r = (b(a[0]) & 15) | 48
+                r = calc(L.Z3_mk_bvor, calc(
+                    L.Z3_mk_bvand, b(a[0]), num(15, 8)), num(48, 8))
             elif op == "sign_char":
-                r = If(t(a[0]), b(a[1]) + 0x70, b(a[1]) + 0x30)
+                x = b(a[1])
+                r = pick(t(a[0]), calc(ADD, x, num(0x70, 8)),
+                         calc(ADD, x, num(0x30, 8)))
             elif op == "high":
-                r = z3.LShR(b(a[0]), 4)
+                r = calc(L.Z3_mk_bvlshr, b(a[0]), num(4, 8))
             elif op == "nibbles":
-                r = (b(a[0]) << 4) | (b(a[1]) & 15)
+                r = calc(L.Z3_mk_bvor,
+                         calc(L.Z3_mk_bvshl, b(a[0]), num(4, 8)),
+                         calc(L.Z3_mk_bvand, b(a[1]), num(15, 8)))
             elif op == "number":
                 r, p = None, 1
                 for d in reversed(a[0]):
                     if not (known(d) and d == 0):
-                        x = wide(d) * p if p > 1 else wide(d)
-                        r = x if r is None else r + x
+                        x = mk.longer(WIDTH - 8, b(d))
+                        if p > 1:
+                            x = calc(L.Z3_mk_bvmul, x, num(p, WIDTH))
+                        r = x if r is None else calc(ADD, r, x)
                     p *= 10
             elif op == "binary":
                 bs = [b(x) for x in a[1]]
-                r = z3.Concat(*bs) if len(bs) > 1 else bs[0]
-                k = WIDTH - 8 * len(bs)
-                r = z3.SignExt(k, r) if a[0] else z3.ZeroExt(k, r)
+                r = bs[0]
+                for x in bs[1:]:
+                    r = calc(L.Z3_mk_concat, r, x)
+                r = mk.longer(WIDTH - 8 * len(bs), r, a[0])
             elif op == "minus":
-                r = -i(a[0])
+                r = mk.neg(i(a[0]))
             elif op == "+":
-                r = i(a[0]) + i(a[1])
+                r = calc(ADD, i(a[0]), i(a[1]))
             elif op == "-":
-                r = i(a[0]) - i(a[1])
+                r = calc(L.Z3_mk_bvsub, i(a[0]), i(a[1]))
             elif op == "*":
-                r = i(a[0]) * i(a[1])
+                r = calc(L.Z3_mk_bvmul, i(a[0]), i(a[1]))
             elif op == "/":
-                r = i(a[0]) / i(a[1])
+                r = calc(L.Z3_mk_bvsdiv, i(a[0]), i(a[1]))
             elif op == "%":
-                r = z3.SRem(i(a[0]), i(a[1]))
+                r = calc(L.Z3_mk_bvsrem, i(a[0]), i(a[1]))
             elif op == "=":
-                r = i(a[0]) == i(a[1])
+                r = mk.same(i(a[0]), i(a[1]))
             elif op == "<":
-                r = i(a[0]) < i(a[1])
+                r = mk.less(i(a[0]), i(a[1]))
             elif op == "digit_of":
                 x = i(a[0])
-                x = If(x < 0, -x, x)
-                r = z3.Extract(7, 0, z3.URem(z3.UDiv(x, i(10 ** a[1])), i(10)))
+                x = pick(test(L.Z3_mk_bvslt, x, i(0)), mk.neg(x), x)
+                r = mk.cut(7, 0, calc(L.Z3_mk_bvurem, calc(
+                    L.Z3_mk_bvudiv, x, i(10 ** a[1])), i(10)))
             elif op == "byte_of":
-                r = z3.Extract(8 * a[1] + 7, 8 * a[1], i(a[0]))
+                r = mk.cut(8 * a[1] + 7, 8 * a[1], i(a[0]))
             elif op == "opaque":
                 outs = self.opaque.setdefault(a[0], {})
                 r = outs[a[1]] = z3.BitVec(f"o{a[0]}_{a[1]}", 8, self.ctx)
             else:
                 raise ValueError(op)
             z[n.id] = r
-        return [self.one(r, "t") for r in roots]
+        return [one(r, "t") for r in roots]
