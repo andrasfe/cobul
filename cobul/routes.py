@@ -9,7 +9,8 @@ more); its edges go backward, one statement at a time:
   - a MOVE of a constant to the item gives what is needed, or can not;
   - a MOVE of another item to it hands the need on to that item;
   - what input, a CALL or a computation leaves in it may be anything;
-  - a condition on the item that the need contradicts can not be passed;
+  - a condition on the item that the need contradicts can not be passed,
+    and what one that is passed says of the item is needed as well;
   - a PERFORM is gone through from its end to its start, and left only
     to where it was come to from (a summary of each range and need);
   - a PERFORM of code that only stands for input (asks) is not gone
@@ -38,6 +39,7 @@ SWAP = {"<": ">", ">": "<", "<=": ">=", ">=": "<="}
 NOT = {"=": "<>", "<>": "=", "<": ">=", ">=": "<", ">": "<=", "<=": ">"}
 OPS = {"!=": "<>", "not =": "<>", "==": "="}
 BIG = 10 ** 40
+NOTS = 12               # values an item is not to have, kept for one need
 MOST = 100_000          # nodes looked at for one route
 # functions of the runtime: which of their arguments they write; and
 # those that write none
@@ -331,6 +333,31 @@ class Routes:
                 return False
         return True
 
+    def both(self, need, c, way):
+        """What is needed before a condition that goes that way, where
+        what comes after it needs `need`: what the condition says of the
+        same item is needed with it.  (A caller that gives a routine a
+        value the need would take, but for which the routine goes another
+        way before, is no way to it.)"""
+        alts = self.of_test(c, way)
+        if len(alts) != 1:
+            return need
+        q, t = need
+        for r, u in alts[0]:
+            if r != q:
+                continue
+            if isinstance(t[0], tuple) or isinstance(u[0], tuple):
+                if isinstance(t[0], tuple) and isinstance(u[0], tuple):
+                    t = cut(t, u) or t
+            elif t[0] and u[0]:
+                t = True, t[1] & u[1]
+            elif t[0] or u[0]:
+                yes, no = (t, u) if t[0] else (u, t)
+                t = True, yes[1] - no[1]
+            elif len(t[1] | u[1]) <= NOTS:
+                t = False, t[1] | u[1]
+        return q, t
+
     @staticmethod
     def apart(a, b):
         if isinstance(a[0], tuple) or isinstance(b[0], tuple):
@@ -555,9 +582,10 @@ class Routes:
                         extra += STEP * (1 + vain.get(arm, 0))
                         fr = arm
                     c = g.cond.get(arm[0])
-                    if nd is not None and c is not None \
-                            and self.clash(nd, c, arm[1]):
-                        continue
+                    if nd is not None and c is not None:
+                        if self.clash(nd, c, arm[1]):
+                            continue
+                        nd = self.both(nd, c, arm[1])
                     if nd is None and arm not in gone:
                         # (nothing is needed any more but what this way
                         # itself needs)

@@ -1121,6 +1121,9 @@ U_EACH = int(os.environ.get("FOLLOW_PAST", 3))
 U_SHARE = 0.3
 LED_SHARE = 0.2     # ... for the way out of loops that runs stay in
 LED_ON = 3          # times such a run is gone on with that does not end yet
+DEAD = 4            # ways looked at for one that can not be gone, those
+#                     that so many decisions at least wait behind
+NO_ROUTE = 64       # what such a way costs, in ways no run has gone
 U_SHORT = 3         # runs gone on from for an outcome, before the one
 #                     that was just followed (Search.from_which)
 U_ASKED = 3         # runs an outcome was asked on
@@ -1761,6 +1764,7 @@ class Search:
         self.ways, self.ways_at = {}, -1    # see led_through()
         self.routes, self.t_routes = None, 0.0      # see first_of()
         self.ways_to, self.ways_due = {}, 0.0       # see above_open()
+        self.dead = {}              # nearest_ways(): way -> what it costs
         self.request_ranges = {}    # see routes.Routes: set by the search
         #                             that asks for what such code answers
         self.first = {}             # open outcome -> (cost, the way to go
@@ -2395,8 +2399,7 @@ class Search:
             self.behind, self.behind_at = {}, len(g.covered)
             t0 = time.time()
             if t0 >= self.ways_due:
-                self.ways_to = self.routes_of().nearest(g.covered, {
-                    k: v // STALE for k, v in HIST.items() if v >= STALE})
+                self.ways_to = self.nearest_ways(t0)
                 now = time.time()
                 self.t_routes += now - t0
                 # (a small part of the time in a large program)
@@ -2411,6 +2414,28 @@ class Search:
                     if self.static is not None else None
             self.behind[d] = a
         return self.behind[d]
+
+    def nearest_ways(self, t0):
+        """Routes.nearest(), which does not look at what a way needs.
+        Where first_of() finds that one many decisions would wait behind
+        can not be gone (nothing in the program gives what it needs),
+        those wait for another: it is made dear, and they are looked at
+        again."""
+        g, routes = self.g, self.routes_of()
+        vain = {k: v // STALE for k, v in HIST.items() if v >= STALE}
+        for _ in range(DEAD):
+            got = routes.nearest(g.covered, {**vain, **self.dead})
+            until = time.time() + max(1.0, 4 * (time.time() - t0))
+            most = collections.Counter(
+                a for d, a in got.items() if a is not None
+                and a not in self.dead and d != a[0])
+            new = [a for a, n in most.most_common(DEAD) if n >= DEAD
+                   and self.first_of(a, until) is None
+                   and self.first.get(a, (0,))[0] == -1]
+            if not new:
+                break
+            self.dead.update(dict.fromkeys(new, NO_ROUTE))
+        return got
 
     def routes_of(self):
         """routes.py for the program"""

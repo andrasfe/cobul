@@ -2369,3 +2369,42 @@ def test_what_a_fixed_value_makes_of_a_condition():
     # (what is not one item against a literal is not known)
     assert holds({"cmp": "=", "l": {"f": 1, "off": {"n": "0"}},
                   "r": {"s": "G"}}, {1: "GE"}) is None
+
+
+def test_outcomes_do_not_wait_behind_a_way_that_can_not_be_gone(
+        tmp_path, monkeypatch):
+    """programs/ODDBOX.cbl: on paper the shortest way to the checks is
+    through what the packing does for a size of box no caller asks for:
+    one asks for the size it knows last, the other for the one before,
+    for which it goes another way first (Routes.both()).  What waits for
+    the checks waits for the mark that leads to them
+    (Search.nearest_ways())."""
+    pytest.importorskip("z3")
+    import follow
+    import witgen
+    src = own_program("ODDBOX").read_text().splitlines()
+
+    def line(text):
+        return next(i for i, x in enumerate(src, 1) if text in x)
+    asked, turns = {}, follow.Search.turns_
+
+    def turns_(self, end):
+        if not asked:
+            of = {n: d for d, n in self.line.items()}
+            come = {d for d, _ in self.g.covered}
+            asked["odd"] = of[line("IF BOX-SIZE = 'S'")], False
+            asked["mark"] = of[line("IF MARK-1 = 'Y'")], True
+            asked["gates"] = {self.above_open(d, come)
+                              for d, n in self.line.items()
+                              if n >= line("IF CARD-TOWN = SPACES")}
+            asked["first"] = self.first_of(asked["odd"], end)
+        return turns(self, end)
+    monkeypatch.setattr(follow.Search, "turns_", turns_)
+    out = tmp_path / "out"
+    witgen.main(["--source", str(own_program("ODDBOX")), "--out", str(out),
+                 "--method", "follow", "--solvers", "0", "--threads", "2",
+                 "--seconds", "20"])
+    assert asked["gates"] == {asked["mark"]}
+    assert asked["first"] is None
+    summary = json.loads((out / "report.txt.json").read_text())
+    assert summary["outcomes_covered"] == 24

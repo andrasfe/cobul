@@ -1980,6 +1980,24 @@ CardDemo programs, `--method follow` alone, 60 seconds, with this and
 the step before it: 119, 128, 122 and 96 of 124, 138, 124 and 100 own
 outcomes, where the follower had 101, 119, 114 and 96.
 
+A run that does not end shows nothing that counts, whatever it took. A
+loop that asks for the next thing until a status says there is no more
+makes such runs, once the input that gives the status is used up and
+every request is answered "fine"; with one such loop in another the end
+of one leads back into the other. A run that took what no run that ends
+did is kept for that (`Direct.stray`) and led to its end by one more
+pass past its input (`unroll.leave`). There the goal is the end of the
+program: a loop's test that is to go the other way and reads nothing
+that can be asked for is followed back to the ways under which what it
+tests is written, those to what they test, and so on; what was wanted
+last is had first. A way that puts a fixed value there that does not
+give what is wanted is not gone toward (`Static.fits`); after one that
+can give it, the test itself is, before something else is written.
+Where the run asks for nothing more at all, the last records it was
+given are taken back. Where the run with nothing set does not end
+either, the first witness is made this way. `tests/programs/SEGLOOPS.cbl`
+(two such loops): no outcome of 42 without this, 37 to 39 with it.
+
 A record may also be wanted in the middle of what a run read, not at
 its end: a record of another kind before the next one, as where a
 program reads what a step is given and then any number of records that
