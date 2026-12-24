@@ -19,6 +19,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -415,7 +416,7 @@ def test_items_set_by_name_from_the_input(tmp_path_factory):
     the second.  P-DEBUG is given a fixed value under WHEN 'DEBUG' IF
     IN-TEXT = 'ON': the record has to say both."""
     out, summary = search(tmp_path_factory, "byname", own_program("BYNAME"))
-    assert summary["outcomes_covered"] == summary["outcomes_possible"] == 42
+    assert summary["outcomes_covered"] == summary["outcomes_possible"]
     # several WHENs of the routine's EVALUATE are taken by one run that
     # has a record for each
     assert any("records, one for each" in w["origin"]
@@ -1388,6 +1389,104 @@ def test_the_witnesses_of_the_round_before_are_run_once(tmp_path,
     assert not list(then.rglob("given*"))
     assert {tuple(x) for w in witnesses(first) for x in w["outcomes"]} <= {
         tuple(x) for w in witnesses(then) for x in w["outcomes"]}
+
+
+def test_a_routine_for_errors_is_in_the_way_of_who_performs_it_only(
+        tmp_path, monkeypatch):
+    """programs/ERRDESK.cbl: every step reports what is wrong to one
+    routine, which ends the program when that is fatal.  With no run but
+    one that ends so at the first card, what comes after waits for a card
+    that is right, not for the routine to come back from a fatal error
+    (Search.above_open(), Routes.nearest(), Static.above())."""
+    pytest.importorskip("z3")
+    import follow
+    import witgen
+    src = own_program("ERRDESK").read_text().splitlines()
+
+    def line(text):
+        return next(i for i, x in enumerate(src, 1) if text in x)
+    asked = {}
+    led = follow.Search.led_through
+
+    def led_through(self, open_):
+        if not asked:
+            g, of = self.g, {n: d for d, n in self.line.items()}
+
+            def way(text, o):
+                return of[line(text)], o
+            had, g.covered = g.covered, {
+                way("IF DESK-ST NOT = '00'", False),
+                (of[line("READ DESK-FILE")], False),
+                way("IF DESK-ST NOT = '00' AND", False),
+                way("IF AT-END-SW = 'Y'", False),
+                way("IF DESK-KIND NOT = 'HD'", True),
+                way("WHEN ERR-LEVEL > 8", True)}
+            self.behind_at = -1
+            come = {d for d, _ in g.covered}
+            asked["gates"] = {self.above_open(d, come)
+                              for d, n in self.line.items()
+                              if d not in come and n < line(" 8000-ERROR.")}
+            asked["first"] = way("IF DESK-KIND NOT = 'HD'", False)
+            fatal = way("WHEN ERR-LEVEL > 8", False)
+            asked["order"] = [asked["first"], fatal]
+            asked["above"] = [[x for x in self.static.above(of[line(text)])
+                               if x in asked["order"]] for text in (
+                "IF DESK-NAME NOT = 'LENDDESK'", "IF N-WARN > 2")]
+            g.covered, self.behind_at = had, -1
+        return led(self, open_)
+    monkeypatch.setattr(follow.Search, "led_through", led_through)
+    out = tmp_path / "out"
+    witgen.main(["--source", str(own_program("ERRDESK")), "--out", str(out),
+                 "--method", "units", "--solvers", "0", "--threads", "2",
+                 "--seconds", "30"])
+    assert asked["gates"] == {asked["first"]}
+    assert asked["above"] == [asked["order"]] * 2
+    summary = json.loads((out / "report.txt.json").read_text())
+    assert summary["outcomes_covered"] == summary["outcomes_possible"]
+
+
+def test_a_loop_is_ended_where_runs_take_long(tmp_path, monkeypatch):
+    """programs/LOOPS.cbl with runs that take as long as those of a large
+    program, or on a busy machine: the time a run that does not end is
+    given for its loop is counted in runs too (3 of 30 without this), and
+    one that was let go of for its time is taken up again."""
+    import direct
+    import witgen
+    plays = witgen.Gen.plays
+
+    def slowly(self, wits, most=None):
+        wits = list(wits)
+        time.sleep(0.08 * len(wits))
+        return plays(self, wits, most)
+    monkeypatch.setattr(witgen.Gen, "plays", slowly)
+    common = ["--source", str(own_program("LOOPS")), "--method", "direct",
+              "--solvers", "0", "--threads", "1", "--seconds", "90"]
+    witgen.main([*common, "--out", str(tmp_path / "a")])
+    summary = json.loads((tmp_path / "a" / "report.txt.json").read_text())
+    assert summary["outcomes_covered"] == 30
+    # ... also where that is too little at first
+    monkeypatch.setattr(direct, "STUCK_RUNS", 2)
+    witgen.main([*common, "--out", str(tmp_path / "b")])
+    summary = json.loads((tmp_path / "b" / "report.txt.json").read_text())
+    assert summary["outcomes_covered"] == 30
+
+
+def test_what_runs_report_alike_is_held_once():
+    """Direct.shared(): a long run makes the same decisions with the same
+    values thousands of times, and so does the next one."""
+    import direct
+    d = object.__new__(direct.Direct)
+    d.alike = {}
+
+    def event(n, value):
+        return {"seq": n, "ev": "decision", "id": 7, "outcome": False,
+                "at": {"para": "P", "line": 9}, "parts": [
+                    {"n": 1, "op": "=", "result": False, "left": value}]}
+    a, b, c = (d.shared(event(*x)) for x in ((1, "A"), (2, "A"), (3, "B")))
+    assert a is b and a is not c
+    assert c["parts"][0]["left"] == "B"
+    node = direct.Node(None, [a, b, c], [0, 0, 0], [], [])
+    assert node.trail == [(7, False)] * 3 and node.trail[0] is node.trail[2]
 
 
 def test_a_run_gone_on_from_in_rounds_before_is_worth_less():

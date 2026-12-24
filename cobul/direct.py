@@ -30,6 +30,7 @@ import bisect
 import collections
 import heapq
 import itertools
+import marshal
 import math
 import json
 import os
@@ -68,6 +69,7 @@ RANGE_COMBOS = 20000    # combinations of classes tried for one decision
 STUCK_SHARE = 0.2   # of the time, for runs that do not end, at most ...
 STUCK_ONE = 0.01    # ... and for one of them
 STUCK_NEW = 0.04    # ... for one that took something no other run takes
+STUCK_RUNS = 100    # ... and no less than so many runs take, here and now
 CARRY_SHARE = 0.5   # ... at most, while a later end is being gone on with
 CARRY_STRIKES = 2   # times it may be gone on with and get no further
 LATER_DEEP = 150    # records put in place of a file's end for one such run
@@ -78,6 +80,7 @@ LATER_ALL = 12000   # ... and for all of them
 LADDER_MIN = 4      # WHENs of a row that are open before that is done
 SCAN = 40000        # decisions of a run gone back through for what set an item
 HOT = 300           # runs whose events are held in memory
+ALIKE = 300000      # decisions that differ in what was reported of them
 WRITERS = 6         # decisions that could set an item, tried for one decision
 DIGITS = 800        # values one digit from a known one, for one item
 LATER = 1 << 30     # in the list: after everything that is asked for
@@ -159,6 +162,9 @@ class Static:
         self.indexes = set()    # items that are the index of a SEARCH
         self.seq = {}           # decision -> its place among those of its label
         self.leaves = {}        # label -> [(place, arm with a GO TO or an end)]
+        self.around = {}        # label -> [(place, arm around a PERFORM of what
+        #                         may end the program, in it or in what is
+        #                         performed there)]
         self._n = 0
         self._writers, self._by_root, self._copied = {}, None, None
         self._set_under, self._lab_by_root = {}, None
@@ -236,15 +242,36 @@ class Static:
                     changed = True
             if not changed:
                 break
+        skirts = {}             # label -> the arms around such a PERFORM
+        for _ in range(60):
+            changed = False
+            for label, place, arm, rng in self.performs:
+                labs = labels(rng)
+                if any(self.exits.get(x) for x in labs):
+                    got = set().union(*(skirts.get(x, ()) for x in labs))
+                    if arm is not None and not any(
+                            x in self.always for x in labs):
+                        got.add(arm)
+                    mine = skirts.setdefault(label, set())
+                    if got - mine:
+                        mine |= got
+                        changed = True
+            if not changed:
+                break
         for label, place, arm, rng in self.performs:
-            got = set()
+            got, by = set(), set()
             for x in labels(rng):
                 got |= self.exits.get(x, set())
+                by |= skirts.get(x, set())
                 if x in self.always and arm is not None:
                     got.add(arm)
             have = self.leaves.setdefault(label, [])
             for a in sorted(got):
                 have.append((place, a))
+            if got and arm is not None:
+                by.add(arm)
+            self.around.setdefault(label, []).extend(
+                (place, a) for a in by - got)
 
     # ..................................................... the walk
 
@@ -1048,7 +1075,7 @@ class Static:
         paragraph performed before it), and the arms around the places
         the paragraph is performed or jumped to from.  site: the arm,
         the label and the place of a statement, in place of a decision."""
-        out, seen = [], set()
+        out, seen, late = [], set(), []
 
         def add(arm):
             # (a WHEN is under the other side of every WHEN before it:
@@ -1076,14 +1103,29 @@ class Static:
                 continue
             places.add((lab, place))
             # what leaves the paragraph, or ends the program, before
-            for n, (a, o) in sorted(self.leaves.get(lab, ()), reverse=True):
+            # (what is performed and may end the program is in the way of
+            # who performs it only: a routine for errors, performed when
+            # there is one.  Not to perform it is what is needed, unless
+            # this is under the same arm; to come back from it does as
+            # well, and comes last of all.)
+            by = self.around.get(lab, ())
+            some = {n for n, _ in by}
+            for n, first, (a, o) in sorted(
+                    [(n, 1, x) for n, x in by]
+                    + [(n, 0, x) for n, x in self.leaves.get(lab, ())],
+                    reverse=True):
                 if n < place and a != top and a != d:
-                    add((a, not o))
+                    if not first and n in some:
+                        late.append((a, not o))
+                    elif not first or (a, o) not in seen:
+                        add((a, not o))
             # where the paragraph is come to from
             for arm, from_label, n in self.sites.get(lab, ()):
                 t2 = climb(arm)
                 todo.append((from_label,
                              self.seq.get(t2, n) if t2 is not None else n, t2))
+        for arm in late:
+            add(arm)
         return out
 
 
@@ -1106,7 +1148,9 @@ class Node:
         self.wit = wit
         self._events = events
         self.owner = owner
-        self.trail = [(e["id"], e["outcome"]) for e in events]
+        ways = {}                       # one pair for all the same
+        self.trail = [ways.setdefault(x, x) for x in
+                      ((e["id"], e["outcome"]) for e in events)]
         self.last = {}                  # decision -> where it was last taken
         for i, (d, _) in enumerate(self.trail):
             self.last[d] = i
@@ -1224,6 +1268,7 @@ class Direct:
         self.pending = collections.deque()  # changes made, not yet run
         self.cache = collections.OrderedDict()  # inputs (key) -> node
         self.hot = collections.OrderedDict()    # runs whose events are held
+        self.alike = {}         # a decision as reported -> the one kept
         self._bring = {}
         self.like = {}              # decision -> what it is like (blockers)
         self.items = None           # (record, from, size) -> the item there
@@ -1237,6 +1282,9 @@ class Direct:
         self.probed_seen = set()
         self.stuck_secs = 0.0       # time given to runs that do not end
         self.once_more = False      # such a run is made once more (again_for)
+        self.patience = 4           # ... with so many times the time for one
+        self.cut = {}               # those let go of for their time alone
+        self.hurried = False        # ... as this one was, in a part of it
         self.stuck_one = None       # (the time of one such run, its latest end)
         self.failed = {}            # pursuits that took nothing (turns())
         self.pair_secs = 0.0        # time given to two inputs at once
@@ -2325,18 +2373,26 @@ class Direct:
                 left = t0 + share - self.stuck_secs
                 # (one that took something new before its loop may have
                 # more: see later())
-                self.stuck_most = min(
-                    g.deadline, left, t0 + max(STUCK_NEW * self.seconds, 8.0))
-                one = max(STUCK_ONE * self.seconds, 2.0) * (
-                    4 if self.once_more else 1)
+                # (a run may take a hundredth of a second or whole ones,
+                # by the program and by what else the machine does: what
+                # is too short for some tries is time spent for nothing)
+                few = STUCK_RUNS * g.run_cost
+                self.stuck_most = min(g.deadline, left, t0 + max(
+                    STUCK_NEW * self.seconds, 8.0, 2 * few))
+                one = max(STUCK_ONE * self.seconds, 2.0, few) * (
+                    self.patience if self.once_more else 1)
                 was, g.deadline = g.deadline, min(g.deadline, t0 + one, left)
                 # (its time is for the changes that are tried: the run is
                 # first made again as far as it gets, which may take as
                 # long as that by itself; see unstick())
                 self.stuck_one = (one, min(was, left))
+                asked, got, self.hurried = w.clone(), None, False
                 try:
                     got = self.unstick(w, dg)
                 finally:
+                    if got is None and (self.hurried
+                                        or time.time() >= g.deadline):
+                        self.cut.setdefault(asked.key(), asked)
                     g.deadline, self.stuck_one = was, None
                     self.stuck_secs += time.time() - t0
                 if got is not None:
@@ -2357,6 +2413,28 @@ class Direct:
             return self.plays(wits)
         finally:
             self.once_more = False
+
+    def longer(self):
+        """Runs that do not end and were let go of for their time alone,
+        when nothing else is left to do: each once more, with more of it
+        (and again, with more yet, as long as there is time).  Was there
+        anything to do?"""
+        g = self.g
+        cut, self.cut = list(self.cut.values()), {}
+        for k, w in enumerate(cut):
+            if time.time() >= g.deadline:
+                self.cut.update((x.key(), x) for x in cut[k:])
+                break
+            dg = self.again_for([w])[0]
+            self.stats["longer"] = self.stats.get("longer", 0) + 1
+            if dg.get("end"):
+                self.remember(w, dg)
+                if g.shows_new(dg) and g.consider(
+                        w, dg, "a run that does not end, given more time",
+                        how="direct") is not None:
+                    self.stats["kept"] += 1
+        self.patience *= 2
+        return bool(cut)
 
     def replayed(self, depth):
         """The run that does not end was made again as far as it gets:
@@ -2522,6 +2600,7 @@ class Direct:
         turns = [t for t in turns if t[1] >= floor]
         for x, at, into in turns:
             if time.time() >= min(g.deadline, until):
+                self.hurried = True
                 break
             made = self.changes(node, at)[:UNSTICK_TRIES]
             # (what ended a run in this loop before, first and alone)
@@ -3068,15 +3147,28 @@ class Direct:
             _, r = g.play(w, closed=set())
         return r
 
+    def shared(self, e):
+        """A decision as a run reported it, the same one for all that are
+        alike: most are, in a loop and from run to run, and a long run has
+        a hundred thousand (they are only read)."""
+        e.pop("seq", None)
+        key = marshal.dumps(e, 2)
+        got = self.alike.get(key)
+        if got is None:
+            if len(self.alike) >= ALIKE:
+                self.alike.clear()
+            got = self.alike[key] = e
+        return got
+
     def as_node(self, w, events, externals=None):
         """A run as a node, from all its events"""
-        g = self.g
+        g, shared = self.g, self.shared
         decisions, ext, lines = [], [], []
         for e in events:
             if e.get("ev") == "external" and g.is_outbound(e):
                 lines.append(e.get("at", {}).get("line"))
             elif e.get("ev") == "decision" and e.get("prog") == g.program:
-                decisions.append(e)
+                decisions.append(shared(e))
                 ext.append(len(lines))
         if externals is None:
             externals = g.externals_of(w, events)
@@ -3122,7 +3214,7 @@ class Direct:
                 events = None
         if events is None:
             events = self.play(w).events
-        out = [e for e in events if e.get("ev") == "decision"
+        out = [self.shared(e) for e in events if e.get("ev") == "decision"
                and e.get("prog") == g.program]
         if len(out) != len(node.trail):
             out = out[:len(node.trail)] + [
@@ -6057,7 +6149,10 @@ class Direct:
             # twice over: that is all there is to do
             idle += 1
             if idle >= 2 and not self.heap and not self.pending:
-                break
+                if not self.longer():
+                    break
+                if len(g.covered) > before:
+                    idle = 0
 
     def end(self):
         """What the search has to say when it is over"""

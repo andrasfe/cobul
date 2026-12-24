@@ -501,6 +501,7 @@ class Gen:
         # the parts of the program's storage that its runs tell the course
         # of (context.py), or None; and what is told of each such run
         self.watch = self.told = None
+        self.run_cost = 0.0         # seconds a run takes, of late (plays())
         self.argv = [str(a) for a in argv]
         self.cwd, self.env, self.program = cwd, env, program
         self.out = Path(outdir)
@@ -1242,6 +1243,9 @@ class Gen:
         (told): the decisions made before it, and what of the context
         changed."""
         prog, count, now = self.program, {}, {}
+        # (a decision in a loop goes the same way thousands of times: one
+        # pair for all of them, here and in what is sent to who asked)
+        ways, one = {}, sys.intern
         cov, ctx, vals = set(), set(), set()
         trail, sigs, asked, steps, paras, sites = [], [], [], [], [], []
         n = 0
@@ -1256,14 +1260,15 @@ class Gen:
                 steps.append((n, [(i, bytes.fromhex(x))
                                   for i, x in e["ctx"]]))
             if ev == "decision":
-                d, o = got = e["id"], e["outcome"]
+                got = e["id"], e["outcome"]
+                d, o = got = ways.setdefault(got, got)
                 n += 1
                 trail.append(got)
                 cov.add(got)
                 ctx.add((d, o, now.get(e["at"]["para"], (0, 0))))
                 parts = e.get("parts")
                 if how:
-                    sigs.append(parts_sig(e) if parts else "")
+                    sigs.append(one(parts_sig(e)) if parts else "")
                 if parts and d not in closed:
                     for p in parts:
                         for side in ("left", "right"):
@@ -1304,7 +1309,7 @@ class Gen:
         """Whole runs of witnesses: the digest of each, in order.  most:
         the events each may make, when fewer than usual (a run that is
         expected to end soon or not at all)."""
-        wits = list(wits)
+        wits, t0 = list(wits), time.time()
         if self.procs is None or len(wits) < 2:
             closed, out = self.closed(), []
             for w in wits:
@@ -1318,6 +1323,11 @@ class Gen:
                 _worker_play, [(w.entry, w.results, closed, most, w.rules,
                                 self.watch) for w in wits],
                 chunksize=max(len(wits) // (self.threads * 4), 1)))
+        if wits:
+            # (what a run takes, here and now: as many as are made at once)
+            one = (time.time() - t0) / len(wits)
+            self.run_cost += (one - self.run_cost) * (
+                0.1 if self.run_cost else 1.0)
         if self.told is not None:
             self.told(wits, out)
         return out

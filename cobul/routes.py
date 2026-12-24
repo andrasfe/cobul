@@ -133,6 +133,7 @@ class Routes:
         for lab, n in g.label.items():
             self.first[n].append(lab)
         self.givers = None          # see comes_from()
+        self.calls = self.ordered = None    # see nearest()
         self.busy = None            # storage -> what is written of it
         self.tests = None           # place -> the decision tested there
         self.writes = {n: [y for x in xs for y in self.written(*x)]
@@ -570,6 +571,102 @@ class Routes:
                         continue
                 add(cost + extra, ctx, m, nd, fr)
         return None
+
+    def walk(self, rng, gone, vain, through):
+        """{place: (cost, first way no run has gone)} of the cheapest
+        ways from where a range begins ((): the program), to its end.
+        through: the same of the ranges performed in it, all through."""
+        g = self.g
+        at, end = (g.label[rng[0]], g.ret[rng[1]]) if rng else (g.start, None)
+        out, k, best = {}, 0, {at: 0}
+        heap = [(0, 0, at, None)]
+        while heap:
+            cost, _, n, front = heapq.heappop(heap)
+            if n in out:
+                continue
+            out[n] = cost, front
+            if n == end:
+                continue
+            if n in g.call:
+                a, b, to = g.call[n]
+                got = (1, None) if (a, b) in self.asks else through.get((a, b))
+                ways = [(to, *got)] if got is not None else ()
+            else:
+                ways = []
+                for m, _ in g.succ[n]:
+                    arm = self.way.get(m)
+                    if arm is None:
+                        ways.append((m, 0, None))
+                    elif arm in gone:
+                        ways.append((m, 1, None))
+                    else:
+                        ways.append((m, 1 + STEP * (1 + vain.get(arm, 0)),
+                                     arm))
+            for m, more, arm in ways:
+                c = cost + more
+                if m not in out and c < best.get(m, 1 << 60):
+                    best[m] = c
+                    k += 1
+                    heapq.heappush(heap, (c, k, m, front or arm))
+        return out
+
+    def nearest(self, gone, vain=None):
+        """{decision: the first way no run has gone on the cheapest way
+        from the start of the program to it (None: runs have gone all of
+        it)}, for every decision there is a way to, by one pass forward
+        over all ranges.  What a way needs is not looked at (route()
+        does).  A PERFORM is gone past at the cost of the cheapest way
+        through what it performs: where that may end the program the way
+        out of it is on the way only of who has to go in.  A caller that
+        performs a routine for errors only when there is one goes by."""
+        g, vain = self.g, vain or {}
+        if self.calls is None:
+            # what each range performs, and the ranges in an order in
+            # which each comes after those it performs
+            self.calls = collections.defaultdict(list)
+            for c, (a, b, _) in g.call.items():
+                if a in g.label and b in g.ret:
+                    for rng in self.inside[c]:
+                        self.calls[rng].append((c, (a, b)))
+            done, self.ordered = set(), []
+            for top in [(), *self.of_range]:
+                todo = [(top, False)]
+                while todo:
+                    rng, left = todo.pop()
+                    if left:
+                        self.ordered.append(rng)
+                    elif rng not in done and (not rng or rng[0] in g.label
+                                              and rng[1] in g.ret):
+                        done.add(rng)
+                        todo.append((rng, True))
+                        todo += [(r, False) for _, r in self.calls[rng]
+                                 if r not in done]
+        through, walks = {}, {}
+        for rng in self.ordered:
+            walks[rng] = self.walk(rng, gone, vain, through)
+            if rng and g.ret[rng[1]] in walks[rng]:
+                through[rng] = walks[rng][g.ret[rng[1]]]
+        begin, heap, k = {}, [(0, 0, (), None)], 0
+        while heap:
+            cost, _, rng, front = heapq.heappop(heap)
+            if rng in begin or rng not in walks:
+                continue
+            begin[rng] = cost, front
+            for c, r in self.calls[rng]:
+                got = walks[rng].get(c)
+                if got is not None and r not in begin:
+                    k += 1
+                    heapq.heappush(heap, (cost + got[0], k, r,
+                                          front or got[1]))
+        out = {}
+        for d, n in g.test.items():
+            rows = [(begin[r][0] + walks[r][n][0], k, r)
+                    for k, r in enumerate(self.inside[n])
+                    if r in begin and n in walks[r]]
+            if rows:
+                r = min(rows)[2]
+                out[d] = begin[r][1] or walks[r][n][1]
+        return out
 
     def begins(self, need):
         """May the program begin with it?"""

@@ -136,10 +136,16 @@ def gates(s, seconds=5.0):
         if isinstance(failed, dict) and isinstance(
                 failed.get((d, way)), int):
             t["d_failed"] = failed[d, way]
+        # (where runs of answers left the path: what is tested there)
+        off = {k[4:]: "the path was kept, to an end before the test"
+               if k == "off:" else kind_of(s.routes.g.cond.get(int(k[4:])))
+               + "; from: " + (" + ".join(s.routes.comes_from(int(k[4:])))
+                               or "not known") if s.routes else "not known"
+               for k in t if k.startswith("off:")}
         cost, first, _ = s.first.get((d, way), (0, None, 0))
         rows.append({
             "decision": d, "way": way, "line": s.line.get(d), **r,
-            "no_route": cost == -1, "tries": t,
+            "no_route": cost == -1, "tries": t, "off": off,
             "context": s.map.said((d, way)) if s.map else "not known",
             "test": kind_of(s.routes.g.cond.get(d)) if s.routes else "",
             "from": s.routes.comes_from(d) if s.routes else []})
@@ -189,6 +195,13 @@ def text(rows, head, most=MOST):
                 by.setdefault(who, []).append(f"{what} {n}")
         out.append("      tried: " + ("; ".join(
             f"{who}: {', '.join(v)}" for who, v in by.items()) or "nothing"))
+        lost = collections.Counter()
+        for k, n in r["tries"].items():
+            if k.startswith("off:"):
+                lost[r.get("off", {}).get(k[4:], "not known")] += n
+        for k, n in lost.most_common(3):
+            out.append(f"      runs of answers left the path {n} times at: "
+                       f"{k}")
         out.append(f"      so far: {ended(r['tries'])}")
     if len(rows) > most:
         rest = rows[most:]
@@ -220,6 +233,7 @@ def write(s):
 def added(dirs):
     """The rounds of a loop in one: (rows, head)"""
     tries, rounds, head, rows = {}, collections.Counter(), [], []
+    off = {}
     for i, d in enumerate(dirs, 1):
         with open(pathlib.Path(d) / "stalls.jsonl") as f:
             total, *rows = map(json.loads, f)
@@ -232,9 +246,10 @@ def added(dirs):
             t = tries.setdefault(k, collections.Counter())
             t.update({a: n for a, n in r["tries"].items()
                       if isinstance(n, int)})
+            off.setdefault(k, {}).update(r.get("off", {}))
     for r in rows:
         k = r["decision"], r["way"]
-        r["tries"], r["rounds"] = dict(tries[k]), rounds[k]
+        r["tries"], r["rounds"], r["off"] = dict(tries[k]), rounds[k], off[k]
     return rows, head
 
 

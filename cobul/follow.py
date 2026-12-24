@@ -1498,6 +1498,7 @@ class Search:
         self.behind_at = -1         # ... worked out with so many outcomes
         self.ways, self.ways_at = {}, -1    # see led_through()
         self.routes, self.t_routes = None, 0.0      # see first_of()
+        self.ways_to, self.ways_due = {}, 0.0       # see above_open()
         self.request_ranges = {}    # see routes.Routes: set by the search
         #                             that asks for what such code answers
         self.first = {}             # open outcome -> (cost, the way to go
@@ -1557,6 +1558,14 @@ class Search:
         """(counted for the outcome: see waits())"""
         t = self.told.setdefault(key, {})
         t[what] = t.get(what, 0) + n
+
+    def parted(self, key, real, trail):
+        """An answer that keeps the path was run, and its outcome was not
+        taken: the first decision that went another way than on the run
+        it was made from is counted (stalls.py says what it is like).
+        The model and the run differ there or before."""
+        at = next((b[0] for a, b in zip(real, trail) if tuple(a) != b), None)
+        self.tell(key, f"off:{'' if at is None else at}")
 
     def met(self, m, real, open_):
         """The open outcomes whose decision the followed run came to:
@@ -2106,20 +2115,43 @@ class Search:
         return results, start, entry
 
     def above_open(self, d, come=None):
-        """The nearest way above a decision no run comes to that no run
-        has gone, on a decision that runs do come to (waits()); None
+        """The way that a decision no run comes to waits behind: the
+        first that no run has gone on the cheapest way through the
+        program to it (routes.py), where that is a way of a decision runs
+        do come to (waits()); else the nearest such way above it; None
         where there is none."""
         g = self.g
         if self.behind_at != len(g.covered):
             self.behind, self.behind_at = {}, len(g.covered)
+            t0 = time.time()
+            if t0 >= self.ways_due:
+                self.ways_to = self.routes_of().nearest(g.covered, {
+                    k: v // STALE for k, v in HIST.items() if v >= STALE})
+                now = time.time()
+                self.t_routes += now - t0
+                # (a small part of the time in a large program)
+                self.ways_due = now + 20 * (now - t0)
         if d not in self.behind:
             if come is None:
                 come = {a for a, _ in g.covered}
-            self.behind[d] = next(
-                (a for a in self.static.above(d)
-                 if a[0] in come and a not in g.covered), None) \
-                if self.static is not None else None
+            a = self.ways_to.get(d)
+            if a is None or a[0] not in come or a in g.covered:
+                a = next((a for a in self.static.above(d)
+                          if a[0] in come and a not in g.covered), None) \
+                    if self.static is not None else None
+            self.behind[d] = a
         return self.behind[d]
+
+    def routes_of(self):
+        """routes.py for the program"""
+        if self.routes is None:
+            import routes
+            g = self.g
+            self.routes = routes.Routes(
+                self.p, g.ends, self.start,
+                {x[1] for w in g.witnesses for x in started_with(
+                    g, self.p, w)}, self.request_ranges)
+        return self.routes
 
     def from_which(self, x):
         """The runs to follow past their records toward the outcome x.
@@ -2447,6 +2479,8 @@ class Search:
             self.tell((n, want), "ran")
             self.tell((n, want), "turned" if (n, want) in trail else
                       "before" if (n, not want) in trail else "other")
+            if not loose and (n, want) not in trail:
+                self.parted((n, want), w.trail or (), trail)
             kept = None
             if dg.get("end") and g.shows_new(dg):
                 kept = g.consider(
@@ -2695,12 +2729,7 @@ class Search:
                 return a
         if time.time() > until:
             return None
-        if self.routes is None:
-            import routes
-            self.routes = routes.Routes(
-                self.p, g.ends, self.start,
-                {x[1] for w in g.witnesses for x in started_with(
-                    g, self.p, w)}, self.request_ranges)
+        self.routes_of()
         t0 = time.time()
         # (the way itself is no part of the route to its decision)
         r = self.routes.first_for(x, g.covered, {
