@@ -1298,8 +1298,8 @@ class Reach:
             if "on" in b or "depending" in b or len(labs) > 1:
                 return ms           # none of them may be taken
             return []
-        if "leave" in b:
-            return []
+        if "leave" in b or b.get("do") == "cob_stop_run":
+            return []               # (nothing comes after it)
         op = b.get("op")
         if op == "move":
             for o in b.get("to") or []:

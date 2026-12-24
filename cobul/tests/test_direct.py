@@ -456,7 +456,8 @@ def test_nothing_called_unreachable_is_reached(cbtrn01c):
 
 
 @pytest.mark.parametrize("name, never", [
-    ("TILLROLL", 0), ("PIGEONS", 0), ("COPYNUM", 1), ("SOLVE", None)])
+    ("TILLROLL", 0), ("PIGEONS", 0), ("COPYNUM", 1), ("SOLVE", None),
+    ("STOPPED", 6)])
 def test_what_is_called_impossible_is_not_taken(tmp_path_factory, name,
                                                 never):
     """reach.py errs to one side only.  programs/TILLROLL.cbl sets a
@@ -465,7 +466,8 @@ def test_what_is_called_impossible_is_not_taken(tmp_path_factory, name,
     to be asked in every round until it no longer changes, not only until
     the items do not.  COPYNUM moves what is no number to an item of the
     same description, which has its bytes then.  In SOLVE a WHEN of a
-    serial SEARCH is a decision itself."""
+    serial SEARCH is a decision itself.  In STOPPED a paragraph that ends
+    the run does not return."""
     out, _ = search(tmp_path_factory, "never", own_program(name),
                     method="units", seconds=10)
     said = re.findall(r"unreachable: (\d+) outcomes are taken by no input",
