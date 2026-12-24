@@ -608,6 +608,10 @@ def _text_equal(a, b):
     if not unknown:
         return True
     # a text that is this one or that one is compared as a whole
+    if all(map(known, b)):
+        return _is_text(a, b)
+    if all(map(known, a)):
+        return _is_text(b, a)
     c = _same_choice(a + b)
     if c is not None:
         return pick_t(c, _text_equal(tuple(_side(x, 1) for x in a),
@@ -615,6 +619,64 @@ def _text_equal(a, b):
                       _text_equal(tuple(_side(x, 2) for x in a),
                                   tuple(_side(x, 2) for x in b)))
     return every(eq(p, q) for p, q in zip(a, b))
+
+
+# An EVALUATE compares one text with hundreds of constants.  What there is
+# to know about the text is found out once: is it one of two, and which.
+
+@memo
+def _sides(a):
+    """(condition, the text where it is true, where not) of a text all of
+    whose unknown bytes are a choice by one condition; else False"""
+    c = _same_choice(a)
+    return c is not None and (c, tuple(_side(x, 1) for x in a),
+                              tuple(_side(x, 2) for x in a))
+
+
+@memo
+def _inputs(a):
+    """Are the unknown bytes of a text inputs, each another one?  (Then no
+    byte's condition says anything about another's.)"""
+    xs = [x for x in a if type(x) is N]
+    return all(x.op == "var" for x in xs) and len(set(xs)) == len(xs)
+
+
+SOME = 100
+
+
+@memo
+def _texts(a):
+    """The texts that a text can be, where it is one of some constants, no
+    more than SOME; else False"""
+    if all(map(known, a)):
+        return frozenset([a])
+    sides = _sides(a)
+    x = sides and _texts(sides[1])
+    y = x and _texts(sides[2])
+    return y and len(x) + len(y) <= SOME and x | y
+
+
+@memo
+def _is_text(a, b):
+    """Is a text the constant b?"""
+    some = _texts(a)
+    if some and b not in some:
+        return False
+    for p, q in zip(a, b):
+        if type(p) is not N and p != q:
+            return False
+    sides = _sides(a)
+    if sides:
+        c, x, y = sides
+        return pick_t(c, _is_text(x, b), _is_text(y, b))
+    if not _inputs(a):
+        return every(eq(p, q) for p, q in zip(a, b))
+    r = True
+    for p, q in zip(a, b):
+        if type(p) is N:
+            e = mk("t", "eq", p, q)
+            r = e if r is True else mk("t", "and", r, e)
+    return r
 
 
 def text_less(a, b):
