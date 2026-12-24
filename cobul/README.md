@@ -2104,6 +2104,24 @@ from the test for the word leads through five ways to the one test that
 reads input. A route is a hint and no claim: the solver still has to find
 the input, and the run decides.
 
+A decision that reads no input on a run may read some on another: an item
+the program has just filled with spaces holds what a record gave it on the
+run that came by the other way. `follow` notes for what it follows which
+decisions made each item what it is, and those are asked to go another way
+(`programs/CHECKS.cbl`). And the run to go on from is chosen by where its
+trail last wrote what an open decision tests: what was asked in vain on
+one run is worth less on those that are alike in this, and as much as ever
+on one that is not.
+
+Where code that is not counted stands for input, one open outcome is a
+question to that code: with which records does it return this. A run may
+take a second and shows many things, so the answers that are not in each
+other's way are put in one tape, one after the other: eight, then twice as
+many as long as the run takes them all. The one that most waits behind
+comes first, and is asked for by itself if it is not had with the others.
+`programs/SURVEY.cbl` (24 replies to eight questions): 7 witnesses, where
+a run for each is 25.
+
 One question has a limited time, putting it to the solver included; it
 gets more when its place is asked from again, and the more outcomes wait
 behind it. It is put in two forms, with its numbers held to digits and
@@ -2120,7 +2138,9 @@ of the fields that have to be right are, and the message is the same.
 Without it every round began that way again at its start. The file also
 says what each search found for its time, and the one that found most has the
 first turn. Nothing in the file is taken for true, and without the file a
-round runs as before.
+round runs as before. `memory.runs` beside it holds what the runs of the
+witnesses showed, so that they need not be made again: it is read only if
+the program, its tables and the tools are the same as they were.
 
 ### Where a search stalls (`stalls.py`)
 
