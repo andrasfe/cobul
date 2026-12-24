@@ -1451,6 +1451,61 @@ def test_a_stall_report_says_nothing_of_the_program(tmp_path):
     assert all(b[k] == 2 * n for k, n in a.items() if isinstance(n, int))
 
 
+def test_what_a_statement_writes_and_where_a_value_comes_from(tmp_path):
+    """routes.py: STRING, INSPECT and COMPUTE write some of their items and
+    only read the others; READ ... INTO gives an item what a file has."""
+    pytest.importorskip("z3")
+    import routes
+    import solve
+    import witgen
+    seen = {}
+    for name in ("FINDCARD", "SOLVE"):
+        out = tmp_path / name
+        witgen.main(["--source", str(own_program(name)), "--out", str(out),
+                     "--seconds", "2", "--method", "units", "--solvers", "0"])
+        seen[name] = p = solve.Program(out / "build", name)
+        p.routes = routes.Routes(p)
+    p = seen["FINDCARD"]
+    first = {p.routes.g.cond[d["id"]]["l"].get("f"): p.routes.comes_from(
+        d["id"]) for d in p.decisions if "cmp" in (
+            p.routes.g.cond.get(d["id"]) or {})}
+    assert first[p.by_name["CARD-CODE"]["id"]] == ["a file"]
+    assert first[p.by_name["MORE"]["id"]] == ["constants"]
+    p = seen["SOLVE"]
+    r, text = p.routes, own_program("SOLVE").read_text().splitlines()
+
+    def given(verb):
+        """The operands of the statements that begin so, and those of
+        them that are written"""
+        ops, wrote = set(), set()
+
+        def every(x):
+            for y in x.values() if isinstance(x, dict) else x \
+                    if isinstance(x, list) else ():
+                every(y)
+            if isinstance(x, dict) and isinstance(x.get("f"), int):
+                ops.add(x["f"])
+
+        def look(x):
+            if isinstance(x, dict) and "stmt" in x and "body" in x and \
+                    text[x["line"] - 1].split()[:1] == [verb]:
+                for y in x["body"]:
+                    if "do" in y or "op" in y:
+                        every(y)
+                        wrote.update(w[0][:3] for w in r.written("leaf", y))
+            for y in x.values() if isinstance(x, dict) else x \
+                    if isinstance(x, list) else ():
+                look(y)
+        look(p.code)
+        assert ops and wrote
+        return {p.fields[f]["name"] for f in ops}, {
+            p.fields[f]["name"] for f in ops
+            if r.of({"f": f})[0][:3] in wrote}
+    for verb in ("STRING", "COMPUTE"):
+        ops, wrote = given(verb)
+        assert wrote and wrote < ops, verb
+
+
 def test_a_program_that_sees_its_input_end_is_given_more(tmp_path_factory):
     """programs/LENDSTAL.cbl tests itself whether the cards are at their
     end: given a card there, a request does not return what it returned

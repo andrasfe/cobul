@@ -28,6 +28,7 @@ for; the solver finds the input and the real program decides.
 import collections
 import heapq
 
+import solve
 import unroll
 
 STEP = 1 << 20          # one way no run has gone, in decisions passed
@@ -38,6 +39,10 @@ NOT = {"=": "<>", "<>": "=", "<": ">=", ">=": "<", ">": "<=", "<=": ">"}
 OPS = {"!=": "<>", "not =": "<>", "==": "="}
 BIG = 10 ** 40
 MOST = 100_000          # nodes looked at for one route
+# functions of the runtime: which of their arguments they write; and
+# those that write none
+GIVE = solve.Machine.WRITES
+KEEP = solve.Machine.READ_ONLY | {"cob_display", "cob_stop_run"}
 
 
 class Places(unroll.Graph):
@@ -257,11 +262,15 @@ class Routes:
                 else:
                     out.append((r, ("=", c) if c is not None
                                 else ("<", x["from"])))
-        elif kind == "leaf" and x.get("op") == "arith":
+        elif kind == "leaf" and x.get("op") in ("arith", "compute"):
             every(x["to"])
-        elif kind == "leaf" and x.get("do") in ("cob_display",
-                                                "cob_stop_run"):
+        elif kind == "leaf" and (x.get("do") in KEEP or str(
+                x.get("do", "")).startswith("cob_is_")):
             pass
+        elif kind == "leaf" and x.get("do") in GIVE:
+            # (what it only reads is what it was)
+            args = x.get("args") or []
+            every([args[i] for i in GIVE[x["do"]] if i < len(args)])
         else:
             every(x)
             if kind == "leaf" and ("call" in x or str(
@@ -410,7 +419,8 @@ class Routes:
                         how = ("a file" if kind == "file" else
                                "constants" if what and what[0] == "=" else
                                "" if what else
-                               "a computation" if x.get("op") == "arith"
+                               "a computation" if x.get("op") in (
+                                   "arith", "compute")
                                else "a table or a part of an item"
                                if x.get("op") == "move" else
                                "a called program or another statement"
@@ -430,17 +440,27 @@ class Routes:
                         todo.append(r)
                 for y in o.values():
                     items(y)
+        if self.g.cond.get(d) is None:
+            return ["the statement itself"]     # (AT END, INVALID KEY, ...)
         items(self.g.cond.get(d))
         while todo and len(seen) < 400:
-            q = todo.pop()
+            q, none = todo.pop(), True
             for r, how, what in self.givers[q[0]]:
                 if r[1] < q[2] and q[1] < r[2]:
+                    none = False
                     if how:
                         out.add(how)
+                    elif "x" in what[1]:
+                        out.add("a file")       # (READ ... INTO)
+                    elif "fn" in what[1]:
+                        out.add("a function")
+                        items(what[1])
                     else:
                         items(what[1])
             if self.f[q[0]].get("storage") == "LINKAGE":
                 out.add("the caller of the program")
+            elif none:
+                out.add("what it begins with")
         return sorted(out)
 
     # ---- the way there
