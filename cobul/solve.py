@@ -146,15 +146,16 @@ class State:
     """Storage on one path (or on several that were joined).  Beside the
     records of the program: ALTERED, for each paragraph of an ALTER which
     of its places it goes on to (from 1), 0 while it was not altered."""
-    __slots__ = ("guard", "mem", "mine", "known", "jumped")
+    __slots__ = ("guard", "mem", "mine", "known", "jumped", "wrote")
 
-    def __init__(self, guard, mem, known=None, jumped=False):
+    def __init__(self, guard, mem, known=None, jumped=False, wrote=None):
         self.guard, self.mem, self.mine = guard, mem, set()
         self.known = known or {}
         self.jumped = jumped        # has a HANDLE label been taken?
+        self.wrote = wrote          # who is told of what is written, or None
 
     def fork(self, guard):
-        s = State(guard, dict(self.mem), self.known, self.jumped)
+        s = State(guard, dict(self.mem), self.known, self.jumped, self.wrote)
         self.mine = set()
         return s
 
@@ -172,6 +173,8 @@ class State:
             m = self.mem[base] = list(m)
             self.mine.add(base)
         m[off:off + len(data)] = data
+        if self.wrote is not None:
+            self.wrote(self, base, off, len(data))
 
 
 def settled(c, facts):
@@ -228,7 +231,7 @@ def join(a, b):
         which = xa
     s = State(T.both(base, T.either(xa, xb)), {}, a.known
               if a.known == b.known else {},
-              T.pick_t(which, a.jumped, b.jumped))
+              T.pick_t(which, a.jumped, b.jumped), a.wrote)
     for base_, ma in a.mem.items():
         mb = b.mem[base_]
         if ma is not mb:
@@ -559,7 +562,8 @@ class Machine:
         except Split as e:
             r = False
             for v in e.cases:
-                t = State(s.guard, s.mem, {**s.known, e.node.id: v})
+                t = State(s.guard, s.mem, {**s.known, e.node.id: v},
+                          wrote=s.wrote)
                 r = T.either(r, T.both(T.equal(e.node, v),
                                        self.condition(x, t)))
             return r

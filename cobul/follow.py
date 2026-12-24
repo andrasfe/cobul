@@ -38,6 +38,7 @@ Numbers and lines only; nothing is added to the witnesses.
 from __future__ import annotations
 
 import bisect
+import collections
 import heapq
 import os
 import time
@@ -176,6 +177,12 @@ class Follow(solve.Machine):
         #                          record -> first byte of the record
         self.entry_at = {}      # name set at the start -> its first byte
         self.texts = set()      # ... those given as a text of their bytes
+        self.origins = {}       # record -> what was written there, in
+        #                          order: (decisions made before, writes made
+        #                          before, from, to, the places it is copied
+        #                          or worked out from)
+        self.moving, self.writes = (), 0
+        self.s0.wrote = self.logged
         first = {}              # (two of them may be the same bytes)
         for name, base, off, size, text in entry:
             had = first.setdefault(base, list(self.s0.read(
@@ -185,6 +192,79 @@ class Follow(solve.Machine):
             self.s0.write(base, off, self.fresh((-1, name), d))
             if text:
                 self.texts.add(name)
+
+    # where what an item holds comes from
+
+    def logged(self, s, base, off, size):
+        if not self.merging or self.ev(s.guard):
+            self.origins.setdefault(base, []).append(
+                (len(self.trail), self.writes, off, off + size, self.moving))
+            self.writes += 1
+
+    def places_in(self, x, out):
+        """The places a statement reads, as they are at this time (a
+        table item with a subscript that is not known: all of it)"""
+        if isinstance(x, list):
+            for y in x:
+                self.places_in(y, out)
+        elif isinstance(x, dict):
+            if isinstance(x.get("f"), int):
+                f = self.p.fields[x["f"]]
+                size = f["size"]
+                if "subs" in x and self.p.tables[f["id"]]:
+                    size += sum((most - 1) * stride for stride, most
+                                in self.p.tables[f["id"]])
+                out.append((self.p.root[f["id"]], f["offset"],
+                            f["offset"] + size))
+            for k, y in x.items():
+                if k != "f" and isinstance(y, (list, dict)):
+                    self.places_in(y, out)
+        return out
+
+    def came_from(self, places, t, tests, most):
+        """What the items held when the decision at place t of the trail
+        was made: which decisions before it made it that?  [their places
+        in the trail], those that depend on an input, at most so many.
+
+        What is in an item was written there at some time of the run: a
+        MOVE brought it from another item, which had it from its last
+        write before; and in the end it was put there by a statement,
+        which was come to by the ways the decisions right before it
+        went.  One of these that tests what the program had set itself
+        says nothing of the input: what it tests came from somewhere in
+        its turn.  tests: decision -> the places it tests."""
+        out, had, seen = [], set(), set()
+        # (a place, and before what: a decision or a write)
+        todo = collections.deque((p, (t + 1,)) for p in places)
+        steps = 0
+        while todo and len(out) < most and steps < ORIGINS:
+            steps += 1
+            (base, lo, hi), before = todo.popleft()
+            log = self.origins.get(base, ())
+            # (the last one written before, and what of the item an
+            # earlier one wrote)
+            i = bisect.bisect_left(log, before)
+            left, looked = hi - lo, 0
+            while i and left > 0 and looked < ORIGINS:
+                i, looked = i - 1, looked + 1
+                n, nth, a, b, src = log[i]
+                if a >= hi or b <= lo:
+                    continue
+                left -= min(b, hi) - max(a, lo)
+                if (base, i) in seen:
+                    continue
+                seen.add((base, i))
+                todo.extend((p, (n, nth)) for p in src)
+                for j in range(n - 1, max(n - 1 - RIGHT_BEFORE, -1), -1):
+                    if j in had:
+                        continue
+                    had.add(j)
+                    d, c, _ = self.trail[j]
+                    if not known(c):
+                        out.append(j)
+                    else:
+                        todo.extend((p, (j + 1,)) for p in tests(d))
+        return out[:most]
 
     # concrete beside symbolic
     def ev(self, root):
@@ -597,7 +677,11 @@ class Follow(solve.Machine):
             why = f"line {self.line}: a write outside an item"
             self.unknown[why] = self.unknown.get(why, 0) + 1
             return s
-        return super().move(src, dst, s)
+        self.moving = self.places_in(src, [])
+        try:
+            return super().move(src, dst, s)
+        finally:
+            self.moving = ()
 
     def learn(self, x, s, held):
         pass
@@ -613,6 +697,16 @@ class Follow(solve.Machine):
         if x.get("op") not in ("move", "arith", "compute", "assign") \
                 or not self.ev(s.guard):
             return super().simple(x, s, jumps)
+        if x["op"] != "move":
+            # (a sum comes from what is added, and from what was there)
+            self.moving = self.places_in(x, [])
+            try:
+                return self.simple_(x, s, jumps)
+            finally:
+                self.moving = ()
+        return self.simple_(x, s, jumps)
+
+    def simple_(self, x, s, jumps):
         it = Concrete(self, s)
         try:
             if x.get("arith") and not any(
@@ -979,7 +1073,14 @@ MERGES = int(os.environ.get("FOLLOW_MERGES", 32))
 # decisions that say what an outcome's decision tests, asked for it on
 # a run where that read no input (Search.written), and of all outcomes
 WRITERS = 3
-WRITTEN = 16
+WRITTEN = 32
+# ... of them those that made what it tests what it is on this run
+# (Follow.came_from): how many, how many decisions right before a
+# statement are taken as the ones that led to it, and how many writes
+# are looked at
+MADE_IT = 6
+RIGHT_BEFORE = 3
+ORIGINS = 400
 # is a record put in before the one a decision read, where what an
 # outcome tests is written under a way the run did not go
 # (Search.put_in)?  (1: only under a way the run had no record for)
@@ -1490,6 +1591,9 @@ class Search:
         self.passed = {}            # outcome -> runs it was not asked on
         self.unended = []           # runs of answers that did not end:
         #                             (witness, decision, way, run it is from)
+        self.tests = {}             # decision -> the places it tests
+        self.sought = {}            # (outcome, a decision that made what it
+        #                             tests what it is, way) -> times asked
         self.unset = {}             # outcome -> runs on which what sets what
         #                             it tests was asked, and gave nothing
         self.told = {}              # outcome -> what became of it (tell())
@@ -2075,7 +2179,8 @@ class Search:
         except Departed:
             pass
         except TimeoutError:
-            m.unknown["its terms were too many"] = 1
+            m.unknown["its time was up" if time.time() >= m.by
+                      else "its terms were too many"] = 1
         except Exception as e:      # noqa: BLE001
             g.log(f"follow: w{w.id or 0:04d} not followed to its end: "
                   f"{type(e).__name__}: {e}")
@@ -2249,7 +2354,7 @@ class Search:
         if self.graph is None:
             self.graph = U.Graph(self.p, g.ends)
         idle = w is None            # (nothing else to do: see turns())
-        spent = time.time() - self.began
+        spent = self.own_time()
         if not idle and st["t_pass"] + st["t_run"] > U_SHARE * spent + 1.0:
             return False
         # (the outcomes that run after run was asked for and did not
@@ -2280,7 +2385,7 @@ class Search:
         for x in goals:
             if time.time() > until - 1 or not idle and (
                     n >= U_EACH or st["t_pass"] + st["t_run"]
-                    > U_SHARE * (time.time() - self.began) + 1):
+                    > U_SHARE * self.own_time() + 1):
                 break
             if idle and self.new:
                 break
@@ -2365,6 +2470,15 @@ class Search:
                 return r
         return None
 
+    def tested(self, d):
+        """The places a decision tests"""
+        got = self.tests.get(d)
+        if got is None:
+            sx = self.static
+            got = self.tests[d] = [r for r in (
+                sx.ranges({"f": f}) for f in sx.fields_of.get(d, ())) if r]
+        return got
+
     def put_at(self, m, f, key, ways, by, where):
         """written(): the READs before which a record is put in for the
         outcome `key` (put_in()), as (outcome, READ, arms to go toward).
@@ -2415,7 +2529,7 @@ class Search:
         for key, put, chain in puts:
             # (of the time that runs followed past their records have)
             if time.time() > until - 1 or st["t_pass"] + st["t_run"] \
-                    > U_SHARE * (time.time() - self.began) + 1:
+                    > U_SHARE * self.own_time() + 1:
                 break
             if key in g.covered or (w.key(), key, put, chain) in self.udone \
                     or key[0] not in self.graph.test:
@@ -2530,6 +2644,8 @@ class Search:
         if sx is None:
             return
         can = {(x[2], x[3]) for x in m.goals}
+        # (place in the trail -> what makes that decision go the other way)
+        turn = {x[4]: x for x in m.goals if x[4] is not None}
         at, by, where = {}, {}, {}
         for i, x in enumerate(real):
             at.setdefault(x, i)
@@ -2545,7 +2661,7 @@ class Search:
         dull.sort(key=lambda k: (not g.is_goal(k[0]),
                                  self.told.get(k, {}).get("set", 0), k))
         ak, kids, done = Asker(m, self.z3, 0.5), [], set()
-        tried, nearest = [], {}
+        tried, nearest, fresh = [], {}, set()
         for key in dull:
             if time.time() > until or len(ak.times) >= WRITTEN:
                 break
@@ -2607,18 +2723,40 @@ class Search:
                 + [x for a, way in toward for x in by.get(a, ())
                    if x[3] == way and x[4] < t],
                 key=lambda x: -x[4])
-            asked = set()
-            for x in cands:
-                if len(asked) >= WRITERS or len(ak.times) >= WRITTEN:
+            made = [turn[j] for j in m.came_from(
+                self.tested(key[0]), t, self.tested, MADE_IT) if j in turn]
+            # (those asked least often for this outcome so far, on
+            # whatever run, first: runs that are alike have the same ones.
+            # One that was asked again and again: on fewer and fewer)
+            rows, near = [], set()
+            for i, x in enumerate(made + cands):
+                if i >= len(made):
+                    if (x[2], x[3]) in near:
+                        continue
+                    near.add((x[2], x[3]))
+                # (a question that was not settled in its time takes the
+                # most of it, for whichever outcome it is asked)
+                rows.append((self.sought.get((key, x[2], x[3]), 0) + STALE
+                             * self.sought.get((None, x[2], x[3]), 0), i, x))
+            rows.sort(key=lambda r: r[:2])
+            if rows and not rows[0][0]:
+                fresh.add(key)
+            for n, _, x in rows[:WRITERS + MADE_IT]:
+                if len(ak.times) >= WRITTEN:
                     break
-                if (x[2], x[3]) in asked:
+                if n >= STALE and self.stats["followed"] % (
+                        1 << min(n // STALE, 6)):
                     continue
-                asked.add((x[2], x[3]))
+                who = key, x[2], x[3]
+                self.sought[who] = self.sought.get(who, 0) + 1
                 self.tell(key, "set")
                 if (x[0], x[2], x[3]) in done:
                     continue        # (asked for another outcome)
                 done.add((x[0], x[2], x[3]))
                 r, new, _ = ak.exact(x[0], x[1])
+                if r == "unknown":
+                    who = None, x[2], x[3]
+                    self.sought[who] = self.sought.get(who, 0) + 1
                 if r != "sat" or not new:
                     continue
                 w2 = child_of(p, m, f, new)
@@ -2673,7 +2811,7 @@ class Search:
                 w2.flipset = self.flipped(w2)
                 self.new.append(w2)
         for key in tried:
-            if key not in gave:
+            if key not in gave and key not in fresh:
                 self.unset[key] = self.unset.get(key, 0) + 1
 
     def asks(self, w, f, m, ak, goals, stop, until):
@@ -2897,7 +3035,7 @@ class Search:
                 best, top = w, score
         on = next((w for w in reversed(queue)
                    if w.depth and w.flipset & open_), None)
-        spent = time.time() - self.began
+        spent = self.own_time()
         if on is not None and (
                 best is None or self.stats["t_on"] < SHARE * spent):
             return on
@@ -2977,14 +3115,29 @@ class Search:
             log("follow: the run with nothing set does not end, and no "
                 "other is known")
             return False
-        self.queue, self.new, self.began = [], [], time.time()
+        self.queue, self.new = [], []
+        self.took, self.turn_at = 0.0, None     # own_time()
         self.queued = 0             # witnesses of g that are in the queue
         return True
+
+    def own_time(self):
+        """The time this search had so far.  (Not the time since it
+        began: where it takes turns with others, a share of that is all
+        that it has itself.)"""
+        return self.took + (0.0 if self.turn_at is None
+                            else time.time() - self.turn_at)
 
     def turns(self, until):
         """The search, until then or until no run is left to follow.
         (It may be called again: the witnesses another search found
         since are followed as its own.)"""
+        self.turn_at = time.time()
+        try:
+            self.turns_(until)
+        finally:
+            self.took, self.turn_at = self.own_time(), None
+
+    def turns_(self, until):
         g, p, log, z3 = self.g, self.p, self.g.log, self.z3
         queue = self.queue
         for w in g.witnesses[self.queued:]:

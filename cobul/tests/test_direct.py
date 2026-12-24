@@ -2096,3 +2096,92 @@ def test_a_place_with_many_arrivals_is_found_at_once(tmp_path, monkeypatch):
                  "12", "--out", str(tmp_path / "out")])
     assert made and any(rows > 3 * n for _, rows, n in made), made
     assert all(keys <= 3 * n + 3 for keys, _, n in made), made
+
+
+def test_what_made_an_item_what_it_is_is_asked_for(tmp_path):
+    """programs/CHECKS.cbl: a flag is moved from the flag of a routine
+    that is performed for one item after another.  On a run where all is
+    right, what the follower asks for an outcome that waits for the flag
+    is the decision that made it so, in the call of the routine that did
+    (Follow.came_from)."""
+    pytest.importorskip("z3")
+    src = own_program("CHECKS")
+    first, then = tmp_path / "first", tmp_path / "then"
+    witgen.main(["--source", str(src), "--out", str(first), "--method",
+                 "units", "--solvers", "0", "--seconds", "10"])
+    row = next(w for w in witnesses(first) if len(w["results"]) > 1
+               and len(w["results"][1].get("fields", {})) == 4)
+    for x, card in zip(row["results"][1]["fields"].values(),
+                       (b"000120", b"000340", b"000560", b"WES")):
+        x["hex"] = card.hex()
+    good = tmp_path / "good.jsonl"
+    good.write_text(json.dumps({k: row[k] for k in (
+        "entry", "results", "rules") if k in row}) + "\n")
+    witgen.main(["--source", str(src), "--out", str(then), "--method",
+                 "follow", "--solvers", "0", "--seconds", "15", "--from",
+                 str(good)])
+    summary = json.loads((then / "report.txt.json").read_text())
+    assert summary["outcomes_covered"] == summary["outcomes_possible"] == 34
+
+
+def test_where_what_an_item_holds_came_from():
+    """Follow.came_from: through a MOVE to the last write of its source
+    before it; through a decision that read no input to what made what
+    that tests; and no write that came later"""
+    pytest.importorskip("z3")
+    import follow
+    import terms as T
+    m = object.__new__(follow.Follow)
+    m.merging, m.moving, m.trail, m.origins, m.writes = 0, (), [], {}, 0
+    var = T.var(0)
+    asks = T.eq(var, 65)
+    s = None
+
+    def write(base, lo, hi, *src):
+        m.moving = src
+        m.logged(s, base, lo, hi - lo)
+    A, B, C, D = 1, 2, 3, 4
+    m.trail.append((0, asks, True))         # 0: says what A gets
+    write(A, 0, 1)
+    write(B, 0, 1, (A, 0, 1))               # MOVE A TO B
+    m.trail += [(1, asks, True)] * 4        # 1-4
+    write(A, 0, 1)                          # A again: B has the first
+    m.trail.append((2, True, True))         # 5: tests B, no input read
+    write(C, 0, 1)                          # ... and says what C gets
+    m.trail.append((3, True, True))         # 6: tests C
+    m.trail.append((4, True, True))         # 7: tests D: never written
+    places = {2: [(B, 0, 1)], 3: [(C, 0, 1)], 4: [(D, 0, 1)]}
+
+    def tests(d):
+        return places.get(d, [])
+    assert m.came_from(tests(2), 5, tests, 9) == [0]
+    assert m.came_from([(A, 0, 1)], 5, tests, 9) == [4, 3, 2]
+    assert m.came_from([(A, 0, 1)], 5, tests, 2) == [4, 3]
+    # (5 read no input: what it tests was made so by 0)
+    assert 0 in m.came_from(tests(3), 6, tests, 9)
+    assert m.came_from(tests(4), 7, tests, 9) == []
+
+
+def test_runs_gone_on_from_have_a_share_of_the_followers_own_time():
+    """In turns with other searches the time since the round began is
+    theirs too: a share of that would be all the follower has"""
+    pytest.importorskip("z3")
+    import time
+    import types
+
+    import follow
+    s = object.__new__(follow.Search)
+    key = (1, True)
+    many = types.SimpleNamespace(depth=0, flipset={key}, rounds=0,
+                                 trail=[(1, False)])
+    on = types.SimpleNamespace(depth=3, flipset={key}, trail=[])
+    s.g = types.SimpleNamespace(is_goal=lambda d: True,
+                                t0=time.time() - 1000)
+    s.mute, s.wanted = {}, lambda: {key: 1}
+    s.took, s.turn_at, s.stats = 40.0, None, {"t_on": 20.0}
+    assert s.own_time() == 40.0
+    assert s.pick([many, on], {key}) is many
+    s.stats["t_on"] = 5.0
+    assert s.pick([many, on], {key}) is on
+    s.turn_at = time.time() - 60
+    assert 99 < s.own_time() < 102
