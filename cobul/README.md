@@ -1072,7 +1072,10 @@ from 3 to 2 is kept as a step towards the branch for 0.
   statement can give (`files.py`), and for a `READ` fields of the record.
   With none given it works, and a `READ` of the next record finds the end of
   the file, so that a run with nothing set ends. A `READ` by a key never gets
-  another key than it asked for. Repeating what was returned in one round of a
+  another key than it asked for. A `READ` with `INVALID KEY` can also be given
+  21 and 23 when its `SELECT` has no `ACCESS MODE`: the compiler then makes it
+  a `READ` of the next record, which has no such status of its own, and what
+  is behind the `INVALID KEY` would never be come to. Repeating what was returned in one round of a
   loop gives runs with more records.
 - **Calls that do not return** (`CEE3ABD`, `--ends NAME`) end the run.
 - **Parameters.** A program with `PROCEDURE DIVISION USING` that is not CICS

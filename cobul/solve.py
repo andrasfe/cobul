@@ -347,7 +347,8 @@ class Program:
             self.root[f["id"]] = r["id"]
             self.tables[f["id"]] = tables
         # the records of a file are one place in storage
-        self.files = {f["name"]: f for f in src.get("files", ())}
+        self.files = {f["name"]: f for f in F.read_by_key(
+            src.get("files", ()), src.get("code"))}
         for x in self.files.values():
             x["area"] = max(x["records"], default=None,
                             key=lambda i: self.fields[i]["size"])
@@ -2290,7 +2291,8 @@ class Solver:
         f, k = x["file"], len(self.records)
         given = {}
         st = given["status"] = self.fresh((k, "status"), 2)
-        usual = F.statuses(x["stmt"], x["next"], f["organization"])
+        usual = F.statuses(x["stmt"], x["next"], f["organization"],
+                           f.get("asks_key"))
         plain = T.some(T.both(T.eq(st[0], ord(v[0])), T.eq(st[1], ord(v[1])))
                        for v in usual)
         self.limit(st, T.either(plain, T.eq(st[0], 57)))

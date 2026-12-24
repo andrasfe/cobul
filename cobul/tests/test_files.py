@@ -321,6 +321,9 @@ def test_answers_for_files_and_calls_that_end_the_run(demo):
 def test_statuses():
     assert files.statuses("READ", True) == ["00", "04", "10", "30", "46", "47"]
     assert "23" in files.statuses("READ", False, "indexed")
+    # (a READ for the next record, of a file that is asked for by key)
+    assert "23" not in files.statuses("READ", True, "indexed")
+    assert "23" in files.statuses("READ", True, "indexed", True)
     assert "22" not in files.statuses("WRITE")
     assert "22" in files.statuses("WRITE", organization="indexed")
     for stmt, nxt in set(files.STATEMENTS.values()):

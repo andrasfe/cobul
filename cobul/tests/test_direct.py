@@ -1078,6 +1078,26 @@ def test_a_status_is_one_the_statement_can_give(tmp_path_factory, method,
         assert "by what a statement of its own gives" in log_of(out)
 
 
+@pytest.mark.parametrize("method", ["requests", "follow", "units"])
+def test_invalid_key_of_a_file_whose_access_mode_is_not_said(
+        tmp_path_factory, method):
+    """The same program without ACCESS RANDOM: every READ is then one for
+    the next record, and the runtime gives such a READ no status 2x.  The
+    program says what to do when the key is not there, and everything
+    else is behind that."""
+    pytest.importorskip("z3")
+    d = tmp_path_factory.mktemp("noaccess")
+    text = own_program("TWOWAY").read_text()
+    assert text.count("ACCESS RANDOM") == 2
+    (d / "TWOWAY.cbl").write_text(text.replace("ACCESS RANDOM", ""))
+    out, rep = search(tmp_path_factory, "twowayseq", d / "TWOWAY.cbl",
+                      method=method, seconds=40,
+                      more=("--seed", "1", "--skip-paragraphs",
+                            "^(START-SLIPS|NEXT-SLIP|READ-SLIP)$"))
+    assert rep["goal_outcomes_covered"] == rep["goal_outcomes_possible"] == 28
+    assert rep["stats"]["real_mismatch"] == 0
+
+
 def test_requests_without_uncounted_code_is_the_follow_search(
         tmp_path_factory):
     """--method requests where all code is counted: there is no

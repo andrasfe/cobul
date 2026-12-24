@@ -661,7 +661,9 @@ class Gen:
                     f"USING or GIVING).  That reads and writes them without "
                     f"a statement a tape could answer: this program is not "
                     f"one it can make witnesses for.")
-            return {f["name"]: f for f in json.loads(text).get("files", ())}
+            code = json.loads(text)
+            return {f["name"]: f for f in F.read_by_key(
+                code.get("files", ()), code["code"])}
         out = {}
         for f in self.table.fields:
             if f["parent"] is None and "file" in f:
@@ -2160,7 +2162,7 @@ class Gen:
             f = self.files[where.partition(":")[2]]
             out = [{"status": v} for v in (*F.statuses(
                 stmt.split(" ")[0], stmt.endswith(" NEXT"),
-                f["organization"]), *F.OTHER)]
+                f["organization"], f.get("asks_key")), *F.OTHER)]
             for name in arg_fields:
                 r = self.table.field(name)
                 for e in ([r] if r["type"] != "group"
@@ -2973,7 +2975,8 @@ class WExplorer(Explorer):
             f = self.gen.files.get(desc["file"], {})
             out = [{"status": v} for v in (*F.statuses(
                 desc["stmt"], desc.get("next"),
-                f.get("organization", "indexed")), *F.OTHER)]
+                f.get("organization", "indexed"),
+                f.get("asks_key")), *F.OTHER)]
         _, good = self.gen.for_next(desc.get("name"), desc.get("text"),
                                     desc.get("arg_fields", []))
         if good:

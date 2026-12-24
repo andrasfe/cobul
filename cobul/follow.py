@@ -358,7 +358,8 @@ class Follow(solve.Machine):
             ok = T.some(T.both(T.eq(m.status[0], ord(v[0])),
                                T.eq(m.status[1], ord(v[1])))
                         for v in F.statuses(x["stmt"], x["next"],
-                                            file["organization"]))
+                                            file["organization"],
+                                            file.get("asks_key")))
             for b in m.status:
                 if type(b) is N:
                     self.lim[b.a[0]] = ok
