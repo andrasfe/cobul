@@ -1781,8 +1781,11 @@ def test_a_write_outside_a_table_is_followed(tmp_path_factory, capsys):
     takes as empty): the run is followed decision for decision, and
     what is tested after it can be asked for."""
     pytest.importorskip("z3")
+    # (the last of them comes after 20 to 30 s, on a busy machine later;
+    # now and then this method alone gives up before it has that one, which
+    # units finds in seconds)
     out, summary = search(tmp_path_factory, "pigeons", own_program("PIGEONS"),
-                          method="follow", seconds=30)
+                          method="follow", seconds=75)
     assert summary["outcomes_covered"] >= 12
     assert summary["stats"]["real_mismatch"] == 0
     said = capsys.readouterr().out
