@@ -536,10 +536,10 @@ def realize(search, ma, f, tape, k, wants, until, note=lambda *a: None,
     bytes of them), every other input of ma being what it was; kept:
     such conditions that are to hold as far as that goes (those of the
     run before a decision: with another answer it may go another way
-    run before a decision: with another answer it may go another way
     before it comes there, as an answer of Asker.exact may); grown: the
     results that calls for this same request put in before.
- the routine of the request is gone through (Routine), from the
+
+    Only the routine of the request is gone through (Routine), from the
     storage the run had when it performed it, and what it returns in
     the items of the answers are terms over its inputs.  They are put
     in the place of the answers in what is wanted, and the solver is
@@ -1778,7 +1778,8 @@ def _requests(search, t_begin, whole=None):
             look for as many records at once as there are items, where a
             record holds one.  None may take longer than the run it
             saves.  kind: are they after the end of the input, and the
-            chain's?  How many of them the run took."""
+            chain's?  What is returned is how many of them the run
+            took."""
             asks, had = {}, set()       # request -> what is wanted of it
             for x, parts in pack:
                 ks = {q[0] for q in parts}
