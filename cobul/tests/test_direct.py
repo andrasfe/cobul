@@ -23,7 +23,8 @@ import time
 
 import pytest
 
-from common import CARDDEMO_DIR, REPO, carddemo_includes, own_program
+from common import (CARDDEMO_DIR, FORK_COBC, REPO, carddemo_includes,
+                    compile_prog, own_program)
 
 sys.path.insert(0, str(REPO / "cobul"))
 
@@ -1790,3 +1791,48 @@ def test_a_write_outside_a_table_is_followed(tmp_path_factory, capsys):
     assert summary["stats"]["real_mismatch"] == 0
     said = capsys.readouterr().out
     assert "(0 not as the run went" in said
+
+
+@pytest.mark.parametrize("method", ["units", "follow"])
+def test_an_altered_jump_is_followed(tmp_path_factory, method):
+    """programs/TURNS.cbl: which paragraph a card comes to is what an
+    ALTER at the card before has made of it.  With the ALTER not told by
+    the compiler, all that is behind it was shown to be taken by no
+    input, and nothing was said to be open."""
+    pytest.importorskip("z3")
+    out, _ = search(tmp_path_factory, "turns" + method, own_program("TURNS"),
+                    method=method, seconds=40)
+    assert "unreachable: 0 outcomes" in log_of(out)
+    assert not (out / "not_reached.jsonl").read_text().strip()
+
+
+def test_an_alter_that_is_not_told_shows_nothing_impossible(tmp_path):
+    """The code of a compiler that did not know of ALTER"""
+    import solve
+    from reach import Reach
+    compile_prog(FORK_COBC, own_program("TURNS"), tmp_path,
+                 flags=["-fcobul", "-fcobul-decisions", "-fcobul-code"])
+    p = solve.Program(tmp_path, "TURNS")
+    assert [len(x) for x in p.altered.values()] == [2]
+    assert Reach(p, {}).impossible() == []
+    f = tmp_path / "TURNS.cobul.code.json"
+    old = json.loads(f.read_text())
+    for x in solve.inside(old["code"]):
+        if "alter" in x:
+            x.clear()
+            x["unknown"] = 30
+    f.write_text(json.dumps(old))
+    r = Reach(solve.Program(tmp_path, "TURNS"), {})
+    assert r.impossible() is None and "ALTER" in r.gave_up
+
+
+def test_a_jump_to_none_of_its_places_goes_on(tmp_path):
+    """programs/FORKS.cbl: what comes after GO TO ... DEPENDING ON has a
+    way from the start (the graph the routes are found in)"""
+    import routes
+    import solve
+    compile_prog(FORK_COBC, own_program("FORKS"), tmp_path,
+                 flags=["-fcobul", "-fcobul-decisions", "-fcobul-code"])
+    r = routes.Routes(solve.Program(tmp_path, "FORKS"))
+    (at,) = r.g.test.values()
+    assert r.inside[at]

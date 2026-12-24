@@ -199,6 +199,8 @@ class Graph:
                     self.edge(n, self.back(self.label[lab])
                               if at is not None and at <= here
                               else self.label[lab])
+            if "on" in x:
+                self.edge(n, nxt)       # (a number that is none of them)
             return n
         if "leave" in x:
             return self.over()

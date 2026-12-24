@@ -296,3 +296,74 @@ def test_a_copy_that_a_signal_ends_says_so(tmp_path):
         s.stops(events=[])
         s.run()
         s.proc.communicate(timeout=30)
+
+
+def wide(d, n):
+    """A program with one EVALUATE of n WHENs"""
+    whens = "".join(f"             WHEN 'K{i:05d}'\n               ADD 1 TO W-N\n"
+                    for i in range(n))
+    src = d / f"WIDE{n}.cbl"
+    src.write_text(f"""\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. WIDE{n}.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 W-KEY PIC X(6).
+       01 W-N PIC 9(6) VALUE 0.
+       PROCEDURE DIVISION.
+       MAIN-P.
+           ACCEPT W-KEY.
+           EVALUATE W-KEY
+{whens}           END-EVALUATE.
+           STOP RUN.
+""")
+    return src
+
+
+def test_ways_that_begin_alike_are_there_once(tmp_path):
+    """The way to the last WHEN of an EVALUATE goes through all the
+    others.  With each way written out by itself the code of the probes
+    grew with the square of the WHENs: some hundreds of them made half a
+    gigabyte of C, and a function that needed more stack than there is,
+    so that the program ended before its first statement."""
+    size = {}
+    for n in (100, 400):
+        src = wide(tmp_path, n)
+        r = subprocess.run([str(FORK_COBC), "-x", "-std=ibm", *FLAGS, "-C",
+                            src.name], cwd=tmp_path, capture_output=True)
+        assert r.returncode == 0, r.stderr
+        size[n] = (tmp_path / f"WIDE{n}.c").stat().st_size
+    assert size[400] < 6 * size[100], size
+    # ... and each still reports the whole of its way, and no more
+    exe = compile_prog(FORK_COBC, wide(tmp_path, 100), tmp_path, flags=FLAGS)
+    table = json.loads((tmp_path / "WIDE100.cobul.json").read_text())
+    with Controller() as ctl:
+        s = ctl.start([exe], cwd=tmp_path, stdin=subprocess.PIPE,
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        s.proc.stdin.write(b"K00099\n")
+        s.proc.stdin.flush()
+        s.stops(events=["decision"])
+        s.cont()
+        for k in (0, 57, 99):
+            got = s.probe(table["decisions"][k]["probe"], [
+                [{"name": "W-KEY", "value": f"K{k:05d}"}],
+                [{"name": "W-KEY", "value": "K00003"}],
+                [{"name": "W-KEY", "value": "NONE"}]])
+            ways = [[(x["id"], x["outcome"]) for x in g["decisions"]]
+                    for g in got]
+            assert ways[0] == [(i, i == k) for i in range(k + 1)]
+            assert ways[1] == [(i, i == 3) for i in range(min(k, 3) + 1)]
+            assert ways[2] == [(i, False) for i in range(k + 1)]
+        s.stops(events=[])
+        s.run()
+        s.proc.communicate(timeout=30)
+
+
+def test_a_program_that_ends_before_it_begins_is_told(tmp_path):
+    """Not "it did not connect" after half a minute"""
+    exe = tmp_path / "gone.sh"
+    exe.write_text("#!/bin/sh\nkill -SEGV $$\n")
+    exe.chmod(0o755)
+    with Controller() as ctl:
+        with pytest.raises(CobulError, match="ended by signal 11"):
+            ctl.start([exe], cwd=tmp_path, timeout=10)

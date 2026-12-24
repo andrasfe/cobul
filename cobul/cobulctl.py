@@ -27,6 +27,7 @@ import socket
 import subprocess
 import threading
 import tempfile
+import time
 
 
 TRIALS = 32         # trials asked of a mark in one command
@@ -348,6 +349,23 @@ class Session:
         return value.encode("latin-1")
 
 
+def more_stack(most=1 << 28):
+    """Lets the programs started from now on use more stack than they
+    would get: the function of a large program takes megabytes at once
+    (all that its statements need for a moment, each its own, when the C
+    compiler does not optimise), and where that is more than the limit it
+    ends before its first statement."""
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+        if hard != resource.RLIM_INFINITY:
+            most = min(most, hard)
+        if soft != resource.RLIM_INFINITY and soft < most:
+            resource.setrlimit(resource.RLIMIT_STACK, (most, hard))
+    except (ImportError, OSError, ValueError):
+        pass
+
+
 class Controller:
     """Listens on a Unix socket and starts programs that connect to it."""
 
@@ -378,13 +396,24 @@ class Controller:
     def accept(self, proc=None, timeout: float = 30,
                first: bool = True) -> Session:
         """Wait for a program (or a copy) to connect."""
-        self.listener.settimeout(timeout)
-        try:
-            conn, _ = self.listener.accept()
-        except socket.timeout:
+        conn, rc, until = None, None, time.monotonic() + timeout
+        while conn is None:
+            left = until - time.monotonic()
+            self.listener.settimeout(max(min(left, 1), 0.01))
+            try:
+                conn, _ = self.listener.accept()
+            except socket.timeout:
+                # (one that is over will not connect any more)
+                if left <= 0 or rc is not None:
+                    break
+                rc = proc.poll() if proc is not None else None
+        if conn is None:
             if proc is not None:
                 proc.kill()
                 proc.wait()
+            if rc is not None and rc < 0:
+                raise CobulError(f"the program was ended by signal {-rc} "
+                                 f"before its first statement") from None
             raise CobulError("the program did not connect; was it "
                              "compiled with -fcobul?") from None
         conn.settimeout(None)

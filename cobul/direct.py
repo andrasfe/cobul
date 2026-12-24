@@ -39,6 +39,7 @@ import time
 from pathlib import Path
 
 from cobulctl import CobulError
+from solve import compiled
 
 OCCURRENCES = 6     # times one decision is flipped in one run
 ROUNDS = 6          # times of one decision in a run that are told apart
@@ -1234,8 +1235,7 @@ class Src:
 class Direct:
     def __init__(self, g):
         self.g, self.t = g, g.table
-        code = json.loads((Path(g.cwd) / f"{g.program}.cobul.code.json")
-                          .read_text())
+        code = compiled(g.cwd, g.program)
         self.static = Static(code["code"], self.t, code.get("files"),
                              getattr(g, "ends", ()) or ())
         self.static.goals = getattr(g, "goals", None)

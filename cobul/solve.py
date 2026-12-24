@@ -139,8 +139,13 @@ class Unsupported(Exception):
 WRITE_OUTSIDE = "a write outside an item"
 
 
+ALTERED = "altered"
+
+
 class State:
-    """Storage on one path (or on several that were joined)"""
+    """Storage on one path (or on several that were joined).  Beside the
+    records of the program: ALTERED, for each paragraph of an ALTER which
+    of its places it goes on to (from 1), 0 while it was not altered."""
     __slots__ = ("guard", "mem", "mine", "known", "jumped")
 
     def __init__(self, guard, mem, known=None, jumped=False):
@@ -257,6 +262,47 @@ class Operand:
         return bool(self.attr[0] & 0x10)
 
 
+def inside(x):
+    """Every part of the code, the statement before what is in it"""
+    if isinstance(x, dict):
+        yield x
+        x = x.values()
+    elif not isinstance(x, list):
+        return
+    for y in x:
+        yield from inside(y)
+
+
+def compiled(directory, name):
+    """<program>.cobul.code.json, with what ALTER does made plain: a
+    paragraph whose GO TO is altered begins with a jump to one of the
+    places it is altered to, or to none of them:
+        {"goto": [label, ...], "on": {"altered": label of the paragraph}}
+    altered: label of a paragraph -> those places; None when the
+    compiler did not say which paragraph an ALTER is of."""
+    src = json.loads((Path(directory) / f"{name}.cobul.code.json").read_text())
+    altered = {}
+    for x in inside(src["code"]):
+        if x.get("stmt") == "ALTER":
+            for y in x.get("body") or ():
+                if y.get("alter") is None or y.get("to") is None:
+                    altered = None
+                elif altered is not None:
+                    to = altered.setdefault(y["alter"], [])
+                    if y["to"] not in to:
+                        to.append(y["to"])
+    if altered:
+        code = []
+        for x in src["code"]:
+            code.append(x)
+            if x.get("label") in altered:
+                code.append({"goto": altered[x["label"]],
+                             "on": {"altered": x["label"]}})
+        src["code"] = code
+    src["altered"] = altered
+    return src
+
+
 class Program:
     """<program>.cobul.json and <program>.cobul.code.json.  ends: names
     of programs whose CALL ends the run."""
@@ -264,7 +310,10 @@ class Program:
         self.ends = frozenset(ends)
         d = Path(directory)
         tab = json.loads((d / f"{name}.cobul.json").read_text())
-        src = json.loads((d / f"{name}.cobul.code.json").read_text())
+        src = compiled(d, name)
+        # (their number in the storage of altered jumps, see State)
+        self.altered = src["altered"]
+        self.alters = {x: i for i, x in enumerate(self.altered or ())}
         self.handles = Labels(src["code"])
         self.name = name
         self.fields, self.paragraphs = tab["fields"], tab["paragraphs"]
@@ -351,6 +400,8 @@ class Machine:
         self.left = {}              # number of one of them -> paths that left
         self.line = 0               # it from inside another
         self.clock = None
+        if program.alters:
+            start = {**start, ALTERED: [0] * len(program.alters)}
         self.s0 = State(True, start)
         self.ended = []
 
@@ -855,7 +906,10 @@ class Machine:
         if "on" not in x:
             jumps.setdefault(x["goto"][0], []).append(s)
             return None
-        n = self.value(self.operand(x["on"], s), s)[0]
+        if ALTERED in x["on"]:
+            n = s.read(ALTERED, self.p.alters[x["on"][ALTERED]], 1)[0]
+        else:
+            n = self.value(self.operand(x["on"], s), s)[0]
         for i, label in enumerate(x["goto"], 1):
             if s is None:
                 break
@@ -964,6 +1018,10 @@ class Machine:
             return self.move(x["from"], x["to"][0], s)
         if "init" in x:
             return self.initialize(x, s)
+        if "alter" in x and self.p.altered:
+            s.write(ALTERED, self.p.alters[x["alter"]],
+                    [self.p.altered[x["alter"]].index(x["to"]) + 1])
+            return s
         if "call" in x:
             return self.call(x, s, jumps)
         if "do" in x:

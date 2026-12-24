@@ -39,6 +39,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from cobulctl import CobulError, Controller  # noqa: E402
+from solve import compiled  # noqa: E402
 
 
 class Units:
@@ -48,8 +49,7 @@ class Units:
         build = Path(build)
         self.program = program
         self.table = json.loads((build / f"{program}.cobul.json").read_text())
-        code = json.loads(
-            (build / f"{program}.cobul.code.json").read_text())["code"]
+        code = compiled(build, program)["code"]
         self.paras = self.table["paragraphs"]
         self.of = {}            # label -> the paragraph it begins with
         self.last = {}          # label -> the paragraph it ends with

@@ -1242,6 +1242,9 @@ class Reach:
         if any(x.get("declarative") for x in code):
             self.gave_up = "declaratives"
             return None
+        if self.p.altered is None:
+            self.gave_up = "an ALTER of a paragraph not told"
+            return None
         pos = next((i for i, x in enumerate(code) if x.get("entry")), 0)
         self.until = time.time() + self.seconds if self.seconds else None
         try:

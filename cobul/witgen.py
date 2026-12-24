@@ -66,7 +66,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from cobulctl import CobulError, Controller        # noqa: E402
+from cobulctl import CobulError, Controller, more_stack  # noqa: E402
 from parafuzz import Explorer, Table, command_text, typed_values  # noqa: E402
 import accept as A                                  # noqa: E402
 import dli                                          # noqa: E402
@@ -3381,6 +3381,7 @@ def main(argv=None) -> int:
                     "are known)")
     ap.add_argument("command", nargs=argparse.REMAINDER)
     a = ap.parse_args(argv)
+    more_stack()
     command = [x for x in a.command if x != "--"]
     out = Path(a.out).resolve()
     logs = Path(a.logs).resolve() if a.logs else out / "logs"
