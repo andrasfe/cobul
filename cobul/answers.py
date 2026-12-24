@@ -47,6 +47,16 @@ PATHS = 48              # times the routine of one request is gone through
 STEPS = 100_000         # ... statements, each time
 GATE_SECONDS = 4.0      # ... and the time for all of them
 SOLVED = 3              # tapes of one answer of one request that are run
+# outcomes whose answers are put in one tape, the first time: twice as many
+# after a run that took them all, half as many after one that took less than
+# half; and at most
+TOGETHER = 8
+AT_ONCE = 64
+VAIN = 3                # ... and those one after the other that are not had
+EACH = 0.25, 4.0        # seconds for one more answer in a tape: as many as a
+#                         run takes, at least and at most
+FIRST = 1.0             # ... for the first (what takes longer is asked for by
+#                         itself after that)
 BACK = 2                # requests before the one asked that are gone
 #                         through with it
 # are the requests of a run after the end of its input given records
@@ -369,7 +379,7 @@ class Told(T.ToZ3):
         return super().add(roots)
 
 
-def solved(z3, mr, out, hard, note=lambda *a: None):
+def solved(z3, mr, out, hard, note=lambda *a: None, by=None):
     """Inputs of a routine gone through with which it returns and what
     is wanted holds: {input byte: value}, or None.  hard(to Z3): what
     is wanted, as Z3 conditions, and what is wanted as far as it goes.
@@ -377,7 +387,7 @@ def solved(z3, mr, out, hard, note=lambda *a: None):
     which records stand against it, then which bytes of those: only
     they change; then which statuses); then what is only wanted as
     far as it goes is let go; and numbers hold digits as far as that
-    goes (Follow.numerals)."""
+    goes (Follow.numerals).  by: the time it is to be had by."""
     conds = [out.guard] + [c if v else T.inv(c) for c, v, *_ in mr.pc]
     if any(c is False for c in conds):
         return None
@@ -443,7 +453,7 @@ def solved(z3, mr, out, hard, note=lambda *a: None):
                                         z3.BoolVal(True, ctx))))
     comp, first = FL.Computed(z3, conv, [*conv.told, *roots]), True
     for _ in range(FL.TOLD):
-        new = asked_for(z3, mr, sv, liked, slots, zv, note)
+        new = asked_for(z3, mr, sv, liked, slots, zv, note, by)
         if new is None:
             return None
         say = comp.wrong(sv.model(), mr, new)
@@ -457,13 +467,24 @@ def solved(z3, mr, out, hard, note=lambda *a: None):
     return None
 
 
-def asked_for(z3, mr, sv, liked, slots, zv, note):
+def asked_for(z3, mr, sv, liked, slots, zv, note, by=None):
     """(solved(): the question, and what is let go until it has an
-    answer)"""
+    answer: half the time it has for what stands against it one by
+    one, and then more at once)"""
     ctx, free = sv.ctx, sorted(mr.loose)
-    r = "unsat"
-    for _ in range(LIKED):
+    r, now = "unsat", time.time()
+    by = now + LIKED if by is None else by
+    if now > by:
+        note("gate_out_of_time")
+        return None
+
+    def in_time():
+        sv.set("timeout", max(50, min(2000, int((by - time.time()) * 1000))))
+    for i in range(LIKED):
+        if i and time.time() > (now + by) / 2:
+            break
         note("gate_asked")
+        in_time()
         r = str(sv.check(*liked.values()))
         if r != "unsat":
             break
@@ -482,12 +503,13 @@ def asked_for(z3, mr, sv, liked, slots, zv, note):
                 for i in slots[a]:
                     b = liked[f"b{i}"] = z3.Bool(f"b{i}", ctx)
                     sv.add(z3.Implies(b, zv(i) == mr.conc[i]))
-    else:
+    if r == "unsat":
         # (too many times: the records that stood against it may hold
         # anything, then all records, then nothing of this is said)
         note("gate_liked_out")
         for keep in ("usdk", "sd", ""):
             note("gate_asked")
+            in_time()
             r = str(sv.check(*[b for a, b in liked.items() if a[0] in keep]))
             if r != "unsat":
                 break
@@ -504,7 +526,7 @@ def asked_for(z3, mr, sv, liked, slots, zv, note):
 
 
 def realize(search, ma, f, tape, k, wants, until, note=lambda *a: None,
-            kept=()):
+            kept=(), grown=0):
     """The value gate: tapes on which request k of a followed run
     returns what is wanted, one after the other as they are found.
 
@@ -514,9 +536,10 @@ def realize(search, ma, f, tape, k, wants, until, note=lambda *a: None,
     bytes of them), every other input of ma being what it was; kept:
     such conditions that are to hold as far as that goes (those of the
     run before a decision: with another answer it may go another way
-    before it comes there, as an answer of Asker.exact may).
-
-    Only the routine of the request is gone through (Routine), from the
+    run before a decision: with another answer it may go another way
+    before it comes there, as an answer of Asker.exact may); grown: the
+    results that calls for this same request put in before.
+ the routine of the request is gone through (Routine), from the
     storage the run had when it performed it, and what it returns in
     the items of the answers are terms over its inputs.  They are put
     in the place of the answers in what is wanted, and the solver is
@@ -590,18 +613,37 @@ def realize(search, ma, f, tape, k, wants, until, note=lambda *a: None,
         while len(back) <= BACK and back[-1] > 0 \
                 and None not in ma.req_in[back[-1] - 1][1:5:3]:
             back.append(back[-1] - 1)
+        def of(j):
+            first, last = ma.req_in[j][2:4]
+            return first, last - first + (grown if j == k else 0)
+
+        def put(j, n, c):
+            at = of(j)[0] + c
+            return (j, tape[:at] + [{}] * n + tape[at:], c, c + n, True,
+                    (k - j, n, of(j)[1] - c, True))
+        # (what did for the last request of that routine is tried first)
+        way = did.get(rng)
+        if way and k - way[0] in back and 0 <= of(k - way[0])[1] - way[2]:
+            j, n, c = k - way[0], way[1], of(k - way[0])[1] - way[2]
+            if way[3]:
+                yield put(j, n, c)
+            elif c + n <= of(j)[1]:
+                yield j, tape, c, c + n, True, way
         for j in back:
-            yield j, tape, 0, FAR, False
+            yield j, tape, 0, FAR, False, None
         for n in (1, 2, 4, 8):
             for j in back:
-                first, last = ma.req_in[j][2:4]
-                for c in range(last - first - 1, -1, -1):
-                    if c + n <= last - first:
-                        yield j, tape, c, c + n, True
-                    at = first + c
-                    yield j, tape[:at] + [{}] * n + tape[at:], c, c + n, True
+                size = of(j)[1]
+                for c in range(size - 1, -1, -1):
+                    if c + n <= size and way != (k - j, n, size - c, False):
+                        yield (j, tape, c, c + n, True,
+                               (k - j, n, size - c, False))
+                    if way != (k - j, n, size - c, True):
+                        yield put(j, n, c)
 
-    for j, res, c, to, every in tapes():
+    rng = ma.req_of[k][0]
+    did = search.__dict__.setdefault("did_ways", {})
+    for j, res, c, to, every, way in tapes():
         if left <= 0 or time.time() > t_end:
             note("gate_out_of_paths" if left <= 0 else "gate_out_of_time")
             break
@@ -623,7 +665,7 @@ def realize(search, ma, f, tape, k, wants, until, note=lambda *a: None,
             conv.add([b for b, _ in same])
             must, may = wanted(z3, ma, conv, rets, wants, kept)
             return must, may + [conv.one(b, "b") == v for b, v in same]
-        new = solved(z3, mr, out, hard, note)
+        new = solved(z3, mr, out, hard, note, t_end)
         if new is None or not new and res is tape:
             continue
         # (is it so, as the model works it out?)
@@ -648,6 +690,8 @@ def realize(search, ma, f, tape, k, wants, until, note=lambda *a: None,
             continue
         seen.add(key)
         note("gate_sat")
+        if way:
+            did[rng] = way
         if j < k:
             note("gate_back")
         yield res2
@@ -713,6 +757,7 @@ class Chain:
         #                             results, storage when it returns)
         self.did = {}               # range performed -> results that did
         self.took = {}              # ... -> how many it was given
+        self.put = {}               # ... -> how one more thing was had
         self.let = {}               # ... -> the bytes it returns that could
         #                             not be what they were: {(item, byte)}
         self.did_let = {}           # ... -> results that did but for those
@@ -720,12 +765,14 @@ class Chain:
         self.dead = None            # the request it cannot go on from
         self.stats = dict(asked=0, again=0, seconds=0.0, steps=0)
 
-    def step(self, i, mem, target, by, plain=True, loose=False):
+    def step(self, i, mem, target, by, plain=True, loose=False, begun=()):
         """Request i from the storage `mem`: (its results, storage
         when it returns), or None.  plain: every request before it
         was given what makes it return what it returned (what does for
         it then is kept for the next of its routine).  loose: what it
-        returned is wanted as far as that goes."""
+        returned is wanted as far as that goes.  begun: the results that
+        did for a part of the target: they are changed, or have one or
+        two more put in, before any of them or after the last."""
         from witgen import Witness
         search, ma, note = self.search, self.ma, self.note
         z3, p = search.z3, search.p
@@ -763,20 +810,30 @@ class Chain:
         why = "its routine does not return"
         # (as many as did for its routine the last time first)
         last = self.took.get(rng, 1)
-        for n in [last] + [m for m in (1, 2, 4, 8) if m != last]:
+        begun, ways = list(begun)[d:], [(last, 0)] + [
+            (m, 0) for m in (1, 2, 4, 8) if m != last]
+        if begun:
+            # (how many, and before how many of them: as it was done for
+            # its routine the last time first)
+            ways = [(0, len(begun))] + [
+                (m, a) for m in (1, 2) for a in range(len(begun) + 1)]
+            ways.sort(key=lambda x: x != self.put.get(rng))
+        for way in ways:
             if time.time() > by:
                 why = "its time was up"
                 break
-            res = given + [{"status": "00"} for _ in range(n)]
+            n, at = way[0], len(begun) - way[1]
+            res = given + begun[:at] + [
+                {"status": "00"} for _ in range(n)] + begun[at:]
             mr, out, bound, rets, ends = gone_through(
-                search, [(x, (), 0, ans)], mem, res, 0, d, d + n, True, by,
-                True)
+                search, [(x, (), 0, ans)], mem, res, 0, d + at,
+                d + at + (n or len(begun)), True, by, True)
             if bound:
                 note(bound)
             if out is None:
                 continue
             # (every READ is given a record, and none is made past them)
-            reads = [(on, st if v < d + n else None)
+            reads = [(on, st if v < len(res) else None)
                      for on, v, st in mr.reads_ if on is not False]
             if any(on is True and (st is None or isinstance(st, int)
                                    and st != 48) for on, st in reads):
@@ -814,7 +871,7 @@ class Chain:
                 must, may = wanted(z3, ma, conv, rets[-1], *target)
                 return must, may + given
             self.stats["asked"] += 1
-            new = solved(z3, mr, out, hard, note)
+            new = solved(z3, mr, out, hard, note, by)
             if new is None:
                 why = "no records make it return what it returned" \
                     if not target else "no records make it return what " \
@@ -845,6 +902,8 @@ class Chain:
             w = Witness()
             w.results = res
             at = ends[0] if isinstance(ends[0], int) else mr.ev(ends[0])
+            if begun:
+                self.put[rng] = way
             res = FL.child_of(p, mr, w, new).results[:at]
             for v, r in enumerate(res):
                 # (what was blank and stayed so is said too: a record
@@ -878,14 +937,19 @@ class Chain:
                 best = f
         return best["name"] if best else f"byte {at[1]} of item {at[0]}"
 
-    def made(self, targets, until, loose=False):
+    def made(self, targets, until, loose=False, many=None, each=1.0,
+             took=None):
         """The run's tape with the requests from the first without a
         record on given records, up to the last of `targets` (request
         -> (what is wanted, what is wanted as far as it goes)), or to
         the end of the run; None where a request of `targets` is not
         come to.  (How many requests were given records.)  loose: a
-        request that cannot return what it returned is no end."""
+        request that cannot return what it returned is no end.  many:
+        request -> [(a name, what is wanted)], had one after the other
+        as far as that goes, those after the first of all in `each`
+        seconds (FIRST); the names of those that are had are put in `took`."""
         ma, tape = self.ma, self.tape
+        many, lost = many or {}, set()
         if self.first is None or targets and (
                 min(targets) < self.first or self.dead is not None
                 and max(targets) > self.dead):
@@ -893,7 +957,8 @@ class Chain:
         t0 = time.time()
         # (a long search has runs with many requests after their input)
         by = min(until, t0 + max(CHAIN_SECONDS, self.search.seconds / 15))
-        last = max(targets) if targets else len(ma.req_in) - 1
+        last = max(targets or many) if targets or many \
+            else len(ma.req_in) - 1
         out, prev, plain, n = tape[:ma.req_in[self.first][2]], None, True, 0
         self.why = None
         for i in range(self.first, last + 1):
@@ -902,7 +967,8 @@ class Chain:
             if None in (q[1], q[4]):
                 self.why = f"request {i}: the run was not followed " \
                     f"through it"
-            elif plain and i not in targets and i - self.first < len(self.lit):
+            elif plain and i not in targets and i not in many \
+                    and i - self.first < len(self.lit):
                 got = self.lit[i - self.first]
             else:
                 mem = had(ma, q[1])
@@ -913,7 +979,26 @@ class Chain:
                             mem[base] = list(mem[base])
                         mem[base][at:at + len(bs)] = bs
                 self.stats["steps"] += 1
-                if loose and (i == self.dead
+                wants, vain = [], 0
+                for x, w in many.get(i, ()):
+                    if vain == VAIN or x in lost:
+                        lost.add(x)
+                        continue
+                    new = self.step(i, mem, (wants + w, []), min(
+                        by, time.time() + (
+                            each if took else max(each, FIRST))), plain,
+                        begun=got[0] if got else ())
+                    if new is None:
+                        vain += 1
+                        lost.add(x)
+                        took.discard(x)
+                    else:
+                        got, vain = new, 0
+                        wants += w
+                        took.add(x)
+                if got is not None:
+                    plain = False
+                elif loose and (i == self.dead
                               or self.let.get(ma.req_of[i][0])):
                     plain = False
                     got = self.step(i, mem, None, by, False, True)
@@ -1632,22 +1717,142 @@ def _requests(search, t_begin, whole=None):
             "gate_loops", "gate_liked_out", "gate_solver_time",
             "chain_out_of_time")}
 
-        def several(parts, ks):
+        def several(asks):
             res = base
-            for k in ks:
-                wants = [T.eq(T.var(i), v) for q, at, lo, val in parts
-                         if q == k for i, v in zip(where[q, at, lo], val)]
-                res = next(realize(search, ma, f, res, k, wants, until,
-                                   note), None)
+            for k in sorted(asks, reverse=True):
+                res = next(realize(search, ma, f, res, k, asks[k][0], until,
+                                   note, asks[k][1]), None)
                 if res is None:
                     return
             yield res
 
+        def asked_of(parts, ks):
+            return {k: ([T.eq(T.var(i), v) for q, at, lo, val in parts
+                         if q == k for i, v in zip(where[q, at, lo], val)],
+                        []) for k in ks}
+
+        def bytes_of(k):
+            return {i0 + j for i0, _, _, size in ma.req_ans[k]
+                    for j in range(size)}
+
+        def goal_of(x):
+            return next(y[:2] for y in ma.goals if y[2:4] == x
+                        and y[4] == at_[x])
+
+        def is_dark(ks):
+            """(a request after the end of the run's input: the chain
+            first, its routine may hold that there is no more)"""
+            return chain is not None and chain.first is not None \
+                and min(ks) >= chain.first
+
+        def put_in(asks, each, took):
+            """The run's tape with what is wanted of each request, one
+            after the other (as Chain.made(many) of those after the end
+            of the input)."""
+            res, lost = base, set()
+            for k in sorted(asks, reverse=True):
+                wants, was, back, vain = [], len(res), n.get("gate_back", 0), 0
+                for x, w in asks[k]:
+                    # (where one had to go back to an earlier request this
+                    # one is not where it was any more)
+                    if x in lost or vain == VAIN \
+                            or n.get("gate_back", 0) > back:
+                        got = None
+                    else:
+                        got = next(realize(
+                            search, ma, f, res, k, wants + w,
+                            min(until, time.time() + (
+                                each if took else max(each, FIRST))),
+                            note, grown=len(res) - was), None)
+                        vain = vain + 1 if got is None else 0
+                    if got is None:
+                        lost.add(x)
+                        took.discard(x)
+                    else:
+                        res = got
+                        wants += w
+                        took.add(x)
+            return res
+
+        def together(rows, kind):
+            """Answers that are not in each other's way, as many as can
+            be, in one tape: a run may take a second, and what a request
+            gives has many items that are tested one by one.  They are
+            put in one after the other, each on the tape the ones before
+            it left and with what those want wanted again: to ask for
+            all at once is to look for as many records at once as there
+            are items, where a record holds one.  None may take longer
+            than the run it saves.  What a run of them does not take is
+            asked for by itself after that.  kind: are these the ones
+            after the end of the input, which are the chain's?"""
+            size, alone = TOGETHER, set()
+            while size > 1 and time.time() < until:
+                pack, vals = [], {}
+                for x, parts in rows:
+                    if x in g.covered or x in alone:
+                        continue
+                    of = {q[0] for q in parts}
+                    if is_dark(of) != kind or kind \
+                            and chain.dead is not None \
+                            and max(of) > chain.dead:
+                        continue
+                    mine = {(k, at, lo + i): v for k, at, lo, val in parts
+                            for i, v in enumerate(val)}
+                    if all(vals.get(b, v) == v for b, v in mine.items()):
+                        vals.update(mine)
+                        pack.append((x, parts))
+                        if len(pack) == size:
+                            break
+                if len(pack) < 2:
+                    break
+                alone.update(x for x, _ in pack)
+                asks, had = {}, set()   # request -> what is wanted of it
+                for x, parts in pack:
+                    ks = {q[0] for q in parts}
+                    for k in ks:
+                        asks.setdefault(k, []).append((
+                            x, [goal_of(x)[1]] if len(ks) == 1
+                            else asked_of(parts, [k])[k][0]))
+                t0 = time.time()
+                each = min(max(tm["run"] / max(n["runs"], 1), EACH[0]),
+                           EACH[1])
+                if kind:
+                    note("chain")
+                    res, lit = chain.made({}, until, many=asks, each=each,
+                                          took=had)
+                    n["chain_requests"] += lit
+                    note("chain_sat" if had else "chain_none")
+                    tm["chain"] += time.time() - t0
+                else:
+                    res = put_in(asks, each, had)
+                    tm["gate"] += time.time() - t0
+                if not had:
+                    size //= 2
+                    continue
+                w2 = f.clone(origin="follow")
+                w2.results = res
+                dg2 = play(w2)
+                trail = set(map(tuple, dg2.get("trail", ())))
+                hit = sum(x in trail for x in had)
+                for a, v in (("packs", 1), ("packed", len(had)),
+                             ("pack_took", hit)):
+                    n[a] = n.get(a, 0) + v
+                keep(w2, dg2, f"{len(had)} open outcomes at once, by what "
+                     f"requests give (the routine of each gone through by "
+                     f"itself), from the run of w{w.id or 0:04d}")
+                if hit == len(pack):
+                    size = min(2 * size, AT_ONCE)
+                elif hit < len(pack) / 2:
+                    size //= 2
+
         # (the ways most wait behind first; of those
         # that count alone the ones that name fewest requests)
         worth = search.wanted()
-        for (d, way), parts in sorted(plan.items(), key=lambda x: (
-                -worth.get(x[0], 0), len(x[1]))):
+        rows = sorted(plan.items(), key=lambda x: (
+            -worth.get(x[0], 0), len(x[1])))
+        together(rows, False)
+        together(rows, True)
+        for (d, way), parts in rows:
             if (d, way) in g.covered or time.time() > until:
                 continue
             # (a time it has no tape counts half: the run may be one
@@ -1656,25 +1861,16 @@ def _requests(search, t_begin, whole=None):
             n["parts"] += len(parts)
             ks = sorted({x[0] for x in parts}, reverse=True)
             if len(ks) == 1:
-                kpc, goal = next((x[:2] for x in ma.goals if x[2] == d
-                                  and x[3] == way and x[4] == at_[d, way]))
-                mine = {i0 + j for i0, _, _, size in ma.req_ans[ks[0]]
-                        for j in range(size)}
-                asks = {ks[0]: ([goal], [aka.prefix[i]
-                                         for i in aka.before(kpc, mine)])}
+                kpc, goal = goal_of((d, way))
+                asks = {ks[0]: ([goal], [aka.prefix[i] for i in aka.before(
+                    kpc, bytes_of(ks[0]))])}
                 tapes = realize(search, ma, f, base, ks[0], asks[ks[0]][0],
                                 until, note, asks[ks[0]][1])
             else:
-                asks = {k: ([T.eq(T.var(i), v) for q, at, lo, val in parts
-                             if q == k
-                             for i, v in zip(where[q, at, lo], val)], [])
-                        for k in ks}
-                tapes = several(parts, ks)
+                asks = asked_of(parts, ks)
+                tapes = several(asks)
             note("gate")
-            # (a request after the end of the run's input: the chain
-            # first, its routine may hold that there is no more)
-            dark = chain is not None and chain.first is not None \
-                and min(ks) >= chain.first
+            dark = is_dark(ks)
             for ran in range(SOLVED):
                 t0 = time.time()
                 res = None

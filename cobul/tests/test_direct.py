@@ -1035,6 +1035,24 @@ def test_decisions_asked_in_terms_of_what_requests_answer(tmp_path_factory):
     assert "requests: 24 counted outcomes" in log
 
 
+def test_answers_that_are_not_in_each_others_way_are_one_run(
+        tmp_path_factory):
+    """programs/SURVEY.cbl: eight items, a record each, and three tests
+    of every one by itself.  A run may take long, so it is asked for as
+    many open outcomes at once as it can show: after the end of the
+    input (the first run has none: answers.Chain) and before it."""
+    pytest.importorskip("z3")
+    out, rep = search(tmp_path_factory, "survey", own_program("SURVEY"),
+                      method="requests", seconds=60,
+                      more=("--skip-paragraphs", "^TAKE-ANSWERS$"))
+    assert rep["goal_outcomes_covered"] == rep["goal_outcomes_possible"] == 48
+    assert rep["stats"]["real_mismatch"] == 0
+    # (24 replies, three to a question: no fewer than three runs; a run
+    # each would be 25)
+    assert len(witnesses(out)) <= 12
+    assert re.search(r"[5-8] open outcomes at once", log_of(out))
+
+
 def test_requests_without_uncounted_code_is_the_follow_search(
         tmp_path_factory):
     """--method requests where all code is counted: there is no
@@ -1510,7 +1528,8 @@ def test_a_run_gone_on_from_in_rounds_before_is_worth_less():
     s = types.SimpleNamespace(
         g=types.SimpleNamespace(is_goal=lambda d: True), began=0.0,
         stats={"t_on": 0.0}, before={}, static=None, mute={},
-        wanted=lambda: {(d, False): 1 for d in range(3)})
+        wanted=lambda: {(d, False): 1 for d in range(3)},
+        own_time=lambda: 100.0)
     s.rounds = lambda by, w: FL.Search.rounds(s, by, w)
     s.writes_new = lambda w, keys: 0
     FL.HIST.clear()
