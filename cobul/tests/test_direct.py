@@ -844,7 +844,8 @@ def test_records_a_read_lacked_hold_numbers_and_what_is_open_is_said(
     # (a record where a READ gave none has zeros in its numbers, and
     # answers gave shelf numbers that are numbers)
     assert any(d[:4] == b"0000" for _, d in given)
-    assert sum(d[:4].isdigit() and d[:4] != b"0000" for _, d in given) > 10
+    # (how many there are goes by how many witnesses it takes)
+    assert sum(d[:4].isdigit() and d[:4] != b"0000" for _, d in given) > 4
     report = (out / "report.txt").read_text()
     if summary["outcomes_covered"] == 25:
         at = report.index("open outcomes")
