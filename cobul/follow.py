@@ -1645,6 +1645,8 @@ class Search:
         #                             one that went on from it} (kept.py)
         self.mute = {}              # search -> {open outcome: runs it went on
         #                             from that had nothing to ask about it}
+        self.mute_at = {}           # ... -> {(open outcome, arm something
+        #                             it tests was last written under): runs}
         self.set_of = {}            # decision -> Static.set_arms, as a set
         self.asked_at = {}          # tape -> where among its decisions the
         #                             run asked for each thing it was given
@@ -3000,6 +3002,68 @@ class Search:
         was = self.before.get(by)
         return min(was.get(kept.run_id(w), 0), 30) if was else 0
 
+    def last_wrote(self, w, ds):
+        """decision -> the arms under which something it tests was last
+        written when the run of w came to it (None: under none), for
+        the decisions ds: by its trail, nothing is followed.  Runs that
+        are alike in this are alike in what the decision tests: a thing
+        the program fills there, or one it was given."""
+        had = w.__dict__.setdefault("last_wrote", {})
+        if all(d in had for d in ds):
+            return had
+        if self.static is None:
+            had.update((d, {None}) for d in ds if d not in had)
+            return had
+        # (all that are open: the way is gone along once)
+        need = {d["id"] for d in self.g.table.decisions if not (
+            (d["id"], True) in self.g.covered
+            and (d["id"], False) in self.g.covered)}.union(ds) - set(had)
+        of = {}
+        for d in need:
+            had[d] = set()
+            for a in self.static.set_arms(d):
+                of.setdefault(tuple(a), []).append(d)
+        last = {}
+        for x in w.trail:
+            if x[0] in need:
+                had[x[0]].add(last.get(x[0]))
+            for d in of.get(x, ()):
+                last[d] = x
+        return had
+
+    def went_on(self, by, w, keys, none=()):
+        """The search `by` went on from the run of w, where these open
+        outcomes could be taken; about `none` of them it could ask
+        nothing: they read no input there."""
+        mute, at = self.mute.setdefault(by, {}), \
+            self.mute_at.setdefault(by, {})
+        arms = self.last_wrote(w, {k[0] for k in keys})
+        for k in none:
+            mute[k] = mute.get(k, 0) + 1
+        for k in keys:
+            for a in arms.get(k[0]) or (None,):
+                at[k, a] = at.get((k, a), 0) + (k in none)
+
+    def worth_on(self, by, w, worth, keys):
+        """What the open outcomes `keys` that the run of w comes to are
+        worth together (worth: of each).  An outcome is worth the less
+        the more often it had no answer (a way that hundreds wait behind
+        is asked on more runs than one outcome is before others are),
+        and the more runs were gone on from on which it read no input.
+        But that is told of runs that are alike (last_wrote()): on one
+        where something else wrote last what it tests it is worth what
+        it is, or the hundreds that are alike are taken before the one
+        that is not."""
+        at, total = self.mute_at.get(by) or {}, 0.0
+        keys = [k for k in keys if worth.get(k)]
+        arms = self.last_wrote(w, {k[0] for k in keys})
+        for k in keys:
+            was = [at.get((k, a)) for a in arms.get(k[0]) or (None,)]
+            total += worth[k] if None in was else \
+                (worth[k] >> min(HIST.get(k, 0) // STALE, 30)) \
+                / (1 + min(was))
+        return total
+
     def pick(self, queue, open_):
         """The run to follow next.  Of the witnesses: the one with most
         decisions on it that have a way no run went, those asked for
@@ -3012,14 +3076,7 @@ class Search:
         g = self.g
         stale = {k for k, n in HIST.items() if n >= STALE}
         goal = {x for x in open_ if g.is_goal(x[0])}
-        # (what it is worth, less and less the more often it had no
-        # answer: a way that hundreds wait behind is asked on more runs
-        # than one outcome is before others are)
-        # (and the more runs were followed on which it read no input: runs
-        # that are alike would be taken for it one by one)
-        mute = self.mute.get("follow", {})
-        worth = {k: (n >> min(HIST.get(k, 0) // STALE, 30))
-                 / (1 + mute.get(k, 0)) for k, n in self.wanted().items()}
+        worth = self.wanted()
         fresh, best, top = open_ - stale, None, (0, 0, 0, 0)
         for w in queue:
             if w.depth:
@@ -3027,7 +3084,7 @@ class Search:
             fl = w.flipset
             if not hasattr(w, "rounds"):
                 w.rounds = self.rounds("follow", w)
-            score = (sum(worth.get(k, 0) for k in fl) / (1 << w.rounds),
+            score = (self.worth_on("follow", w, worth, fl) / (1 << w.rounds),
                      self.writes_new(w, fl & goal) if PICK_WRITTEN else 0,
                      len(fl & fresh), len(fl & open_))
             if score > (0, 0, 0, 0) and (score > top or score == top and len(
@@ -3186,9 +3243,8 @@ class Search:
             # (an outcome that had no answer on run after run is asked
             # on fewer and fewer of them)
             due, could = set(), {(x[2], x[3]) for x in m.goals}
-            mute = self.mute.setdefault("follow", {})
-            for key in (self.flipped(w) & open_) - could:
-                mute[key] = mute.get(key, 0) + 1
+            here = self.flipped(w) & open_
+            self.went_on("follow", w, here, here - could)
             for key in could & open_:
                 self.asked_on[key] = self.asked_on.get(key, 0) + 1
                 n = HIST.get(key, 0)

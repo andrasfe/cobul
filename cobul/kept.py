@@ -216,7 +216,9 @@ def save(g, s, t, c, paid=None):
             t.tried.items(), key=repr)],
         "had": [_run(w) for w in had.values()],
         "gone_on": gone, "mute": {
-            by: _rows(x) for by, x in s.mute.items()}, "paid": paid or {},
+            by: _rows(x) for by, x in s.mute.items()}, "mute_at": {
+            by: [[*k, a, n] for (k, a), n in sorted(x.items(), key=repr)]
+            for by, x in s.mute_at.items()}, "paid": paid or {},
         **{x.name: _rows(x.failed) for x in c},
         # (runs nearer to an outcome than any witness)
         "nearer": [{"decision": k[0], "way": k[1], "by": x.name, **_run(w)}
@@ -251,6 +253,9 @@ def load(g, s, t, c, source):
     s.before = data.get("gone_on", {})
     s.mute = {by: {(d, way): (n + 1) // 2 for d, way, n in rows}
               for by, rows in data.get("mute", {}).items()}
+    s.mute_at = {by: {((d, way), a and tuple(a)): (n + 1) // 2
+                      for d, way, a, n in rows}
+                 for by, rows in data.get("mute_at", {}).items()}
     by = {x.name: x for x in c}
     for x in c:
         for d, way, n in data.get(x.name, ()):

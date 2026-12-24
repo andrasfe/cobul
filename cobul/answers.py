@@ -1499,7 +1499,6 @@ def _requests(search, t_begin, whole=None):
     tries, templ, shapes = {}, {}, {}
     # (open outcome -> runs taken for it that had nothing to ask about it,
     # or no answer that is a tape: pick())
-    mute = search.mute.setdefault("requests", {})
     gone_on = search.gone_on.setdefault("requests", set())
     loose_arms = sorted(a for a in set(sx.own_w) | set(sx.own_p)
                         if not g.is_goal(a[0]) and a[0] in graph.test)
@@ -1533,15 +1532,11 @@ def _requests(search, t_begin, whole=None):
                          search.rounds("requests", w)))
         seen[0] = len(g.witnesses)
         pend[:] = [r for r in pend if r[1] not in done]
-        # (one that nothing could be asked about on the runs taken for it,
-        # as it read nothing a request gave there, is worth the less to
-        # the next: runs that are alike would be taken one by one)
-        worth = {k: (v >> min(FL.HIST.get(k, 0) // FL.STALE, 30))
-                 / (1 + mute.get(k, 0))
-                 for k, v in search.wanted().items()}
+        worth = search.wanted()
         best, top = None, (0, 0)
         for r in pend:
-            score = (sum(worth.get(k, 0) for k in r[2]) / (1 << r[3]),
+            score = (search.worth_on("requests", r[0], worth, r[2])
+                     / (1 << r[3]),
                      len(r[2] & op))
             if score > top:
                 best, top = r, score
@@ -1774,87 +1769,51 @@ def _requests(search, t_begin, whole=None):
                         took.add(x)
             return res
 
-        def together(rows, kind):
-            """Answers that are not in each other's way, as many as can
-            be, in one tape: a run may take a second, and what a request
-            gives has many items that are tested one by one.  They are
-            put in one after the other, each on the tape the ones before
-            it left and with what those want wanted again: to ask for
-            all at once is to look for as many records at once as there
-            are items, where a record holds one.  None may take longer
-            than the run it saves.  What a run of them does not take is
-            asked for by itself after that.  kind: are these the ones
-            after the end of the input, which are the chain's?"""
-            size, alone = TOGETHER, set()
-            while size > 1 and time.time() < until:
-                pack, vals = [], {}
-                for x, parts in rows:
-                    if x in g.covered or x in alone:
-                        continue
-                    of = {q[0] for q in parts}
-                    if is_dark(of) != kind or kind \
-                            and chain.dead is not None \
-                            and max(of) > chain.dead:
-                        continue
-                    mine = {(k, at, lo + i): v for k, at, lo, val in parts
-                            for i, v in enumerate(val)}
-                    if all(vals.get(b, v) == v for b, v in mine.items()):
-                        vals.update(mine)
-                        pack.append((x, parts))
-                        if len(pack) == size:
-                            break
-                if len(pack) < 2:
-                    break
-                alone.update(x for x, _ in pack)
-                asks, had = {}, set()   # request -> what is wanted of it
-                for x, parts in pack:
-                    ks = {q[0] for q in parts}
-                    for k in ks:
-                        asks.setdefault(k, []).append((
-                            x, [goal_of(x)[1]] if len(ks) == 1
-                            else asked_of(parts, [k])[k][0]))
-                t0 = time.time()
-                each = min(max(tm["run"] / max(n["runs"], 1), EACH[0]),
-                           EACH[1])
-                if kind:
-                    note("chain")
-                    res, lit = chain.made({}, until, many=asks, each=each,
-                                          took=had)
-                    n["chain_requests"] += lit
-                    note("chain_sat" if had else "chain_none")
-                    tm["chain"] += time.time() - t0
-                else:
-                    res = put_in(asks, each, had)
-                    tm["gate"] += time.time() - t0
-                if not had:
-                    size //= 2
-                    continue
-                w2 = f.clone(origin="follow")
-                w2.results = res
-                dg2 = play(w2)
-                trail = set(map(tuple, dg2.get("trail", ())))
-                hit = sum(x in trail for x in had)
-                for a, v in (("packs", 1), ("packed", len(had)),
-                             ("pack_took", hit)):
-                    n[a] = n.get(a, 0) + v
-                keep(w2, dg2, f"{len(had)} open outcomes at once, by what "
-                     f"requests give (the routine of each gone through by "
-                     f"itself), from the run of w{w.id or 0:04d}")
-                if hit == len(pack):
-                    size = min(2 * size, AT_ONCE)
-                elif hit < len(pack) / 2:
-                    size //= 2
+        def together(pack, kind):
+            """Answers that are not in each other's way in one tape: a
+            run may take a second, and what a request gives has many
+            items that are tested one by one.  They are put in one after
+            the other, each on the tape the ones before it left and with
+            what those want wanted again: to ask for all at once is to
+            look for as many records at once as there are items, where a
+            record holds one.  None may take longer than the run it
+            saves.  kind: are they after the end of the input, and the
+            chain's?  How many of them the run took."""
+            asks, had = {}, set()       # request -> what is wanted of it
+            for x, parts in pack:
+                ks = {q[0] for q in parts}
+                for k in ks:
+                    asks.setdefault(k, []).append((
+                        x, [goal_of(x)[1]] if len(ks) == 1
+                        else asked_of(parts, [k])[k][0]))
+            t0 = time.time()
+            each = min(max(tm["run"] / max(n["runs"], 1), EACH[0]), EACH[1])
+            if kind:
+                note("chain")
+                res, lit = chain.made({}, until, many=asks, each=each,
+                                      took=had)
+                n["chain_requests"] += lit
+                note("chain_sat" if had else "chain_none")
+                tm["chain"] += time.time() - t0
+            else:
+                res = put_in(asks, each, had)
+                tm["gate"] += time.time() - t0
+            if not had:
+                return 0
+            w2 = f.clone(origin="follow")
+            w2.results = res
+            dg2 = play(w2)
+            trail = set(map(tuple, dg2.get("trail", ())))
+            hit = sum(x in trail for x in had)
+            for a, v in (("packs", 1), ("packed", len(had)),
+                         ("pack_took", hit)):
+                n[a] = n.get(a, 0) + v
+            keep(w2, dg2, f"{len(had)} open outcomes at once, by what "
+                 f"requests give (the routine of each gone through by "
+                 f"itself), from the run of w{w.id or 0:04d}")
+            return hit
 
-        # (the ways most wait behind first; of those
-        # that count alone the ones that name fewest requests)
-        worth = search.wanted()
-        rows = sorted(plan.items(), key=lambda x: (
-            -worth.get(x[0], 0), len(x[1])))
-        together(rows, False)
-        together(rows, True)
-        for (d, way), parts in rows:
-            if (d, way) in g.covered or time.time() > until:
-                continue
+        def alone(d, way, parts):
             # (a time it has no tape counts half: the run may be one
             # that has nothing for it, and another has)
             tries[d, way] = tries.get((d, way), 0) + 0.5
@@ -1887,7 +1846,7 @@ def _requests(search, t_begin, whole=None):
                 if res is None:
                     if not ran:
                         note("gate_none")
-                        mute[d, way] = mute.get((d, way), 0) + 1
+                        search.went_on("requests", w, [(d, way)], [(d, way)])
                     break
                 if not ran:
                     tries[d, way] += 0.5
@@ -1903,6 +1862,44 @@ def _requests(search, t_begin, whole=None):
                      f"through by itself), from the run of w{w.id or 0:04d}")
                 if hit or (d, way) in g.covered:
                     break
+        # (the ways most wait behind first; of those that count alone the
+        # ones that name fewest requests.  The first of them is taken
+        # with as many of the others as go with it, and if it is not had
+        # so it is asked for by itself, with all the time there is, before
+        # the next: many small ones are not to take the time of one that
+        # much waits behind.)
+        worth = search.wanted()
+        rows = sorted(plan.items(), key=lambda x: (
+            -worth.get(x[0], 0), len(x[1])))
+        size, asked = {False: TOGETHER, True: TOGETHER}, set()
+        for i, (x, parts) in enumerate(rows):
+            if x in g.covered or time.time() > until:
+                continue
+            kind = is_dark({q[0] for q in parts})
+            pack, vals = [], {}
+            for y, ps in rows[i:] if x not in asked and size[kind] > 1 \
+                    else ():
+                of = {q[0] for q in ps}
+                if y in g.covered or y in asked or is_dark(of) != kind \
+                        or kind and chain.dead is not None \
+                        and max(of) > chain.dead:
+                    continue
+                mine = {(k, at, lo + j): v for k, at, lo, val in ps
+                        for j, v in enumerate(val)}
+                if all(vals.get(b, v) == v for b, v in mine.items()):
+                    vals.update(mine)
+                    pack.append((y, ps))
+                    if len(pack) == size[kind]:
+                        break
+            if len(pack) > 1:
+                asked.update(y for y, _ in pack)
+                hit = together(pack, kind)
+                if hit == len(pack):
+                    size[kind] = min(2 * hit, AT_ONCE)
+                elif hit < len(pack) / 2:
+                    size[kind] //= 2
+            if x not in g.covered:
+                alone(*x, parts)
         hit = [f"{n.get(a, 0) - v} times {text}" for a, text, v in (
             ("gate_out_of_paths", f"a routine was gone through {PATHS} "
              f"times for one answer", hit0["gate_out_of_paths"]),
@@ -1983,8 +1980,10 @@ def _requests(search, t_begin, whole=None):
             tm["ask_a"] += time.time() - t1
             could = {(x[2], x[3]) for x in ma.goals}
             n["asked"] += len(could & op)
-            for k in ((flips or search.flipped(w)) & op) - could:
-                mute[k] = mute.get(k, 0) + 1
+            here = (flips or search.flipped(w)) & op
+            none = here - could
+            search.went_on("requests", w, here, none)
+            for k in none:
                 search.tell(k, "q_none")
             n["answers"] += len(out_a)
             at, spans = dg.get("asked_at") or (), list(ma.req_at)

@@ -1400,7 +1400,8 @@ def test_the_witnesses_of_the_round_before_are_run_once(tmp_path,
         assert got["sites"] == [x[:2] for x in g.arrivals(events)]
 
     def counted(s):
-        before = s.g.stats["plays"], s.g.stats["real_runs"]
+        before = s.g.stats["plays"], s.g.stats["real_runs"], \
+            len(s.g.witnesses)
         watch(s)
         made.append((before, s.g.stats["plays"], s.map.seen))
     monkeypatch.setattr(context, "watch", counted)
@@ -1409,8 +1410,9 @@ def test_the_witnesses_of_the_round_before_are_run_once(tmp_path,
     (first / "memory.runs").unlink()
     witgen.main([*common, "--out", str(then), "--seconds", "5", "--from",
                  str(first / "witnesses.jsonl")])
-    (plays, real), after, told = made[0]
-    assert real == n and after == plays and told
+    (plays, real, kept), after, told = made[0]
+    # (one that shows nothing that those before it did not is not kept)
+    assert n // 2 < kept <= real <= n and after == plays and told
     assert not list(then.rglob("given*"))
     assert {tuple(x) for w in witnesses(first) for x in w["outcomes"]} <= {
         tuple(x) for w in witnesses(then) for x in w["outcomes"]}
@@ -1514,40 +1516,83 @@ def test_what_runs_report_alike_is_held_once():
     assert node.trail == [(7, False)] * 3 and node.trail[0] is node.trail[2]
 
 
+def a_search(runs, decisions, arms=None):
+    """follow.Search as far as pick() needs it"""
+    import types
+    import follow as FL
+    s = types.SimpleNamespace(
+        g=types.SimpleNamespace(
+            is_goal=lambda d: True, covered=set(), table=types.SimpleNamespace(
+                decisions=[{"id": d} for d in range(decisions)])),
+        stats={"t_on": 0.0}, before={}, mute={}, mute_at={},
+        static=arms and types.SimpleNamespace(
+            set_arms=lambda d: arms.get(d, ())),
+        wanted=lambda: {(d, False): 1 for d in range(decisions)},
+        own_time=lambda: 100.0)
+    s.writes_new = lambda w, keys: 0
+    for name in ("rounds", "last_wrote", "went_on", "worth_on", "pick"):
+        setattr(s, name, types.MethodType(getattr(FL.Search, name), s))
+    for w in runs:
+        w.flipset, w.depth = {(d, not v) for d, v in w.trail}, 0
+    FL.HIST.clear()
+    return s
+
+
 def test_a_run_gone_on_from_in_rounds_before_is_worth_less():
     """follow.Search.pick(): the witnesses are the same in the next round,
     and so would be their order."""
-    import types
-    import follow as FL
     import kept
     from witgen import Witness
     runs = [Witness(None, [{"status": s}], "") for s in ("00", "10", "23")]
     for w, ways in zip(runs, (3, 2, 1)):
         w.trail = [(d, True) for d in range(ways)]
-        w.flipset, w.depth = {(d, False) for d in range(ways)}, 0
-    s = types.SimpleNamespace(
-        g=types.SimpleNamespace(is_goal=lambda d: True), began=0.0,
-        stats={"t_on": 0.0}, before={}, static=None, mute={},
-        wanted=lambda: {(d, False): 1 for d in range(3)},
-        own_time=lambda: 100.0)
-    s.rounds = lambda by, w: FL.Search.rounds(s, by, w)
-    s.writes_new = lambda w, keys: 0
-    FL.HIST.clear()
+    s = a_search(runs, 3)
     every = {(d, False) for d in range(3)}
-    assert FL.Search.pick(s, list(runs), every) is runs[0]
+    assert s.pick(list(runs), every) is runs[0]
     s.before = {"follow": {kept.run_id(runs[0]): 1}}
     for w in runs:
         del w.rounds
-    assert FL.Search.pick(s, list(runs), every) is runs[1]
+    assert s.pick(list(runs), every) is runs[1]
     s.before = {"requests": s.before["follow"]}
     for w in runs:
         del w.rounds
-    assert FL.Search.pick(s, list(runs), every) is runs[0]
+    assert s.pick(list(runs), every) is runs[0]
     # (nor is one taken for what read no input on the runs before)
-    runs[2].flipset = {(3, False)}
-    s.wanted = lambda: {(d, False): 1 for d in range(4)}
-    s.mute = {"follow": {(d, False): 3 for d in range(3)}}
-    assert FL.Search.pick(s, list(runs), every | {(3, False)}) is runs[2]
+    runs[2].trail, runs[2].flipset = [(3, True)], {(3, False)}
+    s = a_search(runs, 4)
+    for _ in range(3):
+        s.went_on("follow", runs[0], runs[0].flipset, runs[0].flipset)
+    assert s.pick(list(runs), every | {(3, False)}) is runs[2]
+
+
+def test_the_run_where_something_else_wrote_an_item_is_taken():
+    """What nothing could be asked about on a run is so on every run
+    where the same statement wrote last what the decision tests, and is
+    not known of the others: decision 2 is blank after the way 0 true, on
+    ten runs; the eleventh comes there by 1 true."""
+    import follow as FL
+    from witgen import Witness
+    runs = [Witness(None, [{"status": str(i)}], "") for i in range(11)]
+    for i, w in enumerate(runs):
+        w.trail = [(1, i == 10), (0, i != 10), (2, True)] \
+            + [(3, True)] * (i != 10)
+    s = a_search(runs, 4, {2: [(0, True), (1, True)]})
+    open_ = {(2, False), (3, False)}
+    s.wanted = lambda: {(2, False): 20, (3, False): 1}
+    assert s.last_wrote(runs[0], {2})[2] == {(0, True)}
+    assert s.last_wrote(runs[10], {2})[2] == {(1, True)}
+    one = s.pick(list(runs), open_)
+    assert one is not runs[10]
+    s.went_on("follow", one, open_, {(2, False)})
+    FL.HIST[2, False] = 100 * FL.STALE      # (nor had it an answer)
+    try:
+        left = [w for w in runs if w is not one]
+        assert s.pick(left, open_) is runs[10]
+        # (and once that one was gone on from, it is as the others)
+        s.went_on("follow", runs[10], open_, {(2, False)})
+        assert s.pick(left, open_) is not runs[10]
+    finally:
+        FL.HIST.clear()
 
 
 def test_a_round_leaves_no_search_out(monkeypatch):
@@ -2198,7 +2243,8 @@ def test_runs_gone_on_from_have_a_share_of_the_followers_own_time():
     on = types.SimpleNamespace(depth=3, flipset={key}, trail=[])
     s.g = types.SimpleNamespace(is_goal=lambda d: True,
                                 t0=time.time() - 1000)
-    s.mute, s.wanted = {}, lambda: {key: 1}
+    s.mute, s.mute_at, s.static = {}, {}, None
+    s.wanted = lambda: {key: 1}
     s.took, s.turn_at, s.stats = 40.0, None, {"t_on": 20.0}
     assert s.own_time() == 40.0
     assert s.pick([many, on], {key}) is many
