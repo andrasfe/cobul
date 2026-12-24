@@ -1978,6 +1978,7 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
     qs = [[(t, base, some) for t in modes], [], [], [], []]
     seen, n_pass = {tuple(base)}, 0
     why, ways, grown = {}, search.uways, set()
+    turned = set()      # (decision, outcome, what stood against it there)
     for chain in reversed(first):
         new = [*chain, target]
         if all(graph.test.get(a[0]) is not None for a in new) \
@@ -2130,14 +2131,20 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
             # (what stood against it, as the solver says: the last of
             # those decisions the other way, before anything else.  A
             # record whose kind was let be what it was is one of the
-            # kind that the outcome wants)
+            # kind that the outcome wants.  Where that was done for the
+            # same and it is not to be had all the same, once more is
+            # no better than the rest: it comes after that)
             stand = [x for x in core if graph.test.get(x[0]) is not None
                      and (x[0] != n or then)][:AGAINST]
             for x in reversed(stand):
                 new = targets[:at] + [x] + then + targets[at:]
                 if (there, *new) not in seen and len(new) <= most_ + OUT:
                     seen.add((there, *new))
-                    qs[0].insert(0, (there, new, records))
+                    if (n, toward, x) in turned:
+                        qs[3].append((there, new, records))
+                    else:
+                        turned.add((n, toward, x))
+                        qs[0].insert(0, (there, new, records))
             for lead in made:
                 new = targets[:at] + lead + then + targets[at:]
                 if (there, *new) not in seen and len(new) <= most_:
