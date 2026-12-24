@@ -562,6 +562,7 @@ class Gen:
         self.history = []
         self.local = {}             # outcome -> how a paragraph reached it
         self.unreachable = None     # outcomes reach.py shows no input takes
+        self.said = None            # ... for the next round: kept.said()
         self.unended = set()        # ... taken by runs that did not end
         self.t0 = time.time()
 
@@ -2663,12 +2664,14 @@ class Gen:
         return shown | {x for x, a in self.solving.answers.items()
                         if a == what and x not in self.covered}
 
-    def find_unreachable(self, seconds=None):
+    def find_unreachable(self, seconds=None, source=None):
         """Ask reach.py which outcomes no input can take.  Inputs are
         what the program is called with, the items named as its inputs,
         and its files' records; everything else starts as the program
         has it.  One outcome that a witness takes among them, and none
-        of it is believed."""
+        of it is believed.  source: the witnesses the round goes on
+        from; next to them is what the round before had shown."""
+        import kept
         import reach
         try:
             p = solve.Program(self.cwd, self.program, self.ends)
@@ -2704,15 +2707,23 @@ class Gen:
         # (a twentieth of the time at most: on a large program it may
         # not get done)
         limit = max(20, min(120, int(0.05 * (seconds or 2400))))
-        r = reach.Reach(p, init, seconds=limit)
-        try:
-            found = r.impossible()
-        except Exception as e:                      # noqa: BLE001
-            self.log(f"unreachable: not said: {type(e).__name__}: {e}")
-            return
+        of = kept.same(self, init)
+        was, r = kept.said(source, of), None
+        if was and (was["found"] is not None or was["limit"] >= limit):
+            self.said, found = was, was["found"]
+        else:
+            r = reach.Reach(p, init, seconds=limit)
+            try:
+                found = r.impossible()
+            except Exception as e:                  # noqa: BLE001
+                self.log(f"unreachable: not said: {type(e).__name__}: {e}")
+                return
+            self.said = {"of": of, "found": found, "limit": limit}
         if found is None:
-            self.log(f"unreachable: not said: {r.gave_up}")
+            self.log("unreachable: not said: " + (
+                r.gave_up if r else "the round before did not get it done"))
             return
+        found = [(d, way) for d, way in found]
         wrong = sorted(set(found) & self.covered)
         if wrong:
             self.log(f"unreachable: WRONG, so nothing of it is believed: "
@@ -2720,7 +2731,8 @@ class Gen:
             return
         self.unreachable = set(found)
         self.log(f"unreachable: {len(found)} outcomes are taken by no input "
-                 f"({time.time() - t0:.1f} s)")
+                 + (f"({time.time() - t0:.1f} s)" if r else
+                    "(shown in the round before)"))
 
     def solver_said(self, x):
         """Why the solver has no input for an outcome, for the records"""
@@ -3516,7 +3528,7 @@ def main(argv=None) -> int:
                 answers.requests(follow.Search(g), a.seconds, a.follow_from)
             elif a.method == "units":
                 import units
-                g.find_unreachable(a.seconds)
+                g.find_unreachable(a.seconds, a.follow_from)
                 units.run(g, a.seconds, a.follow_from, not a.no_context)
             elif a.method == "all":
                 import follow

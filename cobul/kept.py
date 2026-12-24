@@ -9,7 +9,11 @@ memory.json next to its witnesses.jsonl; the round that is given those
 witnesses (--from) reads it.
 
 Only decisions, counts and inputs are in it; nothing is taken for true
-because of it.  What was asked in vain comes later, no more.
+because of it.  What was asked in vain comes later, no more.  The one
+exception is what reach.py showed to be impossible: it would show the same
+again, so it is read where the program, what it starts with and the
+analysis itself are the same to the byte (same()), and it is held against
+the outcomes that were taken like any other time.
 """
 import hashlib
 import json
@@ -26,6 +30,42 @@ def _rows(c):
 
 def run_id(w):
     return hashlib.sha1(w.key().encode()).hexdigest()[:16]
+
+
+def same(g, init):
+    """What an analysis of a program depends on: the program's code and
+    items, what its storage holds at the start, and the analysis.  None
+    where that cannot be told."""
+    here, h = pathlib.Path(__file__).parent, hashlib.sha1()
+    at = pathlib.Path(g.cwd)
+    try:
+        for x in (here / "reach.py", here / "solve.py", here / "terms.py",
+                  at / f"{g.program}.cobul.code.json"):
+            h.update(hashlib.sha1(x.read_bytes()).digest())
+        # (it also says where the program was compiled, and when)
+        t = json.loads((at / f"{g.program}.cobul.json").read_text())
+    except (OSError, ValueError):
+        return None
+    for k in ("fields", "files", "paragraphs", "decisions"):
+        h.update(json.dumps(t.get(k), sort_keys=True).encode())
+    h.update(repr(sorted(g.ends or ())).encode())
+    for r, data in sorted(init.items()):
+        h.update(repr((r, None if data is None else bytes(data))).encode())
+    return h.hexdigest()
+
+
+def said(source, of):
+    """What the round before had shown impossible: {"of", "found" (None:
+    not done), "limit" (the seconds it had)}; None where that was another
+    program or another analysis"""
+    if not source or of is None:
+        return None
+    try:
+        data = json.loads((pathlib.Path(source).parent / NAME).read_text())
+    except (OSError, ValueError):
+        return None
+    got = data.get("impossible") or {}
+    return got if got.get("of") == of else None
 
 
 def _run(w):
@@ -53,7 +93,7 @@ def save(g, s, t, c, paid=None):
                 had[w.key()] = w
     data = {
         "program": g.program, "decisions": len(g.table.decisions),
-        "asked": _rows(FL.HIST), "units": _rows(t.fail),
+        "impossible": g.said, "asked": _rows(FL.HIST), "units": _rows(t.fail),
         "places": [[list(u), n] for u, n in sorted(
             t.tried.items(), key=repr)],
         "had": [_run(w) for w in had.values()],

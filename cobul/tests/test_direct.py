@@ -1928,3 +1928,48 @@ def test_pieces_of_storage(tmp_path):
                 for _, real in ways:
                     assert could_be(v, real[a:a + n]), (ways, a, n, v)
         assert r.same([one], [r.all_meet([one, ways[0][0]])])
+
+
+def test_what_was_shown_impossible_is_not_worked_out_again(tmp_path):
+    """A round that goes on from another one reads what that one's
+    analysis showed, where the program is the same; where a value it
+    starts with is another one, the analysis is made again."""
+    pytest.importorskip("z3")
+    text = """\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. FIXEDK.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 W-KIND PIC X VALUE '%s'.
+       01 W-IN PIC X.
+       PROCEDURE DIVISION.
+       MAIN-P.
+           ACCEPT W-IN.
+           IF W-IN = 'A' DISPLAY 'A'.
+           IF W-KIND = 'X' DISPLAY 'X'.
+           STOP RUN.
+"""
+    (tmp_path / "FIXEDK.cbl").write_text(text % "N")
+    common = ["--source", str(tmp_path / "FIXEDK.cbl"), "--method", "units",
+              "--solvers", "0", "--threads", "2", "--seconds", "5"]
+    said = []
+    for out, before, kind in (("one", None, "N"), ("two", "one", "N"),
+                              ("three", "two", "X"), ("four", "one", "N")):
+        (tmp_path / "FIXEDK.cbl").write_text(text % kind)
+        if out == "four":
+            # (a round whose claim is not true: the witnesses are believed)
+            f = tmp_path / before / "memory.json"
+            data = json.loads(f.read_text())
+            data["impossible"]["found"] = [[0, True]]
+            f.write_text(json.dumps(data))
+        witgen.main([*common, "--out", str(tmp_path / out), *(
+            ["--from", str(tmp_path / before / "witnesses.jsonl")]
+            if before else [])])
+        said.append((
+            json.loads((tmp_path / out / "memory.json").read_text())
+            ["impossible"]["found"],
+            "shown in the round before" in log_of(tmp_path / out),
+            "WRONG" in log_of(tmp_path / out)))
+    assert said == [([[1, True]], False, False), ([[1, True]], True, False),
+                    ([[1, False]], False, False),
+                    ([[0, True]], False, True)]

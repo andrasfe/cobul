@@ -89,6 +89,27 @@ class Course:
         j = bisect.bisect_right(self.at[i], k) - 1
         return self.was[i][j] if j >= 0 else None
 
+    def rows(self, ps):
+        """What some parts were in the course of the run, together:
+        [(decisions made before, (bytes of each))], one for each change"""
+        out = []
+        if len(ps) == 1:
+            last = None
+            for k, x in zip(self.at[ps[0]], self.was[ps[0]]):
+                if x != last:
+                    out.append((k, (x,)))
+                    last = x
+            return out
+        now, last = [None] * len(ps), None
+        steps = sorted((k, j, n) for j, i in enumerate(ps)
+                       for n, k in enumerate(self.at[i]))
+        for (k, j, n), after in zip(steps, steps[1:] + [(None,)]):
+            now[j] = self.was[ps[j]][n]
+            if after[0] != k and now != last:
+                last = list(now)
+                out.append((k, tuple(now)))
+        return out
+
     def read(self, rec, lo, n, k):
         """The bytes of a record at decision k; None where not known"""
         out = [None] * n
@@ -109,6 +130,8 @@ class Map:
         self.cond = routes.Places(self.p).cond
         self.needs = {}             # decision -> the parts it reads, or None
         self.told = {}              # (decision, those parts' bytes) -> way
+        self.gives = {}             # parts -> {their bytes: the outcomes
+        #                             that were open and have what they need}
         self.had = {}               # outcome -> {decision the run made when
         #                             the context was so: the run}
         self.lost = set()           # those that a run had and lost before
@@ -188,33 +211,62 @@ class Map:
         return "had at another place or in another run" \
             if self.had.get(key) else "never had in a run"
 
+    def given(self, ps, data, keys):
+        """The outcomes among keys (they read the parts ps) that have what
+        they need where the parts are so.  (Found out once: what is open
+        only gets less.)"""
+        got = self.gives[ps][data] = [
+            k for k in keys if self.would(k[0], data) == k[1]]
+        return got
+
     def see(self, w, dg, open_):
-        """A run that was made: where it had what the open outcomes need"""
+        """A run that was made: where it had what the open outcomes need.
+        (Hundreds of them may read the same parts, the WHENs of an
+        EVALUATE: what the parts were is gone through once for all.)"""
         if not dg.get("steps"):
             return
         self.seen += 1
         trail, c = dg["trail"], None
+        by, last = {}, None
         for key in open_:
-            d, v = key
-            had = self.had.get(key)
-            if had is not None and len(had) >= PLACES:
-                continue
+            ps = self.reads(key[0])
+            if ps is not None and len(self.had.get(key, ())) < PLACES:
+                by.setdefault(ps, []).append(key)
+        for ps, keys in by.items():
             c = c or Course(self.parts, dg)
-            rows = self.ways(d, c)
-            for (k, way), after in zip(rows, rows[1:] + [(len(trail), None)]):
-                if way != v:
-                    continue
-                # (the last decision it made with it: from there on it
-                # went without)
-                at = min(after[0], len(trail)) - 1
-                if at < k:
-                    continue
+            rows = c.rows(ps)
+            want, spans = set(keys), {}
+            told = self.gives.setdefault(ps, {})
+            for j, (k, data) in enumerate(rows):
+                give = told.get(data)
+                if give is None:
+                    give = self.given(ps, data, keys)
+                for key in give:
+                    if key not in want:
+                        continue
+                    got = spans.setdefault(key, [])
+                    if got and got[-1][1] == j:
+                        got[-1][1] = j + 1      # (it had it all the while)
+                    else:
+                        got.append([j, j + 1])
+            for key, got in spans.items():
                 had = self.had.setdefault(key, {})
-                if trail[at][0] not in had and len(had) < PLACES:
-                    # (as it was given: its results may be changed later)
-                    had[trail[at][0]] = w.clone()
-                    if any(n == d for n, _ in trail[at + 1:]):
-                        self.lost.add(key)
+                for j, to in got:
+                    # (the last decision it made with it: from there on it
+                    # went without)
+                    at = min(rows[to][0] if to < len(rows) else len(trail),
+                             len(trail)) - 1
+                    if at < rows[j][0]:
+                        continue
+                    if trail[at][0] not in had and len(had) < PLACES:
+                        # (as it was given: its results may be changed later)
+                        had[trail[at][0]] = w.clone()
+                        if last is None:
+                            last = {n: i for i, (n, _) in enumerate(trail)}
+                        if last.get(key[0], -1) > at:
+                            self.lost.add(key)
+                if not had:
+                    del self.had[key]
 
 
 def asked(g):

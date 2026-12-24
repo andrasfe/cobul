@@ -336,6 +336,50 @@ def test_a_number_moved_to_one_like_it_is_copied(tmp_path):
     assert seen == [((0, True), set())], seen
 
 
+def test_the_map_is_the_same_worked_out_one_outcome_at_a_time(tmp_path):
+    """context.Map.see goes through what the parts were once for all the
+    outcomes that read them; ways() does so for one decision"""
+    pytest.importorskip("z3")
+    import context
+    from witgen import Witness
+    seen = []
+
+    def look(g, d, s):
+        context.watch(s)
+        m = context.Map(s)
+        every = sorted(s.every)
+        for n in range(24):
+            w = Witness()
+            w.results = [{"_cmd": "", "_name": "", "_op": "accept",
+                          "value": x} for x in ("ABY 1"[n % 5], "Y Z"[n % 3])]
+            dg = g.plays([w])[0]
+            if not dg.get("end"):
+                continue
+            c, trail = context.Course(m.parts, dg), dg["trail"]
+            m.had.clear()
+            m.lost.clear()
+            m.see(w, dg, every)
+            had, lost = {}, set()
+            for d, way in every:
+                rows = m.ways(d, c)
+                for (k, v), after in zip(
+                        rows, rows[1:] + [(len(trail), None)]):
+                    at = min(after[0], len(trail)) - 1
+                    if v is not way or at < k:
+                        continue
+                    places = had.setdefault((d, way), set())
+                    if trail[at][0] not in places \
+                            and len(places) < context.PLACES:
+                        places.add(trail[at][0])
+                        if any(x == d for x, _ in trail[at + 1:]):
+                            lost.add((d, way))
+            assert {k: set(v) for k, v in m.had.items()} == had
+            assert m.lost == lost
+            seen.append(len(had))
+    searched(tmp_path, "COPYNUM", look)
+    assert len(seen) == 24 and max(seen) > 1, seen
+
+
 def test_the_map_knows_where_what_a_way_needs_was_had(tmp_path):
     """context.Map: at a decision itself it says what the program did; and
     of a way no run has gone, after which decision of which run the context
