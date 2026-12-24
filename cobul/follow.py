@@ -1035,8 +1035,10 @@ class Computed:
 
     def __init__(self, z3, conv, roots):
         self.z3, self.conv = z3, conv
+        # (none where the solver was given none: what it is not given
+        # it cannot take for another)
         self.ops = sorted({n.a[0] for n in T.cone(roots)
-                           if n.op == "opaque"})
+                           if n.op == "opaque"}) if conv.opaque else []
 
     def same(self, i, data):
         o, conv, z3 = T.Opaque.made[i], self.conv, self.z3
@@ -1104,6 +1106,8 @@ class Computed:
 TOLD = 16           # times a question is asked again for what it computes
 HIST = {}
 LET_GO = 3          # times the earlier conditions in the way are let go
+FEW = 64            # earlier conditions a question is asked with at first
+LAZY = 6            # times those that its answer breaks are added
 WIDE = 4096         # bytes of an item a CALL could have set, at most
 ROUTES = 0.05       # of the time, for what has to be gone first (routes.py)
 STALE = 4           # an outcome that had no answer so often comes last
@@ -1435,8 +1439,12 @@ class Asker:
         if live and own is not live:
             idx, lims, pins = self.around(k, own, live)
             s = self.solver()
-            s.add(z3.And(z(goal), *lims, *pins, *[z(prefix[i]) for i in idx]))
-            got, new = self.asked(s, live, [goal, *[prefix[i] for i in idx]])
+            s.add(z3.And(z(goal), *lims, *pins))
+
+            def say(more):
+                s.add(z3.And(*[z(prefix[i]) for i in more],
+                             z3.BoolVal(True, self.ctx)))
+            got, new = self.lazily(s, live, goal, idx, say)
             if got == "sat":
                 self.stats["live"] += 1
                 return "sat", new, False
@@ -1445,14 +1453,15 @@ class Asker:
         s = self.solver()
         s.add(z3.And(z(goal), *lims, *pins))
         on = {}
-        for i in idx:
-            b = z3.Bool(f"p{i}", self.ctx)
-            s.add(z3.Implies(b, z(prefix[i])))
-            on[i] = b
+
+        def say(more):
+            for i in more:
+                b = z3.Bool(f"p{i}", self.ctx)
+                s.add(z3.Implies(b, z(prefix[i])))
+                on[i] = b
         r = "unsat"
         for n_ in range(LET_GO + 1):
-            r, new = self.asked(s, own, [goal, *[prefix[i] for i in idx]],
-                                on.values())
+            r, new = self.lazily(s, own, goal, idx, say, on)
             if r == "sat":
                 self.stats["let_go" if n_ else "pinned"] += 1
                 return r, new, n_ > 0
@@ -1463,8 +1472,69 @@ class Asker:
             # the path is kept up to the first decision that has to go
             # another way: what comes after it is another run's
             cut = min(core)
-            on = {i: b for i, b in on.items() if i < cut}
+            for i in [i for i in on if i >= cut]:
+                del on[i]
+            idx = [i for i in idx if i < cut]
         return r, None, False
+
+    def lazily(self, s, free, goal, idx, say, on=None):
+        """The question of s with the earlier conditions `idx` as well:
+        (sat or not, {input byte: value}).  The path to a decision may
+        have thousands of conditions on the bytes that may change, and
+        few of them are in the way of an answer.  So it is asked with
+        some of them, and the ones its answer breaks (broken()) are said
+        too, by say(numbers), until there is none, or no answer.  on:
+        those said so far, where they are asked for one by one."""
+        said = set() if on is None else set(on)
+        rest = [i for i in idx if i not in said]
+        # (the nearest first: they are about what the decision tests)
+        more, turn = rest if len(rest) <= FEW else rest[-FEW:], 0
+        while True:
+            say(more)
+            said.update(more)
+            r, new = self.asked(s, free, [goal, *[
+                self.prefix[i] for i in sorted(said)]],
+                on.values() if on is not None else ())
+            if r != "sat" or len(said) >= len(idx):
+                return r, new
+            more = self.broken([i for i in idx if i not in said], new)
+            if not more:
+                return r, new
+            turn += 1
+            if turn >= LAZY:
+                more = [i for i in idx if i not in said]
+
+    def broken(self, idx, new):
+        """Which of these conditions of the path do not hold with these
+        inputs?  Worked out only as far as a condition reads a byte that
+        changed: the rest is as it was in the run."""
+        if not new:
+            return []
+        m, prefix = self.m, self.prefix
+        lo, hi = min(new), max(new)
+        span, old, val, seen = m.span, m.ev, {}, {}
+        stack = [prefix[i] for i in idx if type(prefix[i]) is N]
+        while stack:
+            n = stack.pop()
+            k = n.id
+            if k in seen or k in val:
+                continue
+            a, b = span(n)
+            if b < lo or a > hi:
+                val[k] = old(n)
+            elif n.op == "var":
+                i = n.a[0]
+                val[k] = new[i] if i in new else m.conc[i]
+            else:
+                seen[k] = n
+                stack.extend(T._args(n))
+
+        def g(x):
+            return val[x.id] if type(x) is N else x
+        for k in sorted(seen):
+            val[k] = node_value(seen[k], g)
+        return [i for i in idx if type(prefix[i]) is N
+                and not val[prefix[i].id]]
 
     def goals(self, wanted=None, tries=6, first=None):
         """The decisions to ask: (conditions before it, what to make
@@ -3367,13 +3437,14 @@ class Search:
         """The search, until then or until no run is left to follow.
         (It may be called again: the witnesses another search found
         since are followed as its own.)"""
-        self.turn_at = time.time()
+        self.turn_at, was = time.time(), self.g.deadline
         try:
             self.turns_(until)
         finally:
             self.took, self.turn_at = self.own_time(), None
+            self.g.deadline = was
 
-    def turns_(self, until):
+    def turns_(self, end):
         g, p, log, z3 = self.g, self.p, self.g.log, self.z3
         queue = self.queue
         for w in g.witnesses[self.queued:]:
@@ -3381,8 +3452,9 @@ class Search:
                 w.flipset, w.depth = self.flipped(w), 0
                 queue.append(w)
         self.queued = len(g.witnesses)
-        share = max(self.seconds / 20, 5.0)
-        while time.time() < until:
+        share, was = max(self.seconds / 20, 5.0), g.deadline
+        while time.time() < end:
+            until, g.deadline = end, was
             open_ = self.open()
             if not any(g.is_goal(d) for d, _ in open_):
                 break
@@ -3414,8 +3486,15 @@ class Search:
                 self.stats["not_followed"] += 1
                 continue
             m, f, real = got
+            # (what is asked of a run needs the run followed, and that
+            # may take a turn's time by itself: one of a hundred thousand
+            # decisions.  There is as much time then to ask as following
+            # it took; who shares out the turns counts what one has more)
+            until = max(end, min(g.t0 + self.seconds,
+                                 2 * time.time() - t_run))
+            g.deadline = max(was, until)
             self.gone |= set(real)
-            was = dict(self.stats)
+            had = dict(self.stats)
             self.met(m, real, open_)
             self.longer(w, f, m)
             ak = Asker(m, z3)
@@ -3449,7 +3528,7 @@ class Search:
                             or (x[2], x[3]) in ways),
                            key=lambda x: (-worth.get((x[2], x[3]), 0),
                                           not g.is_goal(x[2])))
-            stop = min(until, time.time() + share)
+            stop = min(until, time.time() + max(share, until - end))
             self.asks(w, f, m, ak, goals, stop, until)
             self.written(w, f, m, real, self.open(), until, ways)
             if rest:
@@ -3463,8 +3542,8 @@ class Search:
                 f"{len(goals)} to turn, {len(ak.times)} questions, "
                 f"{time.time() - t_run:.1f} s in all"
                 + (", its time was up" if time.time() > stop else "") + "; "
-                f"{self.stats['runs'] - was['runs']} runs made, "
-                f"{self.stats['kept'] - was['kept']} kept, "
+                f"{self.stats['runs'] - had['runs']} runs made, "
+                f"{self.stats['kept'] - had['kept']} kept, "
                 f"{len(self.new)} to go on from; {len(g.covered)} outcomes")
             if w.depth:
                 self.stats["t_on"] += time.time() - t_run
