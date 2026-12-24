@@ -507,7 +507,15 @@ class Reach:
             return self.unknown(dst, m)
         v = self.value(src, m)
         new = TOP
-        if v is not None and is_in(v[0]) and len(v[0][1]) <= 64:
+        if v is not None and is_in(v[0]) and "f" in src and "f" in dst \
+                and tuple(v[1]) == tuple(tattr) and v[1][0] in (
+                    DISPLAY, PACKED, BINARY, COMP5) \
+                and "off" not in src and "off" not in dst \
+                and all(len(d) == ps[0][2] for d in v[0][1]):
+            # (from a number to one of the same description cobc copies
+            # the bytes: what is no digit stays what it is)
+            new = v[0]
+        elif v is not None and is_in(v[0]) and len(v[0][1]) <= 64:
             try:
                 new = ("in", frozenset(
                     self.converted(d, v[1], v[2], tattr, ps[0][2])
@@ -868,7 +876,20 @@ class Reach:
                 break
         return list(by.values())
 
+    def says(self, m, item, lit):
+        """What goes with an item's literal in m; None: the item cannot
+        hold it there, so there is nothing it could go with"""
+        if not could_be(m.read(self.init, *item), lit):
+            return None
+        return {c: v for c, v in (m.why.get((item, lit)) or {}).items()
+                if v != TOP}
+
     def same(self, a, b):
+        """Nothing is known otherwise in a than in b: neither of the
+        items nor of what goes with their literals.  (A loop is gone
+        through until this is so.  What goes with a literal after its
+        first turn may no longer go with it after the second, although
+        the items look the same.)"""
         ka = {self.case_of(m): m for m in a}
         kb = {self.case_of(m): m for m in b}
         if set(ka) != set(kb):
@@ -877,6 +898,9 @@ class Reach:
             n = kb[k]
             for c in set(m.cells) | set(n.cells):
                 if m.read(self.init, *c) != n.read(self.init, *c):
+                    return False
+            for key in set(m.why) | set(n.why):
+                if self.says(m, *key) != self.says(n, *key):
                     return False
         return True
 
@@ -894,7 +918,12 @@ class Reach:
             for c in set(m.cells) | set(o.cells):
                 if m.read(self.init, *c) != o.read(self.init, *c):
                     cells[c] = TOP
-            out.append(Mem(cells, m.why))
+            why = {}
+            for key, facts in m.why.items():
+                was = self.says(o, *key)
+                why[key] = facts if was is None else {
+                    c: v for c, v in facts.items() if was.get(c) == v}
+            out.append(Mem(cells, why))
         return self.tidy(out)
 
     # ------------------------------------------------ statements
@@ -1056,13 +1085,20 @@ class Reach:
         for w in b.get("whens", []):
             if "if" not in w:
                 continue
-            yes = []
+            yes, no = [], False
             for m in ms:
-                t, _ = self.cond(w["if"], m)
+                t, f = self.cond(w["if"], m)
                 if t is not None:
                     yes.append(t)
+                no = no or f is not None
             if yes and d is not None:
                 self.possible.add((d, True))
+            # (a WHEN of a serial SEARCH is a decision itself)
+            n = w.get("id")
+            if n is not None and n >= 0:
+                self.seen.add(n)
+                self.possible |= {(n, o) for o, so in ((True, yes),
+                                                       (False, no)) if so}
             out += self.body(w.get("then"), self.tidy(yes), jumps, depth, d)
         if d is not None:
             self.possible.add((d, False))

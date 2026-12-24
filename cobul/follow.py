@@ -1025,7 +1025,7 @@ class Asker:
 
     def __init__(self, m, z3, seconds=2.0):
         self.m, self.z3, self.seconds = m, z3, seconds
-        self.conv = T.ToZ3(z3, z3.Context())
+        self.conv = T.ToZ3(z3, T.workspace(z3))
         self.ctx = self.conv.ctx
         self.stats = {"sat": 0, "unsat": 0, "unknown": 0, "quick": 0,
                       "live": 0, "pinned": 0, "let_go": 0}

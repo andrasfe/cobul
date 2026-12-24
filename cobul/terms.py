@@ -13,7 +13,9 @@ expression of the Z3 solver.
 """
 from __future__ import annotations
 
+import gc
 import time
+import weakref
 
 
 class N:
@@ -802,6 +804,39 @@ WIDTH = 72          # bits of a whole number in the solver: 18 digits, signed
 
 
 FLAT = 64           # parts of one conjunction that are said in one
+
+
+_gone = []              # workspaces that nothing uses any more
+_kind = {}
+
+
+def workspace(z3):
+    """A Z3 context of its own, for the conditions of one run.
+
+    It is freed when a collection of garbage is over, not while it goes
+    on.  A run, its conditions and their context refer to each other, so
+    they are garbage together, and Python may take the context first.
+    What Z3 then still finds in it, it takes apart in a time that grows
+    with the square of its size: more than a minute for a run of some
+    hundred decisions."""
+    kind = _kind.get(z3)
+    if kind is None:
+        class kind(z3.Context):
+            def __del__(self):
+                pass            # (its conditions may still need it)
+
+        def swept(phase, info, free=z3.z3core.Z3_del_context):
+            while phase == "stop" and _gone:
+                try:
+                    free(_gone.pop()[0])
+                except IndexError:
+                    return      # (another thread had it)
+        gc.callbacks.append(swept)
+        _kind[z3] = kind
+    ctx = kind()
+    # (the handler of its errors has to live as long as it does)
+    weakref.finalize(ctx, _gone.append, (ctx.ctx, ctx.eh)).atexit = False
+    return ctx
 
 
 class ToZ3:

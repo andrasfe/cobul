@@ -387,7 +387,7 @@ def solved(z3, mr, out, hard, note=lambda *a: None):
         c = mr.lim.get(i)
         if c is not None:
             lims[id(c)] = c
-    conv = Told(z3, z3.Context())
+    conv = Told(z3, T.workspace(z3))
     ctx = conv.ctx
     roots = [c for c in (*conds, *lims.values()) if type(c) is T.N]
     conv.add(roots)

@@ -48,7 +48,7 @@ PASS = 6.0              # seconds for one table, the first time
 CUT = 4000              # events looked at of a run that does not end
 DEEP = 3                # loops one after the other such a run is led out of
 LEAST = 0.1             # of a turn's time, for each search
-OWES = 1 / 3            # of a round, a search may wait for what it owes
+OWES = 1 / 2            # of the turns' time, one may wait for what it owes
 RUNS = 40               # runs whose places are asked from, at one time
 SAME = 3                # times an outcome's answers did not take it
 
@@ -468,7 +468,7 @@ class Tables:
         z3 = self.search.z3
         if m.conv is None:
             # (one for all questions of a table: they share most of it)
-            m.conv = AN.Told(z3, z3.Context())
+            m.conv = AN.Told(z3, T.workspace(z3))
         conv = m.conv
         # (what a table says may be millions of terms: to put them to the
         # solver has as long as the question itself, and counts as one)
@@ -625,7 +625,8 @@ def in_turns(g, steps, seconds, paid):
     seconds each had, what the next round is told: see kept.save()).
     paid: what the round before told."""
     n = len(steps)
-    end, idle = g.t0 + seconds, 0
+    # (to run the witnesses given may take a good part of the round)
+    begun, end, idle = time.time(), g.t0 + seconds, 0
     part = n * max(seconds / 40, 4.0)
     # (half of what the round before says: this one is to see for itself)
     found, spent = [0.0] * n, [1.0] * n
@@ -651,7 +652,7 @@ def in_turns(g, steps, seconds, paid):
                         rate[i] / sum(rate))
             t0, was, mine = time.time(), len(g.covered), part * share
             if over[i] >= mine and not took[i] \
-                    and t0 > g.t0 + seconds * OWES:
+                    and t0 > begun + (end - begun) * OWES:
                 # (what it owes from the round before is let go: none is
                 # left out of a round, there are new runs to look at)
                 over[i] = 0.0

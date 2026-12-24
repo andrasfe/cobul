@@ -595,7 +595,7 @@ class Unroll(FL.Follow):
         if self.conv is None:
             z3 = self.z3
             if self.zctx is None:
-                self.zctx = z3.Context()
+                self.zctx = T.workspace(z3)
             # (what was given before the first input that can still be
             # asked for is what it is: a constant to the solver)
             if self.zshare is None:

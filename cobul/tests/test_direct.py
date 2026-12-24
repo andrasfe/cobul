@@ -452,6 +452,58 @@ def test_nothing_called_unreachable_is_reached(cbtrn01c):
     assert "WRONG" not in (out / "logs" / "witgen.log").read_text()
 
 
+@pytest.mark.parametrize("name, never", [
+    ("TILLROLL", 0), ("PIGEONS", 0), ("COPYNUM", 1), ("SOLVE", None)])
+def test_what_is_called_impossible_is_not_taken(tmp_path_factory, name,
+                                                never):
+    """reach.py errs to one side only.  programs/TILLROLL.cbl sets a
+    switch in a loop, at a line where in the first round nothing has been
+    bought yet, and PIGEONS has one like it: what goes with the switch has
+    to be asked in every round until it no longer changes, not only until
+    the items do not.  COPYNUM moves what is no number to an item of the
+    same description, which has its bytes then.  In SOLVE a WHEN of a
+    serial SEARCH is a decision itself."""
+    out, _ = search(tmp_path_factory, "never", own_program(name),
+                    method="units", seconds=10)
+    said = re.findall(r"unreachable: (\d+) outcomes are taken by no input",
+                      log_of(out))
+    assert len(said) == 1 and never in (None, int(said[0]))
+    assert "WRONG" not in log_of(out)
+
+
+def test_a_workspace_of_the_solver_is_freed_after_what_is_in_it():
+    """A run, its conditions and their Z3 context are garbage together.
+    Freed first, the context takes a time that grows with the square of
+    what is in it (these: 12 s)."""
+    z3 = pytest.importorskip("z3")
+    import gc
+    import time
+    import weakref
+
+    import terms
+
+    class Run:
+        pass
+
+    gc.disable()
+    try:
+        run = Run()
+        run.itself, run.ctx, run.conditions = run, terms.workspace(z3), []
+        x = z3.BitVec("x", 32, run.ctx)
+        for i in range(10000):
+            x = x * 3 + z3.BitVec(f"v{i % 50}", 32, run.ctx) ^ (x + i)
+            run.conditions.append(x)
+        gone = weakref.ref(run.ctx)
+        t0 = time.time()
+        del run, x
+        assert gone() is not None
+        gc.collect()
+        assert gone() is None and not terms._gone
+        assert time.time() - t0 < 3
+    finally:
+        gc.enable()
+
+
 def test_a_cics_program(tmp_path_factory):
     _, summary = search(tmp_path_factory, "cosgn00c",
                         CARDDEMO_DIR / "cbl" / "COSGN00C.cbl",
@@ -1358,7 +1410,7 @@ def test_a_round_leaves_no_search_out(monkeypatch):
     told = {"finds": [90, 10, 0], "owes": [0, 60, 500]}
     total, took, paid = units.in_turns(g, steps, 600, told)
     owed = [at for name, at in order if name == "owes"]
-    assert order[0] == ("finds", 0.0) and 200 <= owed[0] < 300, order
+    assert order[0] == ("finds", 0.0) and 200 <= owed[0] < 400, order
     assert total[0] == 0 < total[1] and took[1] > took[0] >= 100
     assert paid["owes"][2] > 0 == paid["finds"][2]
     # (with nothing told, in the order given)

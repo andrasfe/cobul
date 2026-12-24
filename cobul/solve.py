@@ -2516,7 +2516,7 @@ class Solver:
         if got is None:
             z3 = self.z3
             if self._conv is None:
-                self._conv = T.ToZ3(z3, z3.Context())
+                self._conv = T.ToZ3(z3, T.workspace(z3))
             conv = self._conv
             roots = [cond]
             for i in {n.a[0] for n in T.cone(roots) if n.op == "var"}:
@@ -2628,7 +2628,7 @@ class Solver:
         deadline = time.time() + seconds
         # what was converted for another question is still there
         if self._conv is None:
-            self._conv = T.ToZ3(z3, z3.Context())
+            self._conv = T.ToZ3(z3, T.workspace(z3))
         conv = self._conv
         ctx = conv.ctx
         roots = [goal]
