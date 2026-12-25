@@ -408,6 +408,13 @@ class Graph:
             self.held = sum(len(t) for t in self._ret.values())
 
 
+def limit(m):
+    """Which of the limits a pass of the model m came to (terms.py
+    raises the same for both)."""
+    return "its time was up" if time.time() >= m.by \
+        else "its terms were too many"
+
+
 class Stop(Exception):
     pass
 
@@ -1794,6 +1801,8 @@ def leave_(search, w, f, real, new, log, end, first):
                 solve.deep(m.run, by=m.by)
             except Stop:
                 pass
+            except TimeoutError:
+                m.why = limit(m)
             except Exception as e:      # noqa: BLE001
                 m.why = f"{type(e).__name__}: {e}"
             got = m.why == "the run ended" and not m.loops and m.changed
@@ -1871,6 +1880,8 @@ def relight(search, w, f, real, at, until=None):
         solve.deep(m.run, by=m.by)
     except Stop:
         pass
+    except TimeoutError:
+        m.why = limit(m)
     except Exception as e:          # noqa: BLE001
         m.why = f"{type(e).__name__}: {e}"
     if not m.phantoms or not m.changed:
@@ -2014,6 +2025,8 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
             solve.deep(m.run, by=m.by)
         except Stop:
             pass
+        except TimeoutError:
+            m.why = limit(m)
         except Exception as e:      # noqa: BLE001
             m.why = f"{type(e).__name__}: {e}"
         # (an answer: the gate's outcome is had, and the run is not
