@@ -3475,6 +3475,11 @@ def main(argv=None) -> int:
     ap.add_argument("--skip-paragraphs", metavar="REGEX",
                     help="the decisions of paragraphs whose name matches "
                     "do not count and are not aimed at")
+    ap.add_argument("--original", metavar="FILE",
+                    help="the source as it was before a tool put code "
+                    "around it and into it (a harness, marks): only the "
+                    "decisions that it has too count and are aimed at "
+                    "(own.py)")
     ap.add_argument("--no-context", action="store_true",
                     help="with --method units: without the map of the "
                     "program's context (context.py) and the search that goes "
@@ -3558,6 +3563,18 @@ def main(argv=None) -> int:
     interrupted = False
     g.open()
     g.goals = goals_of(g.table, a.goal_lines, a.skip_paragraphs)
+    if a.original:
+        import own
+        mine, lost = own.own(g.table, a.original, a.include)
+        g.goals = mine if g.goals is None else g.goals & mine
+        if not g.goals:
+            raise SystemExit(f"witgen: no decision of {g.program} is on a "
+                             f"line that {a.original} has too")
+        if lost:
+            g.log(f"{len(lost)} tests of {a.original} are not in the program "
+                  "that was compiled: nothing can reach them")
+            for para, line in lost:
+                g.log(f"   not there: in {para or 'its beginning'}: {line}")
     if g.goals is not None:
         g.log(f"{len(g.goals)} of {len(g.table.decisions)} decisions are "
               f"asked for; the others are run and not counted")

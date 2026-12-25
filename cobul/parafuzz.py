@@ -81,6 +81,7 @@ class Table:
         self.fields = data["fields"]
         self.paragraphs = data["paragraphs"]
         self.decisions = data.get("decisions", [])
+        self.sources = data.get("sources", [])
         self.para_by_name = {p["name"]: p for p in self.paragraphs if p["name"]}
         self.children = {}
         for f in self.fields:

@@ -1738,7 +1738,7 @@ the same way on this machine: the same 89 tests fail in both, all of them
 because the macOS linker prints a deprecation warning for every module it
 builds.
 
-### Code that is not the program's own (`--skip-paragraphs`, `--goal-lines`)
+### Code that is not the program's own (`--original`, `--skip-paragraphs`, `--goal-lines`)
 
 A program is often compiled with code that is not its own: a harness that
 stands in for its files and sets its items, routines a generator added.
@@ -1748,7 +1748,11 @@ it covers the harness, and spends its turns there.
 
 `witgen.goals_of` makes the set of decisions that are asked for, from a
 regular expression for the paragraphs that are not the program's or from
-the lines of the source that are. Nothing else changes in how a run is
+the lines of the source that are; `own.py` makes it from the source as it
+was before the other code was put in (`--original`): a line counts if the
+same paragraph there has it, as often as it does. (A list made by other
+means is easily wrong, and what is not on it is neither aimed at nor
+missed.) Nothing else changes in how a run is
 made: every decision is still run and can be turned, since the way to the
 program's own leads through the others. What changes is what is aimed at:
 

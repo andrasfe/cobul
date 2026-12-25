@@ -136,6 +136,7 @@ A program with parameters gets a driver of its own, `WITRUN`.
 | `--scan-from FILE` | | the `witnesses.jsonl` of an earlier run, for `--scan` |
 | `--skip-paragraphs REGEX` | | the decisions of paragraphs whose name matches are not counted and not aimed at. For a program with code around it that is not its own. Section 8a, step 7 |
 | `--goal-lines LINES` | | the same by lines: `120-3400,3900-4100`, or `@FILE` with such a list. Only decisions on these lines of the source count |
+| `--original FILE` | | the same by the source as it was before that code was put in: only decisions that it has too count |
 | `--ends NAME` | `CEE3ABD`, `ILBOABN0` | a program whose `CALL` does not return, such as an abend routine: the run ends there. Repeatable; adds to the two |
 | `--bufsize N` | 2000 | CICS: how many bytes of the communication area are an input. Make it at least the length of the program's `DFHCOMMAREA` |
 | `--program NAME` | the `PROGRAM-ID` in the source | |
@@ -969,12 +970,17 @@ has 279. To count and aim at the program's own:
 ```
 cobul/witgen.py --method direct --skip-paragraphs '^MOCK-' ...
 cobul/witgen.py --method direct --goal-lines 120-3400,3900-4100 ...
+cobul/witgen.py --method units --original PROG.before.cbl ...
 ```
 
 `--skip-paragraphs` takes a regular expression for the names of the
 paragraphs that are not the program's; `--goal-lines` the lines of the
-source that are (`@FILE` reads the list from a file). Everything is still
-run, and a decision that is not asked for is still turned when the way to
+source that are (`@FILE` reads the list from a file). A harness often puts
+tests among the program's own statements too; where the source as it was
+before is there, `--original` with it says best what is the program's: the
+decisions on lines that it has too, paragraph by paragraph. The log then
+also names the tests the harness left out, which no input can reach.
+Everything is still run, and a decision that is not asked for is still turned when the way to
 one that is leads through it; it is only not counted, not listed as open,
 and tried after what is asked for. The report then has a second line:
 
