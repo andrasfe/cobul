@@ -326,14 +326,18 @@ class Clear:
     def go(self, key, until):
         """An outcome is tried from the run nearest to it.  Did it get
         anything ("nearer": less is in the way than was)?  None where
-        there is no run to try it from."""
+        there is no run to try it from, "late" where the search was at
+        its end before a step was made: that is no try."""
         from follow import child_of
         s, g = self.s, self.s.g
         got = self.start(key)
         if got is None:
             return None
         w, way = got
-        self.tried.add((key, w.key()))
+        end, begun, at_first = g.t0 + s.seconds, time.time(), w.key()
+        if begun + self.cost >= end:
+            return "late"
+        self.tried.add((key, at_first))
         self.hard = set()
         self.stats["tried"] += 1
         s.tell(key, "x_tried" if self.map else "c_tried")
@@ -341,10 +345,9 @@ class Clear:
         # (each step has fewer in the way than the one before: what is
         # begun is not cut by the end of a turn, only to begin anew in
         # the next; units.run() has the time given back)
-        until = max(until, min(g.t0 + s.seconds,
-                               time.time() + s.seconds * GOES_ON))
+        until = max(until, min(end, time.time() + s.seconds * GOES_ON))
         while steps < STEPS and time.time() < until \
-                and time.time() + self.cost < g.t0 + s.seconds:
+                and time.time() + self.cost < end:
             t0 = time.time()
             was, w.depth = getattr(w, "depth", 0), 1
             fol = s.followed(w)
@@ -402,6 +405,10 @@ class Clear:
         if steps:
             s.tell(key, "x_steps" if self.map else "c_steps", steps)
         ok = key in g.covered
+        if not steps and not ok and time.time() >= end \
+                and end - begun < s.seconds * GOES_ON:
+            self.tried.discard((key, at_first))
+            return "late"
         self.stats["took"] += ok
         if ok:
             self.nearer.pop(key, None)
@@ -423,6 +430,8 @@ class Clear:
             if key in self.s.g.covered:
                 continue
             got = self.go(key, until)
+            if got == "late":
+                break
             if got is False:
                 self.failed[key] = self.failed.get(key, 0) + 1
             elif got is None:
