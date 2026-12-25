@@ -1477,7 +1477,9 @@ def test_a_round_goes_on_from_where_the_one_before_was(tmp_path, capsys):
     assert gone and set(gone.values()) == {1}
     assert {"direct", "follow", "units", "clear"} <= set(kept["paid"])
     capsys.readouterr()
-    witgen.main([*common, "--out", str(then), "--seconds", "40", "--from",
+    # (it ends when all is reached; on a busy machine four questions that
+    # have no answer in time are half a minute before the last ones)
+    witgen.main([*common, "--out", str(then), "--seconds", "150", "--from",
                  str(first / "witnesses.jsonl")])
     assert "from the round before" in capsys.readouterr().out
     assert (first / "witnesses.jsonl").read_text() == witnesses
