@@ -68,6 +68,8 @@ LAPS = 300              # times round a loop when no more records are given
 AGAIN = 40              # times round a loop that is to be left and is not
 FEW_TIMES = 10          # ... on the first passes of leave()
 PASSES = 8              # passes for one gate from one run
+OTHERS = 4              # ... made again, one choice of theirs left as it was
+LETS = 2                # ... and such choices, at most
 GATE_SECONDS = 3.0      # ... and their time, at least
 WRITERS = 4             # ways that write what a decision tests, tried for it
 DEEP = 5                # outcomes gone toward in a row, the gate with them
@@ -429,7 +431,9 @@ class Unroll(FL.Follow):
 
     def __init__(self, program, start, results, entry=(), real=None, *,
                  graph, targets, z3, there=True, records=RECORDS,
-                 seconds=PASS_SECONDS, stmts=(), had=(), put=None):
+                 seconds=PASS_SECONDS, stmts=(), had=(), put=None, let=()):
+        self.let = let              # numbers of choices that are left as the
+        #                             values say (see unroll(), others)
         self.stmts = stmts          # what each result was for: (file,
         #                             statement), or None for a call
         self.status_of = had        # the status each result had, or None
@@ -925,6 +929,8 @@ class Unroll(FL.Follow):
                 f"decision {n}"
             raise Stop
         went = v
+        if not keep and k in self.let and dv < INF:
+            keep = True
         if not keep:
             if self.repair(T.inv(c) if v else c):
                 went = not v
@@ -982,6 +988,8 @@ class Unroll(FL.Follow):
             is_ok = True
         keep, dv, do = self.choose(ok if is_ok else on, on if is_ok else ok)
         went = is_ok
+        if k in self.let:
+            keep = True
         if keep is False:
             goal = (exc if not known(exc) else T.inv(good)) if is_ok else good
             if self.repair(goal):
@@ -1745,7 +1753,8 @@ def leave(search, w, f, real, new, log=None, until=None, first=()):
     f = bare(f)
     if search.static is None:
         return None
-    end = time.time() + 3 * max(PASS_SECONDS, search.seconds / 100)
+    end = time.time() + 3 * search.slow * max(PASS_SECONDS,
+                                              search.seconds / 100)
     end = end if until is None else min(end, until - 0.5)
     for _ in range(BACK + 1):
         w2, deaf = leave_(search, w, f, real, new, log, end, first)
@@ -1774,7 +1783,7 @@ def leave_(search, w, f, real, new, log, end, first):
     graph = search.graph
     graph.forget()
     had = [r.get("status") for r in f.results]
-    one = max(PASS_SECONDS, search.seconds / 100)
+    one = search.slow * max(PASS_SECONDS, search.seconds / 100)
     # (each way to go about it for a few rounds first: one that gets
     # out does so soon, one that does not goes round for good)
     modes = [(True, first), (False, first), (True, ())] if first else \
@@ -1988,6 +1997,14 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
     base = [*before, target]
     qs = [[(t, base, some) for t in modes], [], [], [], []]
     seen, n_pass = {tuple(base)}, 0
+    # What a pass turned on its way was the nearest way to what it went
+    # toward, and may be what kept it from what came after: a record
+    # made to say that it is the last leaves a routine at once, and
+    # nothing is read after it.  Such a pass is made again with one of
+    # the choices it turned left as it was, the last first, and that
+    # one again with another: the ways that are nearest but for one
+    # place, then but for two.
+    others, n_other = [], 0
     why, ways, grown = {}, search.uways, set()
     turned = set()      # (decision, outcome, what stood against it there)
     for chain in reversed(first):
@@ -2007,10 +2024,18 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
     # search's where that is more)
     one = max(PASS_SECONDS, search.seconds / 200)
     most = max(GATE_SECONDS, search.seconds / 100)
-    while any(qs) and n_pass < (passes or PASSES) and time.time() < began + most:
+    while (any(qs) and n_pass - n_other < (passes or PASSES)
+           or others and n_other < 2 * (passes or PASSES)) \
+            and time.time() < began + most:
         if until is not None and time.time() > until - 0.5:
             break
-        there, targets, records = next(q for q in qs if q).pop(0)
+        if others and (n_other < n_pass - n_other or not any(qs)
+                       or n_pass - n_other >= (passes or PASSES)):
+            there, targets, records, let = others.pop(0)
+            n_other += 1
+        else:
+            there, targets, records = next(q for q in qs if q).pop(0)
+            let = ()
         n_pass += 1
         T.reset()
         t0 = time.time()
@@ -2018,7 +2043,7 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
             m = Unroll(p, {k: list(v) for k, v in start.items()}, results,
                        entry, real, graph=graph, targets=targets,
                        z3=search.z3, there=there, records=records,
-                       seconds=one, stmts=stmts, had=had, put=put)
+                       seconds=one, stmts=stmts, had=had, put=put, let=let)
         except solve.Unsupported:
             return None
         try:
@@ -2052,15 +2077,21 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
                 f"{'true' if target[1] else 'false'}: pass {n_pass}"
                 + (", records there" if there else ", as the run")
                 + (f" by way of {targets[:-1]}" if len(targets) > 1 else "")
+                + (f", choices {let} left as they were" if let else "")
                 + ": " + ("an answer; " if got else "") + m.why + "; "
                 f"{len(m.phantoms)} records that do not exist, "
                 f"{len(m.choices)} choices "
                 f"({sum(1 for c in m.choices if c[4])} asked), "
                 f"{m.nq} questions, {time.time() - t0:.2f} s")
-        if step and not got and part is None and m.changed \
-                and 0 < m.ti == len(targets) - 1:
+        if step and not got and m.changed \
+                and 0 < m.ti == len(targets) - 1 \
+                and (part is None or part.loops and not m.loops):
             part = FL.child_of(p, m, given_as(m, f, put), m.answer())
-            part.step = targets[-2]
+            part.step, part.loops = targets[-2], m.loops
+        if not got and len(let) < LETS:
+            others += [(there, targets, records, (*let, k)) for k in [
+                c[0] for c in m.choices if c[2] != c[3]
+                and c[0] > max(let, default=-1)][:-OTHERS - 1:-1]]
         if got:
             if not m.changed:
                 return None

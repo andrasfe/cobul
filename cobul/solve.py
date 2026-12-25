@@ -632,6 +632,57 @@ class Machine:
             no = self.body(x["else"], no, jumps)
         return join(yes, no)
 
+    # (What calls itself is a method or is let go of when it is done: a
+    # function inside another that calls itself refers to itself, and all
+    # that it knows, a whole run's terms, would be there until the next
+    # full collection of garbage, which is a rare thing: witgen's
+    # collect_seldom().)
+
+    def whens(self, items, s, jumps):
+        """SEARCH: (what found something and did it, the rest)"""
+        out = None
+        for w in items:
+            if s is None or "if" not in w:
+                break
+            yes, s = self.decision(w["id"], w["if"], s)
+            if yes is not None:
+                out = join(out, self.body(w["then"], yes, jumps))
+            if s is not None and w["else"]:
+                more, s = self.whens(w["else"], s, jumps)
+                out = join(out, more)
+        return out, s
+
+    def less(self, c):
+        """SEARCH ALL: is the entry looked at before the one wanted?"""
+        if "and" in c:
+            first, *rest = c["and"]
+            return self.either_way(first, self.less(first), self.less(
+                {"and": rest} if len(rest) > 1 else rest[0]))
+        return lambda t: self.condition({**c, "cmp": "<"}, t)
+
+    def halves(self, x, w, put, head, tail, s, jumps):
+        """SEARCH ALL, between two entries"""
+        if s is None:
+            return None
+        if head >= tail - 1:
+            return self.body(x["at_end"], s, jumps)
+        at = (head + tail) // 2
+        s = self.act(put(lambda v: at), x, s)
+        found, s = self.whens([w], s, jumps)
+        if s is None:
+            return found
+        try:
+            c = self.less(w["if"])(s)
+        except (Unsupported, KeyError) as e:
+            self.give_up(s, f"line {self.line}: SEARCH ALL: {e}")
+            return found
+        for way, h, t in ((c, at, tail), (T.inv(c), head, at)):
+            g = T.both(s.guard, way)
+            if g is not False:
+                found = join(found, self.halves(x, w, put, h, t, s.fork(g),
+                                                jumps))
+        return found
+
     def search(self, x, s, jumps):
         """SEARCH and SEARCH ALL, looking at the same entries in the same
         order as the compiled program"""
@@ -639,20 +690,6 @@ class Machine:
         if idx is None or "f" not in idx:
             self.give_up(s, "SEARCH without an index")
             return None
-
-        def whens(items, s):
-            """(what found something and did it, the rest)"""
-            out = None
-            for w in items:
-                if s is None or "if" not in w:
-                    break
-                yes, s = self.decision(w["id"], w["if"], s)
-                if yes is not None:
-                    out = join(out, self.body(w["then"], yes, jumps))
-                if s is not None and w["else"]:
-                    more, s = whens(w["else"], s)
-                    out = join(out, more)
-            return out, s
 
         def put(v):
             def do(t):
@@ -671,7 +708,7 @@ class Machine:
                     out = join(out, self.body(x["at_end"], yes, jumps))
                 if s is None:
                     return out
-                found, s = whens(x["whens"], s)
+                found, s = self.whens(x["whens"], s, jumps)
                 out = join(out, found)
                 if s is not None:
                     s = self.act(put(lambda v: T.math("+", v, 1)), x, s)
@@ -683,35 +720,7 @@ class Machine:
             self.out_of_table(s.guard)
             return out
 
-        def less(c):
-            """Is the entry looked at before the one that is wanted?"""
-            if "and" in c:
-                first, *rest = c["and"]
-                return self.either_way(first, less(first), less(
-                    {"and": rest} if len(rest) > 1 else rest[0]))
-            return lambda t: self.condition({**c, "cmp": "<"}, t)
         w, = [{**w, "id": x["id"]} for w in x["whens"] if "if" in w]
-
-        def halves(head, tail, s):
-            if s is None:
-                return None
-            if head >= tail - 1:
-                return self.body(x["at_end"], s, jumps)
-            at = (head + tail) // 2
-            s = self.act(put(lambda v: at), x, s)
-            found, s = whens([w], s)
-            if s is None:
-                return found
-            try:
-                c = less(w["if"])(s)
-            except (Unsupported, KeyError) as e:
-                self.give_up(s, f"line {self.line}: SEARCH ALL: {e}")
-                return found
-            for way, h, t in ((c, at, tail), (T.inv(c), head, at)):
-                g = T.both(s.guard, way)
-                if g is not False:
-                    found = join(found, halves(h, t, s.fork(g)))
-            return found
         n = x["max"]
         if x["depending"]:
             v = self.value(self.operand(x["depending"], s), s)[0]
@@ -719,7 +728,7 @@ class Machine:
                 self.give_up(s, "SEARCH ALL of a table of unknown length")
                 return None
             n = v
-        return halves(0, n + 1, s)
+        return self.halves(x, w, put, 0, n + 1, s, jumps)
 
     def either_way(self, first, a, b):
         """a, or b where the first condition holds"""
@@ -746,6 +755,7 @@ class Machine:
             if any(x is not y for x, y in zip(new, m)):
                 s.mem[base] = new
                 s.mine.add(base)
+        one = None                  # (it refers to itself: see search())
 
     def once(self, x, s, jumps):
         if "from" in x:
@@ -1632,6 +1642,7 @@ class Machine:
                     s.write(base, f["offset"] + at, list(self.c.move(
                         (fig, (ALL, 0, 0, CONSTANT)), b"0" * f["size"], a)))
         each(f, shift, True)
+        each = None                 # (it refers to itself: see search())
         return s
 
     # -- comparisons
@@ -3066,7 +3077,12 @@ def deep(fn, *a, by=None):
             t.join(0.2)
     finally:
         T.UNTIL[0] = was
-    ok, r = out[0]
+    ok, r = out.pop()
     if not ok:
-        raise r
+        try:
+            raise r
+        finally:
+            # (its traceback has this frame, and the frames of the run,
+            # with all its terms: they are let go of with it)
+            r = None
     return r

@@ -1920,6 +1920,65 @@ def test_a_program_that_sees_its_input_end_is_given_more(tmp_path_factory):
     assert summary["stats"]["real_mismatch"] == 0
 
 
+def test_runs_that_do_not_end_wait_for_their_turn(tmp_path_factory):
+    """programs/BELLHOP.cbl goes on for good until a note says that there
+    are no more guests, and with no cards left nobody says so: nearly
+    every run is one that does not end.  They are given an end in a part
+    of the time, the best first, and the search has the rest.  What is
+    behind the loop wants a guest in one round and the note in the next:
+    a card put in between, that is not made the last one though that is
+    the nearest way out of the routine that reads it (unroll()'s others).
+    (Open stays what two guests and the note after them give.)"""
+    pytest.importorskip("z3")
+    _, summary = search(
+        tmp_path_factory, "bellhop", own_program("BELLHOP"),
+        method="units", seconds=90, more=(
+            "--skip-paragraphs", "^(NEXT-CARD|SEEK-CARD|TAKE-NOTES)$"))
+    assert summary["goal_outcomes_possible"] == 44
+    assert summary["goal_outcomes_covered"] >= 43
+    assert summary["stats"]["real_mismatch"] == 0
+
+
+def test_a_run_that_was_followed_is_let_go_of(tmp_path, monkeypatch):
+    """The terms of a run followed are gigabytes with a large program.
+    Nothing a model has refers to the model: it is gone when nobody uses
+    it, not at some collection of garbage (here there is none).  And of
+    the runs made only so many are remembered."""
+    pytest.importorskip("z3")
+    import gc
+    import weakref
+    import direct
+    import follow
+    import witgen
+    models, most, made = [], [0], follow.Follow.__init__
+
+    def init(self, *a, **k):
+        models[:] = [r for r in models if r() is not None]
+        most[0] = max(most[0], len(models))
+        models.append(weakref.ref(self))
+        most.append(1)
+        made(self, *a, **k)
+    monkeypatch.setattr(follow.Follow, "__init__", init)
+    monkeypatch.setattr(direct, "SHOWN", 20000)
+    was = gc.isenabled()
+    gc.disable()
+    try:
+        witgen.main(["--source", str(own_program("BELLHOP")), "--out",
+                     str(tmp_path / "out"), "--method", "units",
+                     "--seconds", "30", "--seed", "1", "--solvers", "0",
+                     "--skip-paragraphs",
+                     "^(NEXT-CARD|SEEK-CARD|TAKE-NOTES)$"])
+    finally:
+        if was:
+            gc.enable()
+    assert len(most) > 8            # (so many were followed)
+    # (one that asks for what a routine gives has a model of each of
+    # its requests beside it)
+    assert most[0] <= 4
+    rep = json.loads((tmp_path / "out" / "report.txt.json").read_text())
+    assert rep["goal_outcomes_covered"] >= 30
+
+
 def test_units_of_a_proxy_do_what_the_program_does(tmp_path_factory, capsys):
     """cobc -fcobul-proxy: a second program from the same source, whose
     paragraphs are run one at a time (proxy.py).  From the states real

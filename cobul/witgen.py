@@ -48,6 +48,7 @@ from __future__ import annotations
 import functools
 import gc
 import gzip
+import hashlib
 import json
 import os
 import random
@@ -143,10 +144,17 @@ class Witness:
         w.parents = [self.id]
         return w
 
-    def key(self):
+    def text(self):
+        """All that a run is given, as text"""
         return json.dumps([self.entry, self.results]
                           + ([self.rules] if self.rules else []),
                           sort_keys=True)
+
+    def key(self):
+        """(a digest of that: a search asks for the key of a hundred
+        thousand runs and keeps it, and a tape may be a hundred thousand
+        bytes)"""
+        return hashlib.blake2b(self.text().encode(), digest_size=16).digest()
 
 
 class still:
@@ -163,17 +171,19 @@ class still:
             gc.enable()
 
 
+MANY = 5_000_000        # objects: some hundred megabytes
+
+
 def collect_seldom(share=0.05):
     """Full collections of garbage take this share of the time at most.
     They look at all there is, which grows as the search goes on: some
     seconds each, and Python makes one every few.  One is made sooner
-    when the process has grown by a quarter since the last."""
-    import resource
+    when there is twice as much as after the last.  (Of what there is
+    now: the most memory the process ever had only goes up, and what it
+    was allowed to let lie went up with it.)"""
     young, some, all_ = gc.get_threshold()
     at = {"began": 0.0, "due": 0.0, "size": 0}
-
-    def size():
-        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    size = sys.getallocatedblocks
 
     def turned(phase, info):
         now = time.time()
@@ -185,7 +195,7 @@ def collect_seldom(share=0.05):
                 at["size"] = size()
                 gc.set_threshold(max(young, 20000), some, 1 << 30)
         elif phase == "stop" and at["due"] and (
-                now >= at["due"] or size() > 1.25 * at["size"]):
+                now >= at["due"] or size() > 2 * at["size"] + MANY):
             at["due"] = 0.0
             gc.set_threshold(max(young, 20000), some, all_)
     gc.callbacks.append(turned)
@@ -1358,6 +1368,7 @@ class Gen:
         got = self.seen(run.events, self.closed() if closed is None
                         else closed, bool(self.watch))
         return {"end": run.end is not None, "cov": got["cov"],
+                "events": (run.end or {}).get("seq", 0),
                 **({} if run.end is not None else {"cut": run.error}),
                 **({"steps": got["steps"]} if self.watch else {}),
                 "ctx": got["ctx"], "vals": got["vals"],

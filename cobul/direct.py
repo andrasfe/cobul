@@ -81,6 +81,8 @@ LATER_ALL = 12000   # ... and for all of them
 LADDER_MIN = 4      # WHENs of a row that are open before that is done
 SCAN = 40000        # decisions of a run gone back through for what set an item
 HOT = 300           # runs whose events are held in memory
+CUT = 64            # runs that do not end, kept for when nothing is left
+SHOWN = 40_000_000  # decisions, of all runs whose decisions are, together
 ALIKE = 300000      # decisions that differ in what was reported of them
 WRITERS = 6         # decisions that could set an item, tried for one decision
 DIGITS = 800        # values one digit from a known one, for one item
@@ -1361,6 +1363,8 @@ class Direct:
         self.shaped = {}            # length -> values of that length compared anywhere
         self.tried = set()
         self.shown = {}             # inputs (key) -> (outcomes, decisions in order)
+        self.long = 0               # ... how many decisions, all together
+        self.same = {}              # what they are made of, each once
         self.heap, self.count = [], 0
         self.pending = collections.deque()  # changes made, not yet run
         self.cache = collections.OrderedDict()  # inputs (key) -> node
@@ -1381,6 +1385,14 @@ class Direct:
         self.once_more = False      # such a run is made once more (again_for)
         self.patience = 4           # ... with so many times the time for one
         self.cut = {}               # those let go of for their time alone
+        self.unended = []           # sweep()'s runs that do not end and were
+        #                             not looked at yet: [(what they take that
+        #                             no run that ends does, witness, why, the
+        #                             outcome aimed at, their decisions)]
+        self.gone_so = set()        # the decisions of those looked at
+        self.list_secs = self.end_secs = 0.0   # sweep()'s time, without that
+        #                             for these, and that for these
+        self.longest = 0            # events of the longest run that ended
         self.hurried = False        # ... as this one was, in a part of it
         self.stuck_one = None       # (the time of one such run, its latest end)
         self.failed = {}            # pursuits that took nothing (turns())
@@ -2440,6 +2452,8 @@ class Direct:
         g = self.g
         wits = list(wits)
         digests = g.plays(wits, most)
+        self.longest = max([self.longest, *(
+            dg.get("events") or 0 for dg in digests)])
         for _ in range(2):
             moved = []
             for i, (w, dg) in enumerate(zip(wits, digests)):
@@ -2469,6 +2483,10 @@ class Direct:
             if self.unstuck >= UNSTICK or time.time() >= g.deadline \
                     or self.stuck_secs >= share:
                 self.stray(w, dg.get("trail", ()))
+                # (such runs had their share: it has its turn when
+                # nothing else is left to do, see longer())
+                if self.unstuck < UNSTICK and len(self.cut) < CUT:
+                    self.cut.setdefault(w.key(), w.clone())
             else:
                 # (runs that do not end get a share of the time, and each
                 # of them a little of it: in a large program what is done
@@ -2495,7 +2513,9 @@ class Direct:
                 try:
                     got = self.unstick(w, dg)
                 finally:
-                    if got is None and (self.hurried
+                    # (or it left a later end to go on with: the next run
+                    # in that loop does so, and there may be none)
+                    if got is None and (self.hurried or self.carry
                                         or time.time() >= g.deadline):
                         self.cut.setdefault(asked.key(), asked)
                     g.deadline, self.stuck_one = was, None
@@ -3553,7 +3573,17 @@ class Direct:
         g = self.g
         until = g.deadline if seconds is None \
             else min(g.deadline, time.time() + seconds)
+        at = time.time()
         while time.time() < until:
+            # (to end a run that does not end takes as long as hundreds of
+            # those that do: such runs wait until the others had as much
+            # time as all of them)
+            self.list_secs += time.time() - at
+            at = time.time()
+            if self.unended and self.end_secs <= self.list_secs:
+                self.end_one()
+                at = time.time()
+                continue
             # (to look at a run with many decisions may take as long as to
             # make it: half of the time is for those there are, and half
             # for new ones)
@@ -3595,7 +3625,17 @@ class Direct:
                     self.tries[target] = done + 1
                 if i is None:
                     # other results for what a witness asked, more rounds
-                    for w2, how in self.varied(node):
+                    # (a batch of them: a run that asks for hundreds of
+                    # things has thousands, and what aims at something is
+                    # not to wait for all of those)
+                    rows = node if isinstance(node, list) \
+                        else self.varied(node)
+                    if len(rows) > BATCH:
+                        self.count += 1
+                        heapq.heappush(self.heap, (
+                            prio, tries + 1, wt, cost, 0, self.count, None,
+                            (rows[BATCH:], None), why))
+                    for w2, how in rows[:BATCH]:
                         key = w2.key()
                         if key not in self.tried:
                             self.tried.add(key)
@@ -3624,25 +3664,72 @@ class Direct:
                         prio, target, w2, f"{why} with {how}, for decision "
                         f"{e['id']} at line {e['at']['line']}"))
             if not batch:
+                if self.unended:
+                    self.end_one()
+                    at = time.time()
+                    continue
                 if every:
                     return False
                 continue
             self.stats["runs"] += len(batch)
-            digests = self.plays([w2 for _, _, w2, _ in batch])
-            for (_, _, w2, why), dg in zip(batch, digests):
+            # (one that is much longer than any that ended is one that
+            # does not end, or one that waits as those do: end_one()
+            # makes it in full)
+            digests = self.plays(
+                [w2 for _, _, w2, _ in batch], unstick=False,
+                most=min(g.max_events, 4 * self.longest + SOON)
+                if self.longest else None)
+            for (_, target, w2, why), dg in zip(batch, digests):
                 self.remember(w2, dg)
+                if not dg["end"]:
+                    trail = tuple(map(tuple, dg.get("trail", ())))
+                    self.unended.append((frozenset(
+                        x for x in set(trail)
+                        if x not in g.covered and g.is_goal(x[0])),
+                        w2, why, target, hash(trail)))
                 if dg["end"] and g.shows_new(dg):
                     if g.consider(w2, dg, why, how="direct") is not None:
                         self.stats["kept"] += 1
                 self.step_stone(w2, dg)
-        return bool(self.pending) or self.expanded < len(g.witnesses) \
+        return bool(self.pending or self.unended) \
+            or self.expanded < len(g.witnesses) \
             or bool(self.heap) and self.heap[0][0] == 0
 
+    def end_one(self):
+        """One of the sweep's runs that do not end, given an end: the
+        one that takes most of what is open.  Of those one that went as
+        none that was looked at did (another status that a program does
+        not ask about makes the same run once more), then one that aims
+        at something, then the first."""
+        g = self.g
+        t0 = time.time()
+
+        def worth(k):
+            new, _, _, target, went = self.unended[k]
+            return (len(new - g.covered), went not in self.gone_so,
+                    target is not None and target not in g.covered, -k)
+        _, w, why, _, went = self.unended.pop(
+            max(range(len(self.unended)), key=worth))
+        self.gone_so.add(went)
+        dg = self.plays([w])[0]
+        self.end_secs += time.time() - t0
+        self.stats["runs"] += 1
+        self.remember(w, dg)
+        if dg["end"] and g.shows_new(dg) \
+                and g.consider(w, dg, why, how="direct") is not None:
+            self.stats["kept"] += 1
+        self.step_stone(w, dg)
+
     def remember(self, w, dg):
+        # (a decision a hundred thousand runs came to is one object, not
+        # one for each of them)
+        one = self.same.setdefault
         self.shown[w.key()] = got = (
-            frozenset(tuple(x) for x in dg["cov"]) if dg["end"] else None,
-            tuple(tuple(x) for x in dg.get("trail", ())),
-            tuple(dg.get("sigs", ())))
+            frozenset(one(x, x) for x in map(tuple, dg["cov"]))
+            if dg["end"] else None,
+            tuple([one(x, x) for x in map(tuple, dg.get("trail", ()))]),
+            tuple([one(x, x) for x in dg.get("sigs", ())]))
+        self.long += len(got[1]) + len(got[2])
         made = getattr(w, "made", None)
         if made is not None:
             # a value put where an item may be from: when the run is the
@@ -3707,6 +3794,12 @@ class Direct:
         """What each change shows: [(witness, how, outcomes, decisions
         in order)], from memory when it was run before."""
         g = self.g
+        while self.long > SHOWN and len(self.shown) > 1:
+            # (the half that was run first is let go of)
+            for key in list(self.shown)[:len(self.shown) // 2]:
+                del self.shown[key]
+            self.long = sum(len(got[1]) + len(got[2])
+                            for got in self.shown.values())
         new = [(w2, how) for w2, how in cands if w2.key() not in self.shown]
         for k in range(0, len(new), BATCH):
             part = new[k:k + BATCH]
@@ -5378,7 +5471,8 @@ class Direct:
                 if k is not None and k < len(sigs) and sigs[k] != sig0:
                     # the same decision, the same way, but its condition came
                     # out differently: one part of several is as wanted now
-                    inner.append((-len(sigs[k]), rank, len(inner), w2, item))
+                    inner.append((-len(sigs[k]), rank, len(inner), w2, item,
+                                  k, sigs[k]))
                 elif trail != base:
                     lv = (self.block(list(trail), goal) or (99, 0))[0]
                     moved.append((rank, lv, len(moved), w2, item))
@@ -5395,9 +5489,8 @@ class Direct:
                 if n2 is not None:
                     yield n2
             seen_sig = set()
-            for size, _, _, w2, item in sorted(inner, key=lambda x: x[:3]):
-                k = place(self.shown[w2.key()][1])
-                sig = self.shown[w2.key()][2][k]
+            for _, _, _, w2, item, k, sig in sorted(
+                    inner, key=lambda x: x[:3]):
                 if sig in seen_sig or len(seen_sig) >= 3:
                     continue
                 seen_sig.add(sig)

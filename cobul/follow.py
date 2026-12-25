@@ -42,6 +42,7 @@ import collections
 import heapq
 import os
 import time
+import weakref
 
 import accept as A
 import files as F
@@ -146,8 +147,9 @@ class Follow(solve.Machine):
         (name, item, offset in it, size, given as a text); their bytes
         are in `start`.  real: the decisions of the run itself, in
         order, (decision, way)."""
-        super().__init__(program, start, outside=self.given,
+        super().__init__(program, start, outside=None,
                          deadline=time.time() + 120)
+        del self.outside        # (the method: see there)
         self.real = real
         self.righted = 0        # statements done as the runtime does them
         self.turned = 0         # decisions that went as the run, not the model
@@ -182,7 +184,16 @@ class Follow(solve.Machine):
         #                          before, from, to, the places it is copied
         #                          or worked out from)
         self.moving, self.writes = (), 0
-        self.s0.wrote = self.logged
+        # (not the method itself: the run would refer to itself by it,
+        # and all its terms, gigabytes with a large program, would be
+        # there until the next full collection of garbage)
+        me = weakref.ref(self)
+
+        def wrote(s, base, off, size):
+            m = me()
+            if m is not None:
+                m.logged(s, base, off, size)
+        self.s0.wrote = wrote
         first = {}              # (two of them may be the same bytes)
         for name, base, off, size, text in entry:
             had = first.setdefault(base, list(self.s0.read(
@@ -192,6 +203,11 @@ class Follow(solve.Machine):
             self.s0.write(base, off, self.fresh((-1, name), d))
             if text:
                 self.texts.add(name)
+
+    def outside(self, m, s, x):
+        """What the run is given (a method, not one held by the run
+        itself: see s0.wrote)"""
+        return self.given(m, s, x)
 
     # where what an item holds comes from
 
@@ -986,7 +1002,8 @@ class Reduced(T.ToZ3):
 
     def __init__(self, z3, ctx, m, lo, hi=None, among=None, share=None):
         super().__init__(z3, ctx)
-        self.m, self.lo, self.among = m, lo, among
+        # (the run may have this one: neither keeps the other)
+        self.m_, self.lo, self.among = weakref.ref(m), lo, among
         self.hi = FAR if hi is None else hi
         # share: what was made of the terms that read changeable bytes
         # only, by every converter of this context that was given it
@@ -994,6 +1011,10 @@ class Reduced(T.ToZ3):
         # whose bytes are from this one's `lo` on is to it what it was
         # to the one that made it, and is not made again.
         self.share = share if hi is None and among is None else None
+
+    @property
+    def m(self):
+        return self.m_()
 
     def add(self, roots):
         z, m, lo, hi, among = self.z, self.m, self.lo, self.hi, self.among
@@ -1176,6 +1197,8 @@ ABOVE_ALL = int(os.environ.get("FOLLOW_ABOVE_ALL", 1))
 # others that are alike?  Search.writes_new)
 PICK_WRITTEN = int(os.environ.get("FOLLOW_PICK_WRITTEN", 0))
 UNENDED = 64        # runs that did not end, made again when nothing is left
+ENDS_SHARE = 0.3    # of the time, to end such runs as they are made, at most
+OWED = 32           # runs whose records to be put in had no time, kept for later
 BATCH = 32          # answers of one run that are run at a time
 ONE = 10.0          # seconds one run is followed for, at least
 
@@ -1752,6 +1775,10 @@ class Search:
         self.passed = {}            # outcome -> runs it was not asked on
         self.unended = []           # runs of answers that did not end:
         #                             (witness, decision, way, run it is from)
+        self.end_secs = 0.0         # kid_runs(): time to end such runs
+        self.owed = []              # put_in(): what a turn had no time for
+        self.vain = set()           # what the run followed was asked for and
+        #                             no answer took (written())
         self.tests = {}             # decision -> the places it tests
         self.sought = {}            # (outcome, a decision that made what it
         #                             tests what it is, way) -> times asked
@@ -1982,9 +2009,26 @@ class Search:
                     return i, sum(1 for n, _ in list(
                         d.get("trail", ()))[at[i]:] if g.is_goal(n))
             return None, 0
+        def long(left, d):
+            return left >= DARK and left * 4 >= sum(
+                1 for n, _ in d.get("trail", ()) if g.is_goal(n))
         j, left = dark(dg)
-        if j is None or left < DARK or left * 4 < sum(
-                1 for n, _ in dg.get("trail", ()) if g.is_goal(n)):
+        if j is None:
+            # (no READ was told that there is no more: a record may have
+            # said so, and the program asks for none after it.  Without
+            # that record the READ is told, and the rest is as above)
+            cut = self.unsaid(w, dg, long)
+            if cut is None:
+                return w, dg
+            asked, was, (w, dg) = w, dg, cut
+            j, left = dark(dg)
+            if j is not None and long(left, dg):
+                w2, dg2 = self.lengthened(w, dg)
+                if w2 is not w:
+                    self.lit[key] = w2, dg2
+                    return w2, dg2
+            return asked, was
+        if not long(left, dg):
             return w, dg
         base = as_given(dg)
         took = {x for x in dg.get("cov", ()) if g.is_goal(x[0])}
@@ -2099,6 +2143,28 @@ class Search:
         if lit is not None and lit[3] <= best[3]:
             best = lit
         return self.lit_as(w, best)
+
+    def unsaid(self, w, dg, long):
+        """lengthened(): the run of w without the last record it read,
+        and that run, where w's goes on for long after that record
+        (long(decisions after it, run)) and asks for no other; else
+        None"""
+        g = self.g
+        at, ex = dg.get("asked_at") or (), dg.get("externals", ())
+        got = [i for i, x in enumerate(ex) if x.get("_op") == "file"
+               and " READ" in x.get("_cmd", "")
+               and str((x.get("result") or {}).get("status", "00"))[:1] == "0"]
+        if not got or got[-1] >= len(at) or not long(sum(
+                1 for n, _ in list(dg.get("trail", ()))[at[got[-1]]:]
+                if g.is_goal(n)), dg):
+            return None
+        w2 = w.clone(origin=f"w{w.id or 0:04d} without the last record it "
+                     f"read")
+        w2.results = as_given(dg)[:got[-1]]
+        w2.depth = 0
+        dg2 = self.plays([w2])[0]
+        self.stats["runs"] += 1
+        return (w2, dg2) if dg2.get("end") else None
 
     def relit(self, w, dg, j, left, took, few, dark, again=12):
         """lengthened(): the run with the records it asks for after the
@@ -2848,6 +2914,33 @@ class Search:
                 out.append((best[0], len(out), key, r, chain))
         return [x[2:] for x in sorted(out)[:WRITERS]]
 
+    def kid_runs(self, wits):
+        """The runs of a run's answers.  One that does not end is given
+        an end (direct.py's plays()) as long as such runs had no more
+        than a part of this search's time: each takes as long as many
+        questions, and those let go of have what is left at the end
+        (retried())."""
+        d = self.direct
+        may = self.end_secs <= ENDS_SHARE * self.own_time()
+        had = d.stuck_secs
+        out = self.plays(wits, unstick=may)
+        self.end_secs += d.stuck_secs - had
+        if not may:
+            for w, dg in zip(wits, out):
+                if not dg.get("end"):
+                    d.stray(w, dg.get("trail", ()))
+        return out
+
+    def pay(self, until):
+        """The records that were to be put in runs followed before, and
+        that their turns had no time for (put_in())"""
+        rows, self.owed = self.owed, []
+        for k, (w, f, real, puts, unmake) in enumerate(rows):
+            if time.time() > until - 1:
+                self.owed += rows[k:]
+                break
+            self.put_in(w, f, real, puts, until, unmake)
+
     def put_in(self, w, f, real, puts, until, unmake=False):
         """written(): what an outcome tests is written under a way the
         run did not go.  Its decision, or the nearest above it that the
@@ -2868,12 +2961,15 @@ class Search:
         if self.graph is None:
             self.graph = U.Graph(self.p, g.ends)
         log = g.log if os.environ.get("FOLLOW_TRACE") else None
-        for key, put, chain in puts:
+        for i, (key, put, chain) in enumerate(puts):
             # (of the time that runs followed past their records have)
             if time.time() > until - 1 or (
                     st["t_unmade"] > UNMADE_SHARE * self.own_time() + 1
                     if unmake else st["t_pass"] + st["t_run"]
                     > U_SHARE * self.own_time() + 1):
+                # (the run is not followed again: later, then)
+                self.owed.append((w, f, real, puts[i:], unmake))
+                del self.owed[:-OWED]
                 break
             if key in g.covered or (w.key(), key, put, chain) in self.udone \
                     or key[0] not in self.graph.test:
@@ -2936,7 +3032,7 @@ class Search:
                     self.done.discard(k[0].key())
                 break
             t0 = time.time()
-            digests += self.plays([k[0] for k in kids[i:i + BATCH]])
+            digests += self.kid_runs([k[0] for k in kids[i:i + BATCH]])
             self.stats["t_run"] += time.time() - t0
             more = self.answered(w, f, kids[i:len(digests)],
                                  digests[i:], taken, more)
@@ -3004,7 +3100,11 @@ class Search:
         g, p, sx = self.g, self.p, self.static
         if sx is None:
             return
-        can = {(x[2], x[3]) for x in m.goals}
+        # (one that was asked for on this run and that no answer took
+        # is as one that reads no input: the input is what a merged IF
+        # chose by, which says as well that the loop is over, say, and
+        # what is tested was written the time before)
+        can = {(x[2], x[3]) for x in m.goals} - self.vain
         # (place in the trail -> what makes that decision go the other way)
         turn = {x[4]: x for x in m.goals if x[4] is not None}
         at, by, where = {}, {}, {}
@@ -3137,7 +3237,7 @@ class Search:
                 break
             t0 = time.time()
             part = kids[i:i + BATCH]
-            digests = self.plays([k[0] for k in part])
+            digests = self.kid_runs([k[0] for k in part])
             self.stats["t_run"] += time.time() - t0
             self.stats["runs"] += len(part)
             for (w2, key, x), dg in zip(part, digests):
@@ -3197,7 +3297,8 @@ class Search:
             if ans[0] == "sat":
                 got_.add(key)
             exact.append((x, ans))
-        self.ask(w, f, m, exact, until)
+        taken |= self.ask(w, f, m, exact, until)
+        self.vain |= {(x[2], x[3]) for x, _ in exact} - taken
 
     def led_through(self, open_):
         """The ways no run has gone that outcomes asked for wait behind
@@ -3283,8 +3384,9 @@ class Search:
         was = g.deadline
         g.deadline = until
         try:
-            for w2, n, want, wid in rows:
+            for k, (w2, n, want, wid) in enumerate(rows):
                 if time.time() > until - 1:
+                    self.unended += rows[k:]
                     break
                 t0 = time.time()
                 dg = self.again_for([w2])[0]
@@ -3331,7 +3433,7 @@ class Search:
                     self.done.add(key)
                     kids.append(w2)
         t0 = time.time()
-        digests = self.plays(kids)
+        digests = self.kid_runs(kids)
         self.stats["t_run"] += time.time() - t0
         self.stats["runs"] += len(kids)
         for w2, dg in zip(kids, digests):
@@ -3487,6 +3589,8 @@ class Search:
             self.turns(self.g.t0 + seconds)
             self.end()
 
+    slow = 1                    # times the time a run is led to its end in
+
     def begin(self, seconds, source=None, direct=None):
         """The storage the program starts with, the witnesses to go on
         from (those of `source`, and the run with nothing set when
@@ -3535,8 +3639,19 @@ class Search:
         if not g.witnesses and dr.strays:
             # (a loop that waits for an input to say that there is no
             # more: the first run is one that is told so)
-            self.led_out(g.t0 + seconds, True)
-            self.new = []
+            # (as long as there is no run that ends there is nothing
+            # else to do with the time: each try has four times that of
+            # the one before)
+            while True:
+                strays = dict(dr.strays)
+                self.led_out(g.t0 + seconds, True)
+                if g.witnesses or self.slow > 1000 \
+                        or time.time() > g.t0 + seconds - 1:
+                    break
+                dr.strays.update(strays)
+                dr.led.difference_update(strays)
+                self.slow *= 4
+            self.new, self.slow = [], 1
         if not g.witnesses:
             log("follow: the run with nothing set does not end, and no "
                 "other is known")
@@ -3581,6 +3696,13 @@ class Search:
                 self.new = []
                 self.queued = len(g.witnesses)
                 continue
+            if self.owed:
+                self.pay(until)
+                if self.new:
+                    self.queue.extend(self.new)
+                    self.new = []
+                    self.queued = len(g.witnesses)
+                    continue
             w = self.pick(queue, open_)
             if w is None:
                 # Nothing is left to follow.  A run of an answer that
@@ -3607,7 +3729,7 @@ class Search:
                 break
             queue.remove(w)
             # (a run that was left for an error may have asked for some)
-            self.to_put, self.to_unmake = [], []
+            self.to_put, self.to_unmake, self.vain = [], [], set()
             if not w.depth:
                 self.gone_on.setdefault("follow", set()).add(kept.run_id(w))
             t_run = time.time()

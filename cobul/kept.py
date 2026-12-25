@@ -41,7 +41,7 @@ def _rows(c):
 
 
 def run_id(w):
-    return hashlib.sha1(w.key().encode()).hexdigest()[:16]
+    return hashlib.sha1(w.text().encode()).hexdigest()[:16]
 
 
 def digest_of(g, *more):
