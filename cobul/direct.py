@@ -81,6 +81,7 @@ LATER_ALL = 12000   # ... and for all of them
 LADDER_MIN = 4      # WHENs of a row that are open before that is done
 SCAN = 40000        # decisions of a run gone back through for what set an item
 HOT = 300           # runs whose events are held in memory
+ENDED = 6           # ... that took a goal and are given an end, one after another
 CUT = 64            # runs that do not end, kept for when nothing is left
 SHOWN = 40_000_000  # decisions, of all runs whose decisions are, together
 ALIKE = 300000      # decisions that differ in what was reported of them
@@ -3672,21 +3673,12 @@ class Direct:
                     return False
                 continue
             self.stats["runs"] += len(batch)
-            # (one that is much longer than any that ended is one that
-            # does not end, or one that waits as those do: end_one()
-            # makes it in full)
-            digests = self.plays(
-                [w2 for _, _, w2, _ in batch], unstick=False,
-                most=min(g.max_events, 4 * self.longest + SOON)
-                if self.longest else None)
+            digests = self.plays([w2 for _, _, w2, _ in batch],
+                                 unstick=False, most=self.most())
             for (_, target, w2, why), dg in zip(batch, digests):
                 self.remember(w2, dg)
                 if not dg["end"]:
-                    trail = tuple(map(tuple, dg.get("trail", ())))
-                    self.unended.append((frozenset(
-                        x for x in set(trail)
-                        if x not in g.covered and g.is_goal(x[0])),
-                        w2, why, target, hash(trail)))
+                    self.waits(w2, dg, why, target)
                 if dg["end"] and g.shows_new(dg):
                     if g.consider(w2, dg, why, how="direct") is not None:
                         self.stats["kept"] += 1
@@ -3790,9 +3782,26 @@ class Direct:
             self.keep(node)
             self.expand(node)
 
-    def tell(self, cands, why):
+    def most(self):
+        """The events a run is given that may be one that does not end:
+        one much longer than any that ended does not, or waits as those
+        do, and is made in full when it is given an end"""
+        return min(self.g.max_events, 4 * self.longest + SOON) \
+            if self.longest else None
+
+    def waits(self, w, dg, why, target):
+        """(a run that does not end: for end_one())"""
+        trail = tuple(map(tuple, dg.get("trail", ())))
+        self.unended.append((frozenset(
+            x for x in set(trail) if x not in self.g.covered
+            and self.g.is_goal(x[0])), w, why, target, hash(trail)))
+
+    def tell(self, cands, why, goal=None):
         """What each change shows: [(witness, how, outcomes, decisions
-        in order)], from memory when it was run before."""
+        in order)], from memory when it was run before.  Of those that
+        do not end first the ones that took the goal are given an end,
+        then those that took something no run did, for a part of the
+        time there is; the others wait (end_one())."""
         g = self.g
         while self.long > SHOWN and len(self.shown) > 1:
             # (the half that was run first is let go of)
@@ -3801,6 +3810,7 @@ class Direct:
             self.long = sum(len(got[1]) + len(got[2])
                             for got in self.shown.values())
         new = [(w2, how) for w2, how in cands if w2.key() not in self.shown]
+        late = []
         for k in range(0, len(new), BATCH):
             part = new[k:k + BATCH]
             if self.left <= 0 or time.time() >= g.deadline:
@@ -3808,21 +3818,43 @@ class Direct:
             self.left -= len(part)
             self.stats["runs"] += len(part)
             keys = [w2.key() for w2, _ in part]
-            for (w2, how), dg, key in zip(
-                    part, self.plays([w2 for w2, _ in part]), keys):
-                self.tried.add(w2.key())
-                self.remember(w2, dg)
-                # (also as it was before its results were put back)
-                self.shown[key] = self.shown[w2.key()]
-                if dg["end"] and g.shows_new(dg) and g.consider(
-                        w2, dg, f"{why}: {how}", how="direct") is not None:
-                    self.stats["kept"] += 1
+            for (w2, how), dg, key in zip(part, self.plays(
+                    [w2 for w2, _ in part], unstick=False,
+                    most=self.most()), keys):
+                self.told(w2, how, dg, key, why)
+                if not dg["end"]:
+                    seen = set(map(tuple, dg.get("trail", ())))
+                    late.append((goal in seen, sum(
+                        1 for x in seen if x not in g.covered
+                        and g.is_goal(x[0])), -len(late), w2, how, dg, key))
+        late.sort(key=lambda x: x[:3], reverse=True)
+        began, took = time.time(), 0
+        for hit, _, _, w2, how, dg, key in late:
+            if took >= ENDED or time.time() - began \
+                    > (g.deadline - began) / 4:
+                self.waits(w2, dg, f"{why}: {how}", goal)
+                continue
+            self.stats["runs"] += 1
+            dg = self.plays([w2])[0]
+            self.told(w2, how, dg, key, why)
+            took += bool(hit and dg["end"])
         out = []
         for w2, how in cands:
             got = self.shown.get(w2.key())
             if got is not None and got[0] is not None:
                 out.append((w2, how, got[0], got[1]))
         return out
+
+    def told(self, w2, how, dg, key, why):
+        """(tell(): what a run showed; key: its key as it was asked for,
+        before its results were put back)"""
+        g = self.g
+        self.tried.add(w2.key())
+        self.remember(w2, dg)
+        self.shown[key] = self.shown[w2.key()]
+        if dg["end"] and g.shows_new(dg) and g.consider(
+                w2, dg, f"{why}: {how}", how="direct") is not None:
+            self.stats["kept"] += 1
 
     # ------------------------------------------------- one target
 
@@ -5454,7 +5486,8 @@ class Direct:
                 return times[nth] if len(times) > nth else None
 
             cands = self.changes(node, at, pinned)
-            told = self.tell([(w2, how) for w2, how, _, _ in cands], why)
+            told = self.tell([(w2, how) for w2, how, _, _ in cands], why,
+                             goal)
             by_key = {w2.key(): (cov, trail) for w2, _, cov, trail in told}
             hits, moved, inner = [], [], []
             sig0 = parts_sig(node.events[at])
@@ -5512,7 +5545,7 @@ class Direct:
                 if not cands:
                     return
                 room, self.left = self.left, len(cands)
-                told = self.tell(cands, why)
+                told = self.tell(cands, why, goal)
                 self.left = room
                 for w2, how, cov, trail in [x for x in told if took(x[3])][:2]:
                     n2 = self.played(w2)
@@ -6246,8 +6279,15 @@ class Direct:
             t0, r0 = time.time(), self.stats["runs"]
             # (once more goes further: the runs it made before cost
             # nothing now, and what it gave up for want of effort is
-            # where it has to go on)
-            ok = self.pursue(t, PER_TARGET * (1 + min(fails, 3)))
+            # where it has to go on.  And it has more time then: runs
+            # that do not end take a hundred times that of others, and
+            # one pursuit with so many of them had the rest of the round)
+            was, g.deadline = g.deadline, min(
+                g.deadline, t0 + seconds / 2 * (1 + min(fails, 15)))
+            try:
+                ok = self.pursue(t, PER_TARGET * (1 + min(fails, 3)))
+            finally:
+                g.deadline = was
             if os.environ.get("COBUL_DIRECT_LOG"):
                 g.log(f"direct: pursuit of {t}: {'taken' if ok else 'not'} "
                       f"in {time.time() - t0:.1f}s, "

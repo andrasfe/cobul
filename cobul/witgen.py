@@ -524,6 +524,7 @@ class Gen:
         # of (context.py), or None; and what is told of each such run
         self.watch = self.told = None
         self.errors = {}            # search -> where it was stopped (units.py)
+        self.stopped = False        # by a signal, in a round (units.py)
         self.run_cost = 0.0         # seconds a run takes, of late (plays())
         self.argv = [str(a) for a in argv]
         self.cwd, self.env, self.program = cwd, env, program
@@ -3563,6 +3564,14 @@ def main(argv=None) -> int:
             ends=(*solve.ENDS, *(x.upper() for x in a.ends)), logdir=logs)
 
     def stop(signum, frame):
+        if g.stopped:
+            return              # (it is ending)
+        # (what is raised while garbage is collected, or an object is
+        # taken apart, is let go of by Python: once more, until the
+        # search has heard of it)
+        again = threading.Timer(3.0, os.kill, (os.getpid(), signum))
+        again.daemon = True
+        again.start()
         raise KeyboardInterrupt
 
     # ended from outside (an interrupt, a time limit of whoever runs
@@ -3692,7 +3701,7 @@ def main(argv=None) -> int:
                 if a.unreachable:
                     g.find_unreachable(a.seconds)
         except KeyboardInterrupt:
-            interrupted = True
+            interrupted = g.stopped = True
             g.log("interrupted: writing what was found so far")
         except BrokenProcessPool:
             # nothing more can be asked of the pool, so no report either

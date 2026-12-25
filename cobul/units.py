@@ -29,6 +29,8 @@ loop it stays in is the next thing asked for (its way out).
 from __future__ import annotations
 
 import collections
+import resource
+import sys
 import time
 
 import answers as AN
@@ -679,6 +681,10 @@ def in_turns(g, steps, seconds, paid):
             g.deadline = min(end, t0 + mine)
             try:
                 step(g.deadline)
+            except KeyboardInterrupt:
+                # (the round is over now: what it has to say, and to
+                # tell the next one, is said and told all the same)
+                g.stopped, end = True, 0.0
             except Exception as e:      # noqa: BLE001
                 import traceback
                 at = traceback.extract_tb(e.__traceback__)[-1]
@@ -744,7 +750,7 @@ def run(g, seconds, source=None, context=True):
     s.spent = {"before the search": [0, round(ready)], **{
         name: [total[i], round(took[i]), *g.errors.get(name, ())]
         for i, (name, _) in enumerate(steps)}}
-    g.deadline = g.t0 + seconds
+    g.deadline = time.time() if g.stopped else g.t0 + seconds
     d.end()
     s.end()
     kept.save(g, s, t, c, paid)
@@ -758,3 +764,11 @@ def run(g, seconds, source=None, context=True):
     t.say()
     for x in c:
         x.say()
+    # (ru_maxrss: bytes on a Mac, kilobytes elsewhere)
+    most = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (
+        1 << 30 if sys.platform == "darwin" else 1 << 20)
+    g.log(f"units: at most {most:.1f} GB in this process; {len(d.shown)} runs "
+          f"remembered with {d.long} decisions, {len(d.heap)} changes on the "
+          f"list, {len(d.unended)} runs that do not end wait")
+    if g.stopped:
+        raise KeyboardInterrupt
