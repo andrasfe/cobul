@@ -3606,6 +3606,8 @@ class Search:
                     continue
                 break
             queue.remove(w)
+            # (a run that was left for an error may have asked for some)
+            self.to_put, self.to_unmake = [], []
             if not w.depth:
                 self.gone_on.setdefault("follow", set()).add(kept.run_id(w))
             t_run = time.time()

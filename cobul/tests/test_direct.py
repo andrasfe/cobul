@@ -1162,6 +1162,45 @@ def test_a_request_that_reads_a_group_of_records(tmp_path_factory):
     assert rep["stats"]["real_mismatch"] == 0
 
 
+def test_the_loop_a_run_stays_in_is_ended_not_one_before_it(
+        tmp_path, monkeypatch):
+    """programs/LODGER.cbl reads every line by one routine.  The run
+    with a room goes on for ever once the lines are at their end; what
+    the routine asks of each line it asked in the first loop too.  The
+    other way there the run ends, and has no room: with all but the room
+    known from other runs, that was taken for this run with an end."""
+    import direct
+    import witgen
+    seen = {}
+
+    def run(self, seconds):
+        assert self.begin(seconds)
+        text = own_program("LODGER").read_text().splitlines()
+        room = next(d for d, n in self.lines.items()
+                    if "IF ROOM-NO IS NUMERIC" in text[n - 1]), True
+        known = set(self.g.covered)
+        self.g.covered |= {(d, o) for d in self.lines
+                           for o in (True, False)} - {room}
+
+        def line(word, number=""):
+            return {"status": "00", "fields": {
+                "IN-WORD": word, "IN-NUMBER": number}}
+        w = witgen.Witness(None, [
+            {"status": "00"}, line("ROOM", "0042"), line("DONE"),
+            {"status": "10"}, {"status": "00"}])
+        assert not self.g.plays([w.clone()])[0]["end"]
+        dg = self.plays([w])[0]
+        seen["end"], seen["room"] = dg["end"], room in map(
+            tuple, dg["trail"])
+        self.g.covered.clear()
+        self.g.covered |= known
+    monkeypatch.setattr(direct.Direct, "run", run)
+    witgen.main(["--source", str(own_program("LODGER")), "--out",
+                 str(tmp_path / "out"), "--seconds", "30", "--method",
+                 "direct", "--solvers", "0"])
+    assert seen == {"end": True, "room": True}
+
+
 def test_a_run_past_a_gate_is_led_out_of_the_loop_it_stays_in(
         tmp_path_factory):
     """programs/FERRY.cbl asks for everything through a routine of its

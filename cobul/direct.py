@@ -2653,11 +2653,11 @@ class Direct:
         # on from is run in full first: see ends().)
         # (the loop begins after the last decision that is not one of
         # those the run repeats)
-        n, first = 0, next((i + 1 for i in range(len(trail) - 1, -1, -1)
+        n, begin = 0, next((i + 1 for i in range(len(trail) - 1, -1, -1)
                             if count.get(trail[i][0], 0) < 10), 0)
         for i, e in enumerate(r.events):
             if e.get("ev") == "decision" and e.get("prog") == g.program:
-                if n == first:
+                if n == begin:
                     self.soon = min(g.max_events, 2 * i + SOON)
                     break
                 n += 1
@@ -2669,7 +2669,7 @@ class Direct:
         # tests get the first part of this run's time and the later end
         # the rest: in a large program the tests alone would take it all.
         quiet = bool(node.ext) and node.ext[-1] == node.ext[
-            min(first, len(node.ext) - 1)]
+            min(begin, len(node.ext) - 1)]
         until = g.deadline
         if quiet and not depth and any(
                 x.get("_op") == "file" and str((x.get("result") or {}).get(
@@ -2705,6 +2705,10 @@ class Direct:
             # the first turn past what the witness gives that something
             # read can change (the test before the loop's first read
             # has nothing behind it), else the first
+            # (the first in this loop: what every loop asks, a routine
+            # that reads for all of them, was asked long before it too,
+            # and a run that is ended there is another run)
+            here = next((i for i in times if i >= begin), times[-1])
             past, seen = [], set()
             for i in times:
                 if node.ext[i] > given and node.ext[i] not in seen:
@@ -2713,7 +2717,7 @@ class Direct:
                     if len(past) == 3:
                         break
             turns.append((x, next((i for i in past if self.has_source(node, i)),
-                                  past[0] if past else times[0]), False))
+                                  past[0] if past else here), False))
         # (not before the turn the run was changed at last: that would
         # be another run, not this one with an end)
         turns = [t for t in turns if t[1] >= floor]
