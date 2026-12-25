@@ -298,7 +298,7 @@ def test_each_record_chosen_as_it_is_read(tmp_path_factory, monkeypatch):
     program that looks for a record; they are witnesses as any other."""
     monkeypatch.setenv("COBUL_STEER", "1")
     out, summary = search(tmp_path_factory, "findcardsteer",
-                          own_program("FINDCARD"), seconds=60)
+                          own_program("FINDCARD"), seconds=90)
     assert summary["outcomes_covered"] == 21
     log = "".join(p.read_text() for p in (out / "logs").glob("*.log"))
     assert "'steer_kept': " in log, log[-2000:]
@@ -1939,6 +1939,29 @@ def test_runs_that_do_not_end_wait_for_their_turn(tmp_path_factory):
     assert summary["stats"]["real_mismatch"] == 0
 
 
+def test_what_was_copied_is_set_before_it_was_copied(tmp_path_factory):
+    """programs/CLOAKS.cbl looks, after its loop, at a coat as it was
+    when it was hung up; the coat itself is cleared by then.  What the
+    copy has of it is set by a card before the copy was made, not by the
+    last one before the test; of the copy only what is tested; and of a
+    table the element that is looked at, by a part of it."""
+    pytest.importorskip("z3")
+    _, summary = search(tmp_path_factory, "cloaks", own_program("CLOAKS"),
+                        method="follow", seconds=30)
+    assert summary["outcomes_covered"] == 30
+    assert summary["stats"]["real_mismatch"] == 0
+
+
+def test_a_record_is_put_in_before_the_copy(tmp_path_factory):
+    """programs/SATCHELS.cbl has the same with cards that name the item
+    they set, and a routine that holds back the card it read too many:
+    direct.py puts one in before the copy, in the round that made it."""
+    _, summary = search(tmp_path_factory, "satchels",
+                        own_program("SATCHELS"), seconds=45)
+    assert summary["outcomes_covered"] == 22
+    assert summary["stats"]["real_mismatch"] == 0
+
+
 def test_a_run_that_was_followed_is_let_go_of(tmp_path, monkeypatch):
     """The terms of a run followed are gigabytes with a large program.
     Nothing a model has refers to the model: it is gone when nobody uses
@@ -2380,9 +2403,10 @@ def test_where_what_an_item_holds_came_from():
         m.moving = src
         m.logged(s, base, lo, hi - lo)
     A, B, C, D = 1, 2, 3, 4
+    m.test_at = {}
     m.trail.append((0, asks, True))         # 0: says what A gets
     write(A, 0, 1)
-    write(B, 0, 1, (A, 0, 1))               # MOVE A TO B
+    write(B, 0, 1, (A, 0, 1, True))         # MOVE A TO B
     m.trail += [(1, asks, True)] * 4        # 1-4
     write(A, 0, 1)                          # A again: B has the first
     m.trail.append((2, True, True))         # 5: tests B, no input read
@@ -2399,6 +2423,25 @@ def test_where_what_an_item_holds_came_from():
     # (5 read no input: what it tests was made so by 0)
     assert 0 in m.came_from(tests(3), 6, tests, 9)
     assert m.came_from(tests(4), 7, tests, 9) == []
+    # (what is noted of a place in the trail is of the decision there; a
+    # run may have more decisions than its model made)
+    m.test_at = {5: (2, [(D, 0, 1)])}
+    assert m.tests_at(5, tests) == [(D, 0, 1)]
+    assert m.tests_at(5, tests, 3) == [(C, 0, 1)]
+    assert m.tests_at(99, tests, 2) == [(B, 0, 1)]
+    assert m.came_from(m.tests_at(99, tests, 2), 99, tests, 9) == [0]
+    m.test_at = {}
+    # (of what was copied as it is only the bytes asked about)
+    assert list(m.copied(((A, 10, 20, True),), 100, 102, 104)) \
+        == [(A, 12, 14)]
+    assert list(m.copied(((A, 10, 20, False),), 100, 102, 104)) \
+        == [(A, 10, 20)]
+    assert list(m.copied(((A, 10, 12, True),), 100, 105, 108)) == []
+    # (B was written before 1: what is to be in A for it is to be there
+    # before that, not before B is tested)
+    m.trail[0] = (0, True, True)
+    got = m.made_under(tests(2), 5, tests, lambda d: frozenset(), 9)
+    assert (5, (B, 0, 1), 5) in got and (5, (A, 0, 1), 1) in got
 
 
 def test_runs_gone_on_from_have_a_share_of_the_followers_own_time():

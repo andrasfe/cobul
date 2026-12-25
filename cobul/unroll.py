@@ -46,6 +46,7 @@ asked for.
 from __future__ import annotations
 
 import heapq
+import itertools
 import time
 
 import terms as T
@@ -58,6 +59,8 @@ ROUND = 10 ** 6         # what once more round a loop costs where the ways
 #                         are weighed by that first (Graph.cost: fwd=WEIGH)
 WEIGH = 2
 RECORDS = 24            # records that do not exist, a pass
+ROW, PUTS = 2, 8        # (a pass in which more than one is put in, before what
+#                         a READ of the run had; and how many at most)
 MOST = 4096             # ... where those were too few: twice as many
 #                         each time, up to this
 ASKED = 600             # questions, a pass
@@ -434,9 +437,10 @@ class Unroll(FL.Follow):
                  seconds=PASS_SECONDS, stmts=(), had=(), put=None, let=()):
         self.let = let              # numbers of choices that are left as the
         #                             values say (see unroll(), others)
-        self.stmts = stmts          # what each result was for: (file,
+        self.puts = int(put is not None)    # records put in so far
+        self.stmts = list(stmts)    # what each result was for: (file,
         #                             statement), or None for a call
-        self.status_of = had        # the status each result had, or None
+        self.status_of = list(had)  # the status each result had, or None
         self.as_given = True        # (see given())
         self.put = put              # the READ that is given a record that
         #                             does not exist before the one it had
@@ -463,6 +467,8 @@ class Unroll(FL.Follow):
         #                             vain -> (records then, times in a row)
         self.laps = {}              # decision -> times, since there are no more
         #                             records to give
+        self.had_at = []            # the place in the trail where each of
+        #                             the outcomes in the row was had
         self.missed = None          # (choices made, outcome, place in the
         #                              trail, core) come to, not turned
         self.failed = []            # (choices made, decision, way, outcome
@@ -496,6 +502,16 @@ class Unroll(FL.Follow):
         that asks: once the run is another (a record where there was
         none), what is left was for other statements, and nothing is
         given from there on but records that do not exist yet."""
+        if self.there == ROW and self.cut is None and x.get("file") \
+                and self.puts < PUTS and self.nres == self.put + self.puts \
+                and self.ti + 1 < len(self.targets) and self.stmts[
+                    self.put] == (x["file"]["name"], x["stmt"]):
+            # (one more is put in: what the first are for is not all
+            # had yet)
+            self.puts += 1
+            self.stmts.insert(self.nres, self.stmts[self.put])
+            self.status_of.insert(self.nres, "10")
+            self.results = itertools.chain([{"status": "10"}], self.results)
         if self.cut is None and self.nres < len(self.stmts):
             was = self.stmts[self.nres]
             now = (x["file"]["name"], x["stmt"]) if x.get("file") else None
@@ -519,7 +535,8 @@ class Unroll(FL.Follow):
             if self.nres == self.put:
                 self.real = None    # (another run from here on)
             self.as_given = not over and (
-                self.nres < self.put or self.nres > self.put and not none)
+                self.nres < self.put
+                or self.nres >= self.put + self.puts and not none)
         elif self.as_given and (over or none):
             # Up to here the inputs were taken as what they are: the
             # run is the witness's, nothing of it is asked for, and it
@@ -803,6 +820,7 @@ class Unroll(FL.Follow):
             if merged:
                 self.must(goal, True)
             self.arrivals = 0
+            self.had_at.append(len(self.trail))
             if self.ti + 1 >= len(self.targets):
                 self.had, self.there = True, False
                 self.target, self.tnode = (None, None), self.graph.final
@@ -1922,7 +1940,8 @@ def given_as(m, f, put):
     f2 = f.clone()
     f2.id = f.id
     if put is not None:
-        f2.results = f.results[:put] + [{}] + f.results[put:]
+        f2.results = f.results[:put] + [{} for _ in range(m.puts)] \
+            + f.results[put:]
     if m.cut is not None:
         f2.results = f2.results[:m.cut]
     return f2
@@ -1955,6 +1974,9 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
     and the run is followed from there toward the target with what it
     was given after it as it was: a program asks for a record of
     another kind in the middle of what it reads, not only at the end.
+    Where one thing has to be set before another is copied, a row of
+    them is (there: ROW), until the ways gone toward before the target
+    are had: the one that brings the thing, and the one that sets it.
 
     The first pass goes toward the gate alone.  A pass that does not
     have it says what was wanted and not to be had: the gate's outcome
@@ -2075,7 +2097,8 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
         if log:
             log(f"unroll: w{w.id or 0:04d} -> {target[0]} "
                 f"{'true' if target[1] else 'false'}: pass {n_pass}"
-                + (", records there" if there else ", as the run")
+                + (", a row of records put in" if there == ROW else
+                   ", records there" if there else ", as the run")
                 + (f" by way of {targets[:-1]}" if len(targets) > 1 else "")
                 + (f", choices {let} left as they were" if let else "")
                 + ": " + ("an answer; " if got else "") + m.why + "; "
@@ -2157,9 +2180,9 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
             # can be asked to; one that read none, after a way that
             # writes what it tests)
             made = []
-            for j, place in m.made_under(
-                    search.tested(n), j_, search.tested, search.above_of,
-                    MADE) if FL.UNMADE else ():
+            for j, place, when in m.made_under(
+                    m.tests_at(j_, search.tested, n), j_, search.tested,
+                    search.above_of, MADE) if FL.UNMADE else ():
                 d, c, went = m.trail[j] if j < j_ else (n, None, None)
                 turn = [(d, not went)] if j < j_ else []
                 if turn and (d == n or turn[0] in targets and not out
@@ -2167,9 +2190,14 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
                     continue
                 if place is None:
                     if not known(c):
-                        made.append(turn)
+                        made.append((at, [], turn))
                     continue
-                made += [[arm, *turn] for arm in sx.writing((place,))[
+                # (a place that was copied from: before the copy was
+                # made, and so before those ways of the row that were
+                # gone by then right before it)
+                early = min(at, sum(p < when - 1 for p in m.had_at)) \
+                    if when < j else at
+                made += [(early, [arm], turn) for arm in sx.writing((place,))[
                     :WRITERS] if (out or arm not in targets) and arm[0] != d
                     and graph.test.get(arm[0]) is not None]
             # (what stood against it, as the solver says: the last of
@@ -2189,12 +2217,15 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
                     else:
                         turned.add((n, toward, x))
                         qs[0].insert(0, (there, new, records))
-            for lead in made:
-                new = targets[:at] + lead + then + targets[at:]
-                if (there, *new) not in seen and len(new) <= most_:
-                    seen.add((there, *new))
+            for early, first, lead in made:
+                new = targets[:early] + first + targets[early:at] + lead \
+                    + then + targets[at:]
+                lead = first + lead
+                mode = ROW if put is not None and early < at else there
+                if (mode, *new) not in seen and len(new) <= most_:
+                    seen.add((mode, *new))
                     qs[1 if len(lead) == 1 else 3].append(
-                        (there, new, records))
+                        (mode, new, records))
             known_ = [a for a in ways.get(n, ())]
             # (those that put a fixed value there that does not make it
             # go so come last)

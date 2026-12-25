@@ -373,3 +373,41 @@ def test_reporting_a_function_value_does_not_run_the_function_twice(tmp_path):
     assert "left" not in parts[0]                       # RANDOM
     assert parts[1]["left"] == "12.5" and parts[1]["left_from"] == "WS-TEXT"
     assert parts[2]["left"] == "4" and parts[2]["left_from"] == "WS-TEXT"
+
+
+def test_a_part_of_an_element_of_a_table_is_named(tmp_path):
+    """IF CELL (R, C) (2:2) = ...: which element the bytes are of, and
+    where in it.  A function of an element does not say which one."""
+    src = tmp_path / "CELLS.cbl"
+    src.write_text("""\\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. CELLS.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01  GRID.
+           05  ROWS-OF OCCURS 3 TIMES.
+               10  CELL OCCURS 4 TIMES PIC X(5) VALUE 'ABCDE'.
+       01  R                PIC 9 VALUE 2.
+       01  C                PIC 9 VALUE 3.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           IF CELL (R, C) (2:2) = 'BC'
+               DISPLAY 'PART'
+           END-IF
+           IF CELL (R, C) = 'ABCDE'
+               DISPLAY 'WHOLE'
+           END-IF
+           IF FUNCTION UPPER-CASE (CELL (R, C)) = 'ABCDE'
+               DISPLAY 'FUNCTION'
+           END-IF
+           STOP RUN.
+""")
+    exe = compile_prog(FORK_COBC, src, tmp_path / "dec", flags=DECISION_FLAGS)
+    trace = tmp_path / "t.jsonl"
+    r = run([exe], env=clean_env({"COBUL_TRACE": str(trace)}))
+    assert r.out.split() == [b"PART", b"WHOLE", b"FUNCTION"]
+    part, whole, func = (e["parts"][0] for e in read_trace(trace)
+                         if e["ev"] == "decision")
+    assert (part["left_from"], part["left_at"]) == ("CELL(2,3)", [1, 2])
+    assert whole["left_field"] == "CELL(2,3)" and "left_from" not in whole
+    assert "left_from" not in func and "left_field" not in func

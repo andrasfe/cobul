@@ -943,9 +943,11 @@ It rests on three things the fork provides beyond the spec:
   when the operand is a data item, with its subscripts (`WS-CODE(2)`). When
   the operand is a part of one item (`WS-TEXT(1:3)`) or a function of one
   item (`FUNCTION UPPER-CASE (FUNCTION TRIM (WS-NAME))`), it has `left_from`
-  or `right_from` instead: the item, when that is not in a table. For a part
-  there is also `left_at` or `right_at`: `[offset, length]`, the offset
-  counted from 0 (`WS-TEXT(2:3)` is `[1,3]`). A pending
+  or `right_from` instead: the item. For a part there is also `left_at` or
+  `right_at`: `[offset, length]`, the offset counted from 0 (`WS-TEXT(2:3)`
+  is `[1,3]`). A part of an element of a table is named with the subscripts
+  (`WS-CODE(2)(1:1)` has `left_from` `WS-CODE(2)`); a function of one is not
+  named, since its value does not say which element it was. A pending
   `CALL` has `arg_fields`, a pending `ACCEPT` has `field`. An argument is
   named by the item itself; an item that `REDEFINES` it is named only when
   nothing else has those bytes.

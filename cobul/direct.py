@@ -1605,19 +1605,28 @@ class Direct:
             # from (IF ... MOVE one thing ELSE MOVE another, and what
             # was moved is set by name); or, when no record sets all of
             # it, the records that set the items inside it
-            places = [(here[0], off, n, f)] + [
-                (r, lo, k, self.t.fields[fid] if fid is not None else f)
-                for r, lo, k, fid, sure, nth, feed, under in origins
-                if nth is None and (fid is not None or k == n)]
+            places = [(here[0], off, n, f, at)]
+            for r, lo, k, fid, sure, nth, feed, under in origins:
+                if fid is None and k != n:
+                    continue
+                enc = self.t.fields[fid] if fid is not None else f
+                # (set before it was copied, not before it is tested: a
+                # loop that asks for the next record until there is none
+                # has set the item anew by then, and copied nothing)
+                when = self.copied_at(node, at, nth, feed, under)
+                if when is not None:
+                    places.append((r, lo, k, enc, when))
+                if nth is None:
+                    places.append((r, lo, k, enc, at))
             whole = False
-            for r, lo, k, enc in places[:6]:
-                for src in self.by_name(r, lo, k, enc, node, at):
+            for r, lo, k, enc, when in places[:8]:
+                for src in self.by_name(r, lo, k, enc, node, when):
                     whole = True
                     add(src)
             if not whole:
-                for r, lo, k, enc in places[:6]:
+                for r, lo, k, enc, when in places[:8]:
                     if enc is f:
-                        add(self.by_parts(r, lo, k, f, node, at))
+                        add(self.by_parts(r, lo, k, f, node, when))
         if at is not None and any(s.alts for s in out):
             # the reads before the one taken, each a place of its own;
             # first the one that runs have shown to be where this
@@ -1637,6 +1646,24 @@ class Direct:
                 all_ += [s for s in group if s not in all_]
             out = all_
         return out + [s for s in weak if s not in out]
+
+    def copied_at(self, node, at, nth, feed, under):
+        """The decision of a run before which the bytes were that a copy
+        took, for what Static.origins() says of the copy: the last one
+        that went the way it is made under, or the nth for the nth
+        element of a table.  None where that is not known: the copy is
+        under no decision, or what is asked just before it is asked
+        after that decision."""
+        if under is None:
+            return None
+        line = self.lines.get(under[0][0])
+        if feed is not None and line is not None and feed > line:
+            return None
+        got = node.times(under[0])
+        k = bisect.bisect_left(got, at) if at is not None else len(got)
+        if nth is not None and nth > k:
+            return None
+        return got[(k if nth is None else nth) - 1] if k else None
 
     def pieces_at(self, node, k, r, lo, n):
         """The bytes (record, from, size), or what they are a copy of,

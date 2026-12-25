@@ -6084,6 +6084,8 @@ part_field_name (struct sb *b, const char *key, const cob_cobul_prog *p,
 /* ,"left_from":"NAME"[,"left_at":[offset,length]]: the data item an
    operand was made from, when the operand is not the item itself but a
    part of it (then with the place, counted from 0) or a function of it.
+   Of an element of a table only a part, with the subscripts worked out
+   from where its bytes are: a function's bytes do not tell which one.
    The compiler gives -(index + 2) for that. */
 static void
 part_from_name (struct sb *b, const char *side, const cob_cobul_prog *p,
@@ -6093,7 +6095,38 @@ part_from_name (struct sb *b, const char *side, const cob_cobul_prog *p,
 	const int		idx = -code - 2;
 	const unsigned char	*item;
 
-	if (!rt || idx < 0 || idx >= p->nfields || rt->ndims[idx]) {
+	if (!rt || idx < 0 || idx >= p->nfields) {
+		return;
+	}
+	if (rt->ndims[idx]) {
+		int	subs[COBUL_MAX_DIMS];
+		int	ones[COBUL_MAX_DIMS];
+		long	off;
+		int	i;
+
+		for (i = 0; i < COBUL_MAX_DIMS; i++) {
+			ones[i] = 1;
+		}
+		item = field_addr (p, idx, ones);
+		if (!item || !f || !f->data) {
+			return;
+		}
+		off = (long)(f->data - item);
+		for (i = 0; i < rt->ndims[idx]; i++) {
+			const cob_cobul_field *d = &p->fields[rt->dims[idx][i]];
+			if (off < 0 || d->size <= 0
+			 || off / d->size >= d->occurs) {
+				return;
+			}
+			subs[i] = (int)(off / d->size) + 1;
+			off %= d->size;
+		}
+		if (off + (long)f->size > (long)p->fields[idx].size) {
+			return;
+		}
+		sb_printf (b, ",\"%s_from\":", side);
+		sb_field_name (b, p, idx, subs, rt->ndims[idx]);
+		sb_printf (b, ",\"%s_at\":[%ld,%ld]", side, off, (long)f->size);
 		return;
 	}
 	sb_printf (b, ",\"%s_from\":", side);

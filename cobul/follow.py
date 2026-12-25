@@ -182,7 +182,12 @@ class Follow(solve.Machine):
         self.origins = {}       # record -> what was written there, in
         #                          order: (decisions made before, writes made
         #                          before, from, to, the places it is copied
-        #                          or worked out from)
+        #                          or worked out from: record, from, to, and
+        #                          whether these are the same bytes)
+        self.test_at = {}       # place in the trail -> (decision, what was
+        #                          tested there), of those that test an
+        #                          element of a table or a part of an item
+        self.chosen = {}        # (a statement: does it name such a one?)
         self.moving, self.writes = (), 0
         # (not the method itself: the run would refer to itself by it,
         # and all its terms, gigabytes with a large program, would be
@@ -217,25 +222,73 @@ class Follow(solve.Machine):
                 (len(self.trail), self.writes, off, off + size, self.moving))
             self.writes += 1
 
-    def places_in(self, x, out):
-        """The places a statement reads, as they are at this time (a
-        table item with a subscript that is not known: all of it)"""
+    def places_in(self, x, out, s):
+        """The places a statement reads, as they are at this time: of a
+        table the element that is chosen (all of it where that can not
+        be told)"""
         if isinstance(x, list):
             for y in x:
-                self.places_in(y, out)
+                self.places_in(y, out, s)
         elif isinstance(x, dict):
             if isinstance(x.get("f"), int):
-                f = self.p.fields[x["f"]]
-                size = f["size"]
-                if "subs" in x and self.p.tables[f["id"]]:
-                    size += sum((most - 1) * stride for stride, most
-                                in self.p.tables[f["id"]])
-                out.append((self.p.root[f["id"]], f["offset"],
-                            f["offset"] + size))
+                out.append(self.place_now(x, s))
             for k, y in x.items():
                 if k != "f" and isinstance(y, (list, dict)):
-                    self.places_in(y, out)
+                    self.places_in(y, out, s)
         return out
+
+    def place_now(self, x, s):
+        """(record, from, to) of an item, as the run has it here"""
+        f = self.p.fields[x["f"]]
+        base, off, size = self.p.root[f["id"]], f["offset"], f["size"]
+        if "subs" in x or "off" in x:
+            try:
+                base, off, size, _ = self.place(x, Concrete(self, s))
+                return base, off, off + size
+            except (Unsupported, Split):
+                size += sum((most - 1) * stride for stride, most
+                            in self.p.tables[f["id"]] or ())
+        return base, off, off + size
+
+    def chooses(self, x):
+        """Does a condition name an element of a table, or a part of an
+        item?"""
+        got = self.chosen.get(id(x))
+        if got is None:
+            got, todo = False, [x]
+            while todo and not got:
+                y = todo.pop()
+                if isinstance(y, dict):
+                    got = isinstance(y.get("f"), int) \
+                        and ("subs" in y or "off" in y)
+                    todo.extend(y.values())
+                elif isinstance(y, list):
+                    todo.extend(y)
+            self.chosen[id(x)] = got
+        return got
+
+    def tests_at(self, j, tests, d=None):
+        """The places tested by the decision at place j of the trail (d:
+        which one it is, where the trail may end before it: the model of
+        a run may, and one that was stopped there does)"""
+        if d is None:
+            d = self.trail[j][0]
+        n, got = self.test_at.get(j, (None, None))
+        return got if n == d else tests(d)
+
+    @staticmethod
+    def copied(src, a, lo, hi):
+        """Where some bytes come from that a statement wrote: src, what
+        logged() has of it; a, where it began to write.  Of what was
+        copied as it is only those bytes, not all that was copied with
+        them."""
+        for base, b0, b1, same in src:
+            if not same:
+                yield base, b0, b1
+                continue
+            b, e = b0 + max(lo - a, 0), min(b0 + hi - a, b1)
+            if b < e:
+                yield base, b, e
 
     def came_from(self, places, t, tests, most):
         """What the items held when the decision at place t of the trail
@@ -251,7 +304,7 @@ class Follow(solve.Machine):
         its turn.  tests: decision -> the places it tests."""
         out, had, seen = [], set(), set()
         # (a place, and before what: a decision or a write)
-        todo = collections.deque((p, (t + 1,)) for p in places)
+        todo = collections.deque((p[:3], (t + 1,)) for p in places)
         steps = 0
         while todo and len(out) < most and steps < ORIGINS:
             steps += 1
@@ -270,7 +323,8 @@ class Follow(solve.Machine):
                 if (base, i) in seen:
                     continue
                 seen.add((base, i))
-                todo.extend((p, (n, nth)) for p in src)
+                todo.extend((p, (n, nth))
+                            for p in self.copied(src, a, lo, hi))
                 for j in range(n - 1, max(n - 1 - RIGHT_BEFORE, -1), -1):
                     if j in had:
                         continue
@@ -279,19 +333,23 @@ class Follow(solve.Machine):
                     if not known(c):
                         out.append(j)
                     else:
-                        todo.extend((p, (j + 1,)) for p in tests(d))
+                        todo.extend((p, (j + 1,))
+                                    for p in self.tests_at(j, tests))
         return out[:most]
 
     def made_under(self, places, t, tests, above, most):
         """What the items held when the decision at place t of the trail
         was made: why was it that?  Gives, the nearest first,
 
-          (j, None)   the decision at place j of the trail stands around
-                      what wrote it: had it gone the other way, that
-                      would not have been written then
-          (j, place)  the place it came from, where it was before a
-                      statement copied it (or the place asked about): had
-                      something else been written there, before place j
+          (j, None, j)   the decision at place j of the trail stands
+                         around what wrote it: had it gone the other way,
+                         that would not have been written then
+          (j, place, n)  the place it came from, where it was before a
+                         statement copied it (or the place asked about):
+                         had something else been written there, before
+                         place n (where it was copied, that is not the
+                         last time before it was tested), the decision at
+                         place j might have gone the other way
 
         and the same of what such a decision tests in its turn, if that
         depends on no input (then j is that decision's place).
@@ -299,17 +357,22 @@ class Follow(solve.Machine):
         As came_from(), but only for the decisions that stand around
         what wrote it, not all right before it, and those that depend on
         no input too.  above: decision -> the ways it is come to under
-        (Static.above).  most: decisions.  One that tests what is asked
-        about itself (is there a message yet?) is gone past: it went as
-        what was written before it said."""
-        out, had, seen, asked = [], set(), set(), set(places)
-        todo = collections.deque((p, (t + 1,), t) for p in places)
+        (Static.above).  most: decisions; where what is asked about was
+        copied from is gone back to however many there are.  One that
+        tests what is asked about itself (is there a message yet?) is
+        gone past: it went as what was written before it said."""
+        out, had, seen = [], set(), set()
+        asked = set(tests(self.trail[t][0])) if t < len(self.trail) \
+            else set(places)
+        todo = collections.deque((p[:3], (t + 1,), t) for p in places)
         steps = 0
-        while todo and len(had) < most and steps < ORIGINS:
+        while todo and steps < ORIGINS:
             steps += 1
             place, before, at = todo.popleft()
+            if len(had) >= most and at != t:
+                continue
             base, lo, hi = place
-            out.append((at, place))
+            out.append((at, place, min(before[0], at)))
             log = self.origins.get(base, ())
             i = bisect.bisect_left(log, before)
             left, looked = hi - lo, 0
@@ -322,8 +385,11 @@ class Follow(solve.Machine):
                 if (base, i) in seen:
                     continue
                 seen.add((base, i))
-                todo.extend((p, (n, nth), at) for p in src)
+                todo.extend((p, (n, nth), at)
+                            for p in self.copied(src, a, lo, hi))
                 if not n:
+                    continue
+                if len(had) >= most:
                     continue
                 over, near = above(self.trail[n - 1][0]), [n - 1]
                 for j in range(n - 2, max(n - 2 - AROUND, -1), -1):
@@ -337,9 +403,10 @@ class Follow(solve.Machine):
                     mine = tests(d)
                     if not asked.isdisjoint(mine):
                         continue
-                    out.append((j, None))
+                    out.append((j, None, j))
                     if known(c):
-                        todo.extend((p, (j + 1,), j) for p in mine)
+                        todo.extend((p, (j + 1,), j)
+                                    for p in self.tests_at(j, tests))
         return out
 
     # concrete beside symbolic
@@ -606,6 +673,8 @@ class Follow(solve.Machine):
             self.give_up(s, f"line {self.line}: {e}")
             return None, None
         ok = n is not None and n >= 0
+        if ok and self.chooses(x):
+            self.test_at[len(self.trail)] = n, self.places_in(x, [], s)
         self.steer(n, c, s)
         if self.merging:
             # both ways, as the machine of solve.py does
@@ -754,11 +823,25 @@ class Follow(solve.Machine):
             why = f"line {self.line}: a write outside an item"
             self.unknown[why] = self.unknown.get(why, 0) + 1
             return s
-        self.moving = self.places_in(src, [])
+        same = self.as_it_is(src, dst)
+        self.moving = tuple((*p, same) for p in self.places_in(src, [], s))
         try:
             return super().move(src, dst, s)
         finally:
             self.moving = ()
+
+    def as_it_is(self, src, dst):
+        """Does a MOVE between them copy the bytes, from the first on?"""
+        if "f" not in src or "f" not in dst or src.get("all"):
+            return False
+        a, b = self.p.fields[src["f"]], self.p.fields[dst["f"]]
+        plain = ("group", "alphanumeric")
+        return (a["type"] in plain or "off" in src) \
+            and (b["type"] in plain and not self.p.attrs[b["id"]][3]
+                 & solve.JUSTIFIED or "off" in dst) \
+            or "off" not in src and "off" not in dst and a["type"] != "group" \
+            and a["size"] == b["size"] and tuple(self.p.attrs[a["id"]]) \
+            == tuple(self.p.attrs[b["id"]])
 
     def learn(self, x, s, held):
         pass
@@ -776,7 +859,8 @@ class Follow(solve.Machine):
             return super().simple(x, s, jumps)
         if x["op"] != "move":
             # (a sum comes from what is added, and from what was there)
-            self.moving = self.places_in(x, [])
+            self.moving = tuple((*p, False)
+                                for p in self.places_in(x, [], s))
             try:
                 return self.simple_(x, s, jumps)
             finally:
@@ -1185,6 +1269,8 @@ PUT_ONLY = int(os.environ.get("FOLLOW_PUT_ONLY", 1))
 # record put in for what they test (Search.unmade; 0: none)
 UNMADE = int(os.environ.get("FOLLOW_UNMADE", 6))
 UNMADE_SHARE = 0.15     # ... of the time, for those
+WEIGHTY = 4             # outcomes that more than so many wait behind come before
+WEIGHTIEST = 4          # ... all others of a run (weighty()): so many of them
 UNMADE_EACH = 16        # ... records put in for one outcome on one run
 UNMADE_PASSES = 2       # ... and passes for one of them
 AROUND = 64         # ... decisions of a run looked back at for those that
@@ -2853,19 +2939,20 @@ class Search:
         to go is had on the way to the outcome.  t: the place of the
         outcome's decision in the run.  Gives what put_at() gives."""
         ways, where, fixed = {}, {}, {}
-        for j, place in m.made_under(self.tested(key[0]), t, self.tested,
-                                     self.above_of, UNMADE):
+        for j, place, n in m.made_under(
+                m.tests_at(t, self.tested, key[0]), t, self.tested,
+                self.above_of, UNMADE):
             if place is None:
                 continue
             d, way = real[j]
-            where[-1 - j] = (j,)
+            where[-1 - n] = (n,)
             for arm in self.static.writing((place,)):
                 a = arm if arm[0] in by else None \
                     if (arm[0], True) in at or (arm[0], False) in at \
                     else self.nearest_to(arm[0], at, nearest)
                 if a is not None and arm[0] != d:
                     chain = (arm,) if j == t else (arm, (d, not way))
-                    ways.setdefault(a, []).append((chain, -1 - j))
+                    ways.setdefault(a, []).append((chain, -1 - n))
                     fixed[chain] = fixed.get(chain, True) \
                         and not self.static.copies_in(arm, place)
         out = []
@@ -2961,10 +3048,14 @@ class Search:
         if self.graph is None:
             self.graph = U.Graph(self.p, g.ends)
         log = g.log if os.environ.get("FOLLOW_TRACE") else None
+        worth = self.wanted()
         for i, (key, put, chain) in enumerate(puts):
-            # (of the time that runs followed past their records have)
+            # (of the time that runs followed past their records have;
+            # more of it for what a part of the program waits behind)
+            share = UNMADE_SHARE * (
+                2 if worth.get(key, 0) > WEIGHTY else 1)
             if time.time() > until - 1 or (
-                    st["t_unmade"] > UNMADE_SHARE * self.own_time() + 1
+                    st["t_unmade"] > share * self.own_time() + 1
                     if unmake else st["t_pass"] + st["t_run"]
                     > U_SHARE * self.own_time() + 1):
                 # (the run is not followed again: later, then)
@@ -3125,8 +3216,12 @@ class Search:
         toward_ = getattr(w, "toward", None)
         if toward_ in dull:
             dull = [toward_]
+        # (first what was asked for least, and what many wait behind so
+        # many more times: unrolls() has them so too)
+        worth = self.wanted()
         dull.sort(key=lambda k: (not g.is_goal(k[0]),
-                                 self.told.get(k, {}).get("set", 0), k))
+                                 self.told.get(k, {}).get("set", 0)
+                                 - int(worth.get(k, 1)).bit_length(), k))
         ak, kids, done = Asker(m, self.z3, 0.5), [], set()
         tried, nearest, fresh = [], {}, set()
         for key in dull:
@@ -3170,7 +3265,8 @@ class Search:
                 if a is not None:
                     toward.setdefault(a, via[arm])
             made = [turn[j] for j in m.came_from(
-                self.tested(key[0]), t, self.tested, MADE_IT) if j in turn]
+                m.tests_at(t, self.tested, key[0]), t, self.tested, MADE_IT)
+                    if j in turn]
             if PUT_IN and UNMADE:
                 self.to_unmake += self.unmade(m, f, key, real, t, by, at,
                                               nearest)
@@ -3299,6 +3395,17 @@ class Search:
             exact.append((x, ans))
         taken |= self.ask(w, f, m, exact, until)
         self.vain |= {(x[2], x[3]) for x, _ in exact} - taken
+
+    def weighty(self, real, could, worth, most):
+        """The outcomes a run came to and has nothing to be asked for
+        (could: those it has), that are worth more than `most`: those
+        worth most, a few"""
+        seen = set(real)
+        out = [k for k, n in worth.items()
+               if n > max(most, WEIGHTY) and (k[0], not k[1]) in seen
+               and k not in seen and k not in could]
+        out.sort(key=lambda k: (-worth[k], k))
+        return out[:WEIGHTIEST]
 
     def led_through(self, open_):
         """The ways no run has gone that outcomes asked for wait behind
@@ -3781,11 +3888,26 @@ class Search:
                            key=lambda x: (-worth.get((x[2], x[3]), 0),
                                           not g.is_goal(x[2])))
             stop = min(until, time.time() + max(share, until - end))
-            self.asks(w, f, m, ak, goals, stop, until)
-            self.written(w, f, m, real, self.open(), until, ways)
+            # Before all that: the outcomes that more wait behind than
+            # behind any the run can be asked for, where the run came to
+            # them and the program had set what they test.  A run has
+            # hundreds to turn, its time ends, and the one that opens a
+            # part of the program would be the one there was no time for.
+            # (some of the time is kept for the records put in for them)
+            most = max((worth.get((x[2], x[3]), 0) for x in goals), default=0)
+            first = self.weighty(real, could, worth, most)
+            asked_by = until
+            if first:
+                self.written(w, f, m, real, set(first), min(
+                    until, time.time() + share / 4), ways)
+                if self.to_unmake or self.to_put:
+                    asked_by -= max(0.0, until - time.time()) / 4
+            self.asks(w, f, m, ak, goals, min(stop, asked_by), asked_by)
+            self.written(w, f, m, real, self.open() - set(first), asked_by,
+                         ways)
             if rest:
                 self.asks(w, f, m, ak, rest,
-                          min(until, time.time() + share / 4), until)
+                          min(asked_by, time.time() + share / 4), asked_by)
             self.stats["asked"] += len(ak.times)
             self.stats["t_ask"] += sum(ak.times)
             log(f"follow: {'w%04d' % w.id if w.id is not None else 'a run'}"
@@ -3802,11 +3924,12 @@ class Search:
             if self.to_unmake:
                 # (one for each outcome, then the next for each: the
                 # time is for all of them.  First those that had least)
-                nth, puts = {}, []
+                nth, puts, worth = {}, [], self.wanted()
                 for x in self.to_unmake:
                     nth[x[0]] = nth.get(x[0], -1) + 1
                     puts.append((nth[x[0]], x[0] != getattr(
-                        w, "toward", None), self.unput.get(x[0], 0), x))
+                        w, "toward", None), self.unput.get(x[0], 0) - int(
+                            worth.get(x[0], 1)).bit_length(), x))
                 puts.sort(key=lambda x: x[:3])
                 self.to_unmake = []
                 self.put_in(w, f, real, [x[3] for x in puts], until,
