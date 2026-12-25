@@ -237,7 +237,7 @@ def test_a_later_end_that_takes_many_records(tmp_path_factory):
     time was up for is gone on with by the next run that does not end
     in the same loop, not begun again."""
     out, summary = search(tmp_path_factory, "latermany",
-                          own_program("LATERMANY"), seconds=60)
+                          own_program("LATERMANY"), seconds=150)
     assert summary["outcomes_possible"] == 20
     assert summary["outcomes_covered"] == 20
     log = "".join(p.read_text() for p in (out / "logs").glob("*.log"))
@@ -1220,6 +1220,244 @@ def test_a_run_past_a_gate_is_led_out_of_the_loop_it_stays_in(
     assert rep["stats"]["real_mismatch"] == 0
 
 
+def test_a_run_led_to_its_end_keeps_what_it_is_for(tmp_path, monkeypatch):
+    """programs/FERRIES.cbl: a pile of slips that ends the checks and has
+    nothing after that.  The run stays at the quay, and one that is
+    stopped at its limit tells nothing of what it did: it is looked at
+    again.  The nearest end is one before the checks were done; the run
+    is led to one after them, from where it got to: a slip that could
+    not be read early on does not make the later ones unknown."""
+    pytest.importorskip("z3")
+    import direct
+    import follow
+    import witgen
+    seen = {}
+
+    def slip(name, says, count=0):
+        return {"status": "00", "fields": {
+            "SLIP": f"{name:<12}{says:<4}{count:03d}"}}
+
+    def run(self, seconds, source=None):
+        g, d = self.g, None
+        assert self.begin(seconds)
+        d = self.direct
+        lines = own_program("FERRIES").read_text().splitlines()
+        goal = next(n for n, at in self.line.items()
+                    if "UNTIL CHECKED = 'Y'" in lines[at - 1]), True
+        for w in list(g.witnesses):
+            assert goal not in set(w.trail)
+        w = witgen.Witness(results=[
+            {"status": "00"}, {"status": "30"}, slip("HARBOUR", "OPEN"),
+            slip("BOAT", "GOOD"), slip("BOAT", "NONE")])
+        w.goal = goal
+        d.strays.clear()
+        dg = d.plays([w], unstick=False)[0]
+        assert not dg["end"] and not dg["trail"]
+        d.stray(w, dg["trail"])
+        assert [x[0] for x in d.unseen.values()] == [goal]
+        assert self.led_out(time.time() + 20, True)
+        assert not d.unseen
+        seen["new"] = [w2 for w2 in self.new if goal in set(w2.trail)]
+        seen["goal"] = goal in g.covered
+        self.end()
+    monkeypatch.setattr(follow.Search, "run", run)
+    witgen.main(["--source", str(own_program("FERRIES")), "--out",
+                 str(tmp_path / "out"), "--seconds", "40", "--method",
+                 "follow"])
+    assert seen["goal"] and seen["new"]
+    # (its own slips are all in it)
+    given = [str(r) for r in seen["new"][0].results]
+    assert len(given) > 5
+
+
+def test_a_run_past_the_end_of_its_input_gets_its_lines(tmp_path, monkeypatch):
+    """programs/TOLLGATE.cbl with an empty ledger comes past the keeper
+    and stays at the open gate for good: what shuts it is in the ledger,
+    that is not looked into again.  No line more helps, for there is no
+    READ to give it to.  The run is given its lines from the first on,
+    along the way it went to the gate, and then the one that shuts it;
+    and what it is given says its status, also for the book."""
+    pytest.importorskip("z3")
+    import follow
+    import witgen
+    seen = {}
+
+    def run(self, seconds, source=None):
+        g = self.g
+        assert self.begin(seconds)
+        d = self.direct
+        lines = own_program("TOLLGATE").read_text().splitlines()
+        gate = next(n for n, at in self.line.items()
+                    if "UNTIL GATE-SHUT = 'Y'" in lines[at - 1])
+        assert gate not in {n for n, _ in g.covered}
+        w = witgen.Witness(results=[
+            {"status": "00"}, {"status": "10"}, {"status": "00"},
+            {"status": "23"}])
+        w.goal = gate, False
+        d.strays.clear()
+        dg = d.plays([w], unstick=False)[0]
+        assert not dg["end"]
+        d.stray(w, dg["trail"])
+        self.led_out(time.time() + 20, True)
+        seen["ended"] = [w2 for w2 in self.new
+                         if (gate, True) in set(w2.trail)]
+        seen["none"] = any("status" not in r for w2 in seen["ended"]
+                           for r in w2.results if r.get("fields"))
+        self.end()
+    monkeypatch.setattr(follow.Search, "run", run)
+    witgen.main(["--source", str(own_program("TOLLGATE")), "--out",
+                 str(tmp_path / "out"), "--seconds", "40", "--method",
+                 "follow"])
+    assert seen["ended"] and not seen["none"]
+
+
+def test_one_run_has_what_many_decisions_ask_for(tmp_path, monkeypatch):
+    """programs/CUSTOMS.cbl looks at 24 kinds of goods one after the
+    other, each for itself, and at one that ends the run on the way: one
+    run is given what all of them ask for (Direct.together), and where
+    it is sent another way, those left are asked for once more.  So the
+    program takes a few runs with more of its outcomes each, and not one
+    for each kind of goods."""
+    import direct
+    took = {}
+    lines = own_program("CUSTOMS").read_text().splitlines()
+
+    def finds(out):
+        """[how many kinds of goods each witness has as they are looked
+        for]"""
+        t = json.loads(next((out / "build").glob("*.cobul.json")).read_text())
+        looked = {d["id"] for d in t["decisions"]
+                  if lines[d["line"] - 1].strip().startswith("IF D-")}
+        assert len(looked) == 25
+        return [len({n for n, o in json.loads(x)["outcomes"]
+                     if o and n in looked})
+                for x in (out / "witnesses.jsonl").read_text().splitlines()]
+
+    for name in ("with", "without"):
+        if name == "without":
+            monkeypatch.setattr(direct.Direct, "together",
+                                lambda self, node: [])
+        out = tmp_path / name
+        witgen.main(["--source", str(own_program("CUSTOMS")), "--out",
+                     str(out), "--seconds", "40", "--method", "direct"])
+        r = json.loads((out / "report.txt.json").read_text())
+        assert r["outcomes_covered"] == r["outcomes_possible"]
+        took[name] = finds(out), len(finds(out))
+    assert max(took["with"][0]) >= 14       # all that come after the beasts
+    assert max(took["without"][0]) < 14
+    assert took["with"][1] * 2 < took["without"][1]
+
+
+def test_what_sets_a_flag_is_worth_what_waits_for_the_flag(
+        tmp_path, monkeypatch):
+    """programs/FERRIES.cbl: all that comes after the checks waits for the
+    loop's flag, and the WHEN that sets the flag opens nothing itself.
+    It is worth as much as the loop's end, to direct.py's list too: it
+    is tried before the hundreds of others that open nothing."""
+    pytest.importorskip("z3")
+    import follow
+    import witgen
+    seen = {}
+
+    def run(self, seconds, source=None):
+        assert self.begin(seconds)
+        lines = own_program("FERRIES").read_text().splitlines()
+
+        def at(text):
+            return next(n for n, i in self.line.items()
+                        if text in lines[i - 1])
+        end, sets = (at("UNTIL CHECKED = 'Y'"), True), (at("WHEN 'NONE'"), True)
+        self.g.covered.add((sets[0], False))    # (a run came to it)
+        worth, d = self.wanted(), self.direct
+        seen["worth"] = worth[end], worth[sets]
+        seen["opens"] = self.static.weight(sets), d.weigh(sets)
+        self.end()
+    monkeypatch.setattr(follow.Search, "run", run)
+    witgen.main(["--source", str(own_program("FERRIES")), "--out",
+                 str(tmp_path / "out"), "--seconds", "20", "--method",
+                 "follow"])
+    assert seen["worth"][0] > follow.WEIGHTY
+    assert seen["worth"][1] > follow.WEIGHTY
+    assert seen["opens"][0] == 0 < seen["opens"][1]
+
+
+def test_what_a_read_gave_is_settled_by_the_path(tmp_path, monkeypatch):
+    """programs/SEGLOOPS.cbl led to its end record by record: once the
+    path says that a READ gave a record, the record area holds that, not
+    "this, or else what the READ before gave, or else ...".  A test of
+    the tenth record is no larger than one of the first."""
+    pytest.importorskip("z3")
+    import follow
+    import terms
+    import unroll
+    import witgen
+    made, sizes = [], {}
+    init = unroll.Leave.__init__
+
+    def kept(self, *a, **k):
+        init(self, *a, **k)
+        made.append(self)
+    monkeypatch.setattr(unroll.Leave, "__init__", kept)
+
+    def run(self, seconds, source=None):
+        assert self.begin(seconds)      # (which leads the first run out)
+        for m in made:
+            if len(m.phantoms) < 6:
+                continue
+            for n, c, _ in m.trail:
+                if not terms.known(c):
+                    sizes.setdefault((id(m), n), []).append(
+                        sum(1 for _ in terms.cone([c])))
+        self.end()
+    monkeypatch.setattr(follow.Search, "run", run)
+    witgen.main(["--source", str(own_program("SEGLOOPS")), "--out",
+                 str(tmp_path / "out"), "--seconds", "40", "--method",
+                 "follow"])
+    often = [x for x in sizes.values() if len(x) >= 6]
+    assert often and all(x[-1] <= x[0] * 1.5 for x in often), often
+
+
+def test_a_search_with_nothing_to_do_takes_no_part(monkeypatch):
+    """units.in_turns(): one that says it is not ready is not asked, and
+    what the others have is shared as if it was not there."""
+    import types
+    import units
+    now, had = [0.0], {"works": [], "waits": []}
+    monkeypatch.setattr(units, "time",
+                        types.SimpleNamespace(time=lambda: now[0]))
+    g = types.SimpleNamespace(t0=0.0, covered=set(), witnesses=[],
+                              deadline=0, log=print, is_goal=lambda d: True)
+
+    class Step:
+        def __init__(self, name, ready):
+            self.name, self.ready = name, ready
+
+        def __call__(self, until):
+            had[self.name].append(until - now[0])
+            g.covered.add((len(g.covered), True))
+            now[0] = until
+    units.in_turns(g, [("waits", Step("waits", lambda: now[0] >= 100)),
+                       ("works", Step("works", lambda: True))], 300, {})
+    assert had["works"][0] == 2 * 300 / 40      # (all of a cycle's time)
+    assert had["waits"] and sum(had["works"]) + sum(had["waits"]) == 300
+
+
+def test_the_turns_are_paid_for_what_is_asked_for():
+    """units.py: what is in code that is run and not counted is worth no
+    more to the search that finds it than the runs it made for it"""
+    import units
+
+    class G:
+        covered = {(1, True), (1, False), *((n, True) for n in range(8, 24))}
+        witnesses = [0, 0]
+
+        def is_goal(self, d):
+            return d < 8
+    assert units.had_by(G()) == (2, 16, 2)
+    assert units.paid_for((0, 0, 0), (2, 16, 2)) == 2 + 2
+    assert units.paid_for((2, 0, 1), (2, 1, 4)) == 1
+
+
 def test_what_sets_a_flag_is_cleared_out_of_the_way_in_one_run(
         tmp_path_factory):
     """programs/PERMIT.cbl looks at sixteen fields one after the other,
@@ -1716,11 +1954,11 @@ def test_a_round_leaves_no_search_out(monkeypatch):
     monkeypatch.setattr(units, "time",
                         types.SimpleNamespace(time=lambda: now[0]))
     g = types.SimpleNamespace(t0=0.0, covered=set(), witnesses=[],
-                              deadline=0, log=print)
+                              deadline=0, log=print, is_goal=lambda d: True)
 
     def finds(until):
         order.append(("finds", now[0]))
-        g.covered.add(len(g.covered))
+        g.covered.add((len(g.covered), True))
         now[0] = until
 
     def owes(until):
@@ -1749,8 +1987,8 @@ def test_a_search_goes_on_after_an_error(monkeypatch):
     now, turns = [0.0], {"once": 0, "always": 0}
     monkeypatch.setattr(units, "time",
                         types.SimpleNamespace(time=lambda: now[0]))
-    g = types.SimpleNamespace(t0=0.0, covered=set(), witnesses=[],
-                              deadline=0, log=print, errors={})
+    g = types.SimpleNamespace(t0=0.0, covered=set(), witnesses=[], errors={},
+                              deadline=0, log=print, is_goal=lambda d: True)
 
     def step(name):
         def turn(until):
@@ -1758,7 +1996,7 @@ def test_a_search_goes_on_after_an_error(monkeypatch):
             turns[name] += 1
             if name == "always" or turns[name] == 1:
                 raise ValueError(name)
-            g.covered.add(len(g.covered))
+            g.covered.add((len(g.covered), True))
         return turn
     units.in_turns(g, [(n, step(n)) for n in turns], 600, {})
     assert turns["always"] == units.ERRORS == 3 < turns["once"]

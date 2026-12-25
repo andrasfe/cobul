@@ -2004,6 +2004,44 @@ given are taken back. Where the run with nothing set does not end
 either, the first witness is made this way. `tests/programs/SEGLOOPS.cbl`
 (two such loops): no outcome of 42 without this, 37 to 39 with it.
 
+A run tells what it did when it ends; one that is stopped at its limit
+tells nothing, which is not the same as having done nothing. It is noted
+with the outcome it was made for (`Direct.unseen`) and made again as far
+as it gets when it has its turn, first the one made for what most waits
+behind (`Direct.sight`). It is led out for something: for that outcome,
+or for the ones of most worth that only it took. The nearest end of a
+program is often one before the loop, so an end without that outcome is
+no answer, and neither is what the run was given up to there taken back
+(`leave(..., floor, goal)`). `tests/programs/FERRIES.cbl` is a small one
+of the kind.
+
+There are runs that no record more leads out: the file was at its end long
+before, the program noted that and does not read on, and what would end the
+loop comes from that file. Such a run is given its records from the first
+READ that got none on, along its own decisions up to what it took
+(`unroll.relight`), and is led out from there (`Search.led_lit`). What a file
+statement is given then says its status too, the one it was taken to have
+(`child_of`): left out, the usual one of that statement was used, and the run
+went another way. `tests/programs/TOLLGATE.cbl` is a small one of the kind.
+
+Behind a gate there is often a row of decisions, each on a field of its own.
+A run for each of them shows one outcome at a time. `Direct.together` makes
+one run with the input that up to 64 of them ask for; where one of them sends
+the run another way, those left are asked for once more in one run, or half of
+them in each if the run had none. A generated program with 990 such fields
+behind its gate: 1,515 of 2,264 outcomes in 560 seconds without it, 2,262 in
+300 with it. `tests/programs/CUSTOMS.cbl` is a small one of the kind.
+
+An outcome is worth what waits behind it, also where a flag is between: what
+sets the flag is worth its share of what waits for the flag, in every search
+(`Search.wanted`, `Direct.weigh`).
+
+Once the path says that a READ gave a record, the record area holds that
+record, and no more "this, or else what the READ before gave, or else
+..." (`Follow.settled`). A pass over 44 records with a row of 900 tests of
+the record took 0.5 seconds with this and 6.3 without, for the same
+answer; most passes had been stopped before that, and begun again.
+
 A record may also be wanted in the middle of what a run read, not at
 its end: a record of another kind before the next one, as where a
 program reads what a step is given and then any number of records that
@@ -2091,7 +2129,11 @@ of the program from the storage a real run had there, every way through it
 at once), `clear.py` and, where the program is performed in part by code
 that is not counted (`--skip-paragraphs`, `--goal-lines`), `answers.py`,
 in turns. Each goes on from all the witnesses there are, and the one that
-finds more has more of the time.
+finds more has more of the time. What it is paid for is the outcomes asked
+for; of the others (code that is run and not counted) no more than one for
+a run, or one step that takes a thousand of them would have the rest of the
+round. To lead runs out that do not end (`follow.py`, above) is a search
+of its own here, with no part of the time while there is no such run.
 
 `clear.py` is for a decision that tests what the program itself has set,
 under many decisions before it: a form whose fields are looked at one

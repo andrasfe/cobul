@@ -635,12 +635,45 @@ class Tables:
             g.log(f"units: {v} times: {k}")
 
 
+class Leads:
+    """The way out of the loops that runs stay in (follow.py's led_out()),
+    as a search of its own"""
+
+    def __init__(self, s):
+        self.s, s.led_apart = s, True
+
+    def ready(self):
+        """Is there such a run?  (If not it has no part of the time)"""
+        return bool(self.s.direct.strays or self.s.direct.unseen)
+
+    def __call__(self, until):
+        self.s.leads(until)
+
+
+def had_by(g):
+    """(outcomes asked for that are taken, others, witnesses)"""
+    n = sum(1 for d, _ in g.covered if g.is_goal(d))
+    return n, len(g.covered) - n, len(g.witnesses)
+
+
+def paid_for(was, now):
+    """What a search is paid for between two had_by(): the outcomes that
+    are asked for, and of the others no more than one for a run (code
+    that is run and not counted may have a thousand of them in a row,
+    and one run that takes them all is one step)"""
+    goals, others, runs = (b - a for a, b in zip(was, now))
+    return goals + min(others, runs)
+
+
 def in_turns(g, steps, seconds, paid):
     """The searches [(name, a turn of it until a time)] in turns, until
     the round's time is up or none finds anything: (outcomes each found,
     seconds each had, what the next round is told: see kept.save()).
     paid: what the round before told."""
     n = len(steps)
+
+    def ready(step):
+        return getattr(step, "ready", lambda: True)()
     # (to run the witnesses given may take a good part of the round)
     begun, end, idle = time.time(), g.t0 + seconds, 0
     part = n * max(seconds / 40, 4.0)
@@ -662,11 +695,15 @@ def in_turns(g, steps, seconds, paid):
             name, step = steps[i]
             if i in dead or time.time() >= end:
                 continue
-            rate = [(f + 1) / sp for f, sp in zip(found, spent)]
+            if not ready(step):
+                continue
+            rate = [(f + 1) / sp if ready(steps[k][1]) else 0.0
+                    for k, (f, sp) in enumerate(zip(found, spent))]
             # (one that finds nothing turn after turn has less and less)
             share = max(LEAST / (1 << min(dull[i] // 2, 3)),
                         rate[i] / sum(rate))
             t0, was, mine = time.time(), len(g.covered), part * share
+            before = had_by(g)
             if over[i] >= mine and not took[i] \
                     and t0 > begun + (end - begun) * OWES:
                 # (what it owes from the round before is let go: none is
@@ -702,7 +739,7 @@ def in_turns(g, steps, seconds, paid):
             dull[i] = 0 if got else dull[i] + 1
             total[i] += got
             took[i] += used
-            found[i] = found[i] / 2 + got
+            found[i] = found[i] / 2 + paid_for(before, had_by(g))
             spent[i] = spent[i] / 2 + max(used, 0.05)
         if waits or (len(g.covered), len(g.witnesses)) != had:
             idle = 0
@@ -736,7 +773,8 @@ def run(g, seconds, source=None, context=True):
         c.append(CL.Clear(s, True))
     paid = kept.load(g, s, t, c, source) if source else {}
     steps = [("direct", lambda by: d.turns()), ("follow", s.turns),
-             ("units", t.turn), ("clear", CL.together(g, c))]
+             ("led out", Leads(s)), ("units", t.turn),
+             ("clear", CL.together(g, c))]
     say = None
     if AN.interface(s):
         # (as in answers.requests(): a run it gave records to is that run

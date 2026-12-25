@@ -477,6 +477,7 @@ class Unroll(FL.Follow):
         self.core = []              # the ways gone before that stood against
         #                             what was asked for last, the last first
         self.changed = set()
+        self.floor = 0              # so many inputs are what they are
         self.phantoms = []          # (first status byte, first record byte, n)
         self.st_was = {}            # first status byte -> the status it had
         self.why = "the run ended"
@@ -537,12 +538,13 @@ class Unroll(FL.Follow):
             self.as_given = not over and (
                 self.nres < self.put
                 or self.nres >= self.put + self.puts and not none)
-        elif self.as_given and (over or none):
+        elif self.as_given and (over or none and self.nres >= self.floor):
             # Up to here the inputs were taken as what they are: the
             # run is the witness's, nothing of it is asked for, and it
             # is followed much faster so.  From the first READ without
             # a record on (or where what it was given ends) they are
-            # unknown too.
+            # unknown too; not before what the run is there for was had
+            # (floor: a READ may fail early on and the next ones not).
             self.as_given = False
         return super().given(m, s, x)
 
@@ -1503,12 +1505,28 @@ class Leave(Unroll):
         self.aimed = {}             # decision -> the way gone toward for it
         self.idle = {}              # decision of a loop no way ends -> rounds
         self.stood = {}             # (loop, way in it) -> in_here()
+        self.past = None            # along(): (what it had been given when
+        #                             what is known of the run ended, how
+        #                             many decisions it has from there)
         self.ready = set()          # decisions wanted for which a way that
         #                             can make them go so was gone since
         super().__init__(*a, targets=[(None, None)], **k)
         self.merge = False          # (each decision is steered: Relight)
         self.had, self.why = True, "the run ended"
         self.target, self.tnode = (None, None), self.graph.final
+
+    def along(self, n):
+        """The run was stopped, and what is known of it ends there: that
+        it does not go on so is not said by that (Follow.along).  It is
+        followed on, for as long again without being given anything."""
+        k = len(self.trail)
+        if self.real is not None and k >= len(self.real):
+            self.past, self.real = (self.nres, 2 * k + LEFT), None
+        if self.past is not None and k > self.past[1]:
+            if self.nres == self.past[0]:
+                raise FL.Departed("it asks for nothing more")
+            self.past = self.nres, 2 * k + LEFT
+        super().along(n)
 
     def arms_of(self, n):
         got = self.arms.get(n)
@@ -1759,7 +1777,8 @@ class Leave(Unroll):
         return Unroll.against(self, s)
 
 
-def leave(search, w, f, real, new, log=None, until=None, first=()):
+def leave(search, w, f, real, new, log=None, until=None, first=(),
+          floor=0, goal=None):
     """The run of w (f: as it was given; real: its decisions), which
     does not end, led to its end (Leave): the witness to run, or None.
     new: the outcomes no run has taken; first: those it is to take on
@@ -1767,28 +1786,40 @@ def leave(search, w, f, real, new, log=None, until=None, first=()):
 
     Where the run asks for nothing more in its loop, what it was given
     last may be why (a record that says there are none after it): it is
-    led on from before that record then, or from before the one before."""
+    led on from before that record then, or from before the one before.
+
+    goal: what the run is there for; floor: how many things it had been
+    given when it took that.  An end without it is none (the nearest end
+    of a program is often one before the loop), what it was given up to
+    there is not taken back, and where the run is not led out from where
+    it got to, it is from right after it."""
     f = bare(f)
     if search.static is None:
         return None
     end = time.time() + 3 * search.slow * max(PASS_SECONDS,
                                               search.seconds / 100)
     end = end if until is None else min(end, until - 0.5)
+    whole = f
     for _ in range(BACK + 1):
-        w2, deaf = leave_(search, w, f, real, new, log, end, first)
-        if not deaf:
+        w2, deaf = leave_(search, w, f, real, new, log, end, first, floor,
+                          goal)
+        if w2 is not None:
             return w2
         at = [i for i, r in enumerate(f.results) if r.get("_op") == "file"
               and " READ" in r.get("_cmd", "")
               and str(r.get("status", "00"))[:1] == "0"]
-        if not at:
-            return None
+        if not deaf or not at or at[-1] < floor:
+            break
         f2 = f.clone()
         f2.id, f2.results, f, real = f.id, f.results[:at[-1]], f2, None
-    return None
+    if goal is None or not 0 < floor < len(f.results):
+        return None
+    f = whole.clone()
+    f.id, f.results = whole.id, whole.results[:floor]
+    return leave_(search, w, f, None, new, log, end, (), floor, goal)[0]
 
 
-def leave_(search, w, f, real, new, log, end, first):
+def leave_(search, w, f, real, new, log, end, first, floor=0, goal=None):
     """leave(), with what the run was given as it is: (the witness or
     None, does the run ask for nothing more in its loop?)"""
     g, p, st = search.g, search.p, search.ustats
@@ -1822,6 +1853,7 @@ def leave_(search, w, f, real, new, log, end, first):
                           records=LEFT, seconds=one * part, stmts=stmts,
                           had=had, static=search.static, first=first_,
                           new=new, again=again, on=on)
+                m.floor = floor
             except solve.Unsupported:
                 return None, False
             try:
@@ -1833,6 +1865,9 @@ def leave_(search, w, f, real, new, log, end, first):
             except Exception as e:      # noqa: BLE001
                 m.why = f"{type(e).__name__}: {e}"
             got = m.why == "the run ended" and not m.loops and m.changed
+            if got and goal is not None and not any(
+                    (n, bool(v)) == goal for n, _, v in m.trail):
+                got, m.why = False, "the run ended without what it is for"
             st["led_passes"] += 1
             st["questions"] += m.nq
             if log:
@@ -1848,9 +1883,9 @@ def leave_(search, w, f, real, new, log, end, first):
             if got:
                 return FL.child_of(p, m, given_as(m, f, None),
                                    m.answer()), False
-            if not m.phantoms and m.why != "the run ended":
+            if not m.phantoms and not m.why.startswith("the run ended"):
                 return None, True
-            if m.why == "the run ended" or not m.wants:
+            if m.why.startswith("the run ended") or not m.wants:
                 dead.append(mode)       # (more time gives no more)
         modes = [x for x in modes if x not in dead]
     return None, False

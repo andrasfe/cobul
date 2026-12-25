@@ -370,6 +370,7 @@ class Clear:
                 w2 = child_of(s.p, m, f, new)
                 if w2.key() not in seen:
                     seen.add(w2.key())
+                    w2.goal = key
                     kids.append(w2)
             del m
             if not kids:
