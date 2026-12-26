@@ -1977,8 +1977,16 @@ outcome, and its answer is every record of the sequence at once. The
 run is then followed to its end and the tape is run for real. A pass
 that does not get there says what was in its way, and the ways under
 which that is written are gone toward first in the next passes
-(`unroll.unroll`). Which runs are gone on from for an outcome, and
-which outcomes first: `Search.from_which`, `Search.unrolls` (a way that
+(`unroll.unroll`). A pass that fails is also made again with one of the
+ways it turned left as it was, as the nearest way to one thing may close
+the way to the next. These have a quarter of the time all passes have
+and a second, or a hundredth of the search's time, besides
+(`OTHERS_SHARE`, `OTHERS_LEAST`; where the passes take a few seconds in
+all, that is still more than half of them). The report says how much it
+was. Without the limit there may be two for each pass of the other kind:
+on `tests/programs/BELLHOP.cbl` they took 6.7 of 8.3 seconds, for the
+same outcomes. Which runs are gone on from
+for an outcome, and which outcomes first: `Search.from_which`, `Search.unrolls` (a way that
 many outcomes wait behind, more often). `tests/programs/CONVOY.cbl`
 (fourteen records in order): 11 of 20 outcomes without this, 19 with it
 in three seconds, which is all an input can take. The four harnessed

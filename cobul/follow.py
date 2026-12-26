@@ -1923,7 +1923,8 @@ class Search:
                            led_kept=0, passes=0, questions=0, answers=0,
                            runs=0, kept=0,
                            took=0, choices=0, t_pass=0.0, t_ask=0.0,
-                           t_run=0.0, gates=0, puts=0, put_kept=0)
+                           t_run=0.0, gates=0, puts=0, put_kept=0,
+                           t_all=0.0, others=0, t_other=0.0)
         self.asked_on = {}          # outcome -> runs it was asked on
         self.ugiven = {}            # tape -> (the run as it was given, its trail)
         self.umode = {}             # records there or not -> answers
@@ -4203,6 +4204,9 @@ class Search:
                 f"the outcome, {u['kept']} kept; {u['puts']} times with a "
                 f"record put in before one the run had, {u['put_kept']} "
                 f"kept; {u['t_pass']:.1f} s")
+            log(f"unroll: {u['others']} of the passes were made again with "
+                f"a choice left as it was: {u['t_other']:.1f} of "
+                f"{u['t_all']:.1f} s")
             log(f"unroll: {u['led']} runs that did not end were led out of "
                 f"the loop they stayed in: {u['led_runs']} run, "
                 f"{u['led_kept']} kept; {u['t_led']:.1f} s; "

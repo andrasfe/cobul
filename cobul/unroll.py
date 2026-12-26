@@ -71,9 +71,11 @@ LAPS = 300              # times round a loop when no more records are given
 AGAIN = 40              # times round a loop that is to be left and is not
 FEW_TIMES = 10          # ... on the first passes of leave()
 PASSES = 8              # passes for one gate from one run
-OTHERS = 4              # ... made again, one choice of theirs left as it was
-LETS = 2                # ... and such choices, at most
 GATE_SECONDS = 3.0      # ... and their time, at least
+OTHERS = 4              # a pass that fails made again: one choice of its left
+LETS = 2                # ... as it was each time, two of them at most
+OTHERS_SHARE = 0.25     # ... the part of all passes' time those have, and
+OTHERS_LEAST = 1.0      # ... what they have in any case, at least
 WRITERS = 4             # ways that write what a decision tests, tried for it
 DEEP = 5                # outcomes gone toward in a row, the gate with them
 AGAINST = 2             # ways gone that stood against an outcome, turned
@@ -2081,13 +2083,24 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
     # search's where that is more)
     one = max(PASS_SECONDS, search.seconds / 200)
     most = max(GATE_SECONDS, search.seconds / 100)
+    least = max(OTHERS_LEAST, search.seconds / 100)
+
+    def spare():
+        """(passes made again have a part of the time and no more: an
+        outcome has sixteen of them for each place, and in a program
+        with many open those of the first few would be all that is
+        done.  In a small one all passes take less than a second, and a
+        part of that is nothing: so much they have in any case)"""
+        return st["t_other"] <= OTHERS_SHARE * st["t_all"] + least
+
     while (any(qs) and n_pass - n_other < (passes or PASSES)
-           or others and n_other < 2 * (passes or PASSES)) \
+           or others and n_other < 2 * (passes or PASSES) and spare()) \
             and time.time() < began + most:
         if until is not None and time.time() > until - 0.5:
             break
-        if others and (n_other < n_pass - n_other or not any(qs)
-                       or n_pass - n_other >= (passes or PASSES)):
+        if others and n_other < 2 * (passes or PASSES) and spare() and (
+                n_other < n_pass - n_other or not any(qs)
+                or n_pass - n_other >= (passes or PASSES)):
             there, targets, records, let = others.pop(0)
             n_other += 1
         else:
@@ -2126,7 +2139,14 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
                 search.uwhy.get(
                     "(no record that does not exist was come to)", 0) + 1
         st["questions"] += m.nq
-        st["t_pass"] += time.time() - t0
+        took = time.time() - t0
+        st["t_pass"] += took
+        # (t_pass is what counts for the search's share: some have their
+        # own and take it out again.  t_all is all of it)
+        st["t_all"] += took
+        if let:
+            st["others"] += 1
+            st["t_other"] += took
         st["t_ask"] += m.t_ask
         st["choices"] += len(m.choices)
         if log:

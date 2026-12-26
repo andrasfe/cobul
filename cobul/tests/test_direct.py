@@ -2178,15 +2178,23 @@ def test_runs_that_do_not_end_wait_for_their_turn(tmp_path_factory):
     behind the loop wants a guest in one round and the note in the next:
     a card put in between, that is not made the last one though that is
     the nearest way out of the routine that reads it (unroll()'s others).
+    Such passes have a part of the passes' time and not most of it.
     (Open stays what two guests and the note after them give.)"""
     pytest.importorskip("z3")
-    _, summary = search(
+    import unroll
+    out, summary = search(
         tmp_path_factory, "bellhop", own_program("BELLHOP"),
         method="units", seconds=90, more=(
             "--skip-paragraphs", "^(NEXT-CARD|SEEK-CARD|TAKE-NOTES)$"))
     assert summary["goal_outcomes_possible"] == 44
     assert summary["goal_outcomes_covered"] >= 43
     assert summary["stats"]["real_mismatch"] == 0
+    n, some, every = re.findall(
+        r"unroll: (\d+) of the passes were made again with a choice left as "
+        r"it was: ([\d.]+) of ([\d.]+) s", log_of(out))[-1]
+    # (the last of them began before the part was used up)
+    assert int(n) and float(some) <= unroll.OTHERS_SHARE * float(every) \
+        + unroll.OTHERS_LEAST + 1
 
 
 @pytest.mark.parametrize("slower", [0.05, 0.15])
