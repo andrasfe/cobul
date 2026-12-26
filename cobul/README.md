@@ -2068,6 +2068,14 @@ was given is seen by going through it once with its inputs as they are,
 any of them that are looked at after the last): 23 of 26 outcomes
 without this, 26 with it.
 
+A run that was followed may give dozens of such records to put in, and
+in a large program all the passes of one can take what a turn has for
+them. So each has its first pass, the one toward the way that sets what
+the outcome tests, before any has the rest of its passes; what a turn
+has no time for is kept for the next (`Search.pay`), and what a round
+has no time for is told to the next round (`memory.json`), which makes
+the run again and goes on with them without following it.
+
 Where only the first message is kept, what a late check says is seen by a
 run in which every earlier check found nothing to say. On the run at hand
 the decision reads no input, for an earlier check wrote the item it tests.
@@ -2151,7 +2159,9 @@ search that goes by what a run shows has nothing to go on. Here the
 places of the run that set what the decision tests are found
 (`Static.writers`), each is asked to go the other way with the run up to
 it kept, and the answers are put into one run. That run is gone on from
-while fewer places are in the way or the first of them comes later.
+while fewer places are in the way or the first of them comes later. An
+outcome tried in vain comes after the others the next time; what was
+tried before any run came to its decision does not count once one does.
 `programs/PERMIT.cbl` (sixteen fields), 30 seconds from nothing: 41 of 58
 outcomes without it, 58 with it.
 

@@ -1985,7 +1985,8 @@ def given_as(m, f, put):
 
 
 def unroll(search, w, f, real, target, log=None, until=None, put=None,
-           first=(), only=False, passes=None, step=False, before=()):
+           first=(), only=False, passes=None, step=False, before=(),
+           again=True):
     """The run of w followed toward `target` (decision, way) past its
     records.  Gives the witness to run, or None; search.ustats counts.
 
@@ -1996,6 +1997,7 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
     are given as many records as a first pass gives, and no more (1);
     none at all (2).
     passes: at most so many (PASSES).
+    again: may one that fails be made again, but for a choice of its?
     step: only the ways of `first` are gone toward, and where they are
     all had and the target is not, that is an answer too, if there is
     no other (the witness has `step` set then): one record gives one of
@@ -2091,7 +2093,7 @@ def unroll(search, w, f, real, target, log=None, until=None, put=None,
         with many open those of the first few would be all that is
         done.  In a small one all passes take less than a second, and a
         part of that is nothing: so much they have in any case)"""
-        return st["t_other"] <= OTHERS_SHARE * st["t_all"] + least
+        return again and st["t_other"] <= OTHERS_SHARE * st["t_all"] + least
 
     while (any(qs) and n_pass - n_other < (passes or PASSES)
            or others and n_other < 2 * (passes or PASSES) and spare()) \

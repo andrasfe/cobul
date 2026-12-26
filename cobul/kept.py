@@ -40,6 +40,10 @@ def _rows(c):
     return [[d, way, n] for (d, way), n in sorted(c.items()) if n]
 
 
+def _tuples(x):
+    return tuple(_tuples(y) for y in x) if isinstance(x, list) else x
+
+
 def run_id(w):
     return hashlib.sha1(w.text().encode()).hexdigest()[:16]
 
@@ -220,6 +224,12 @@ def save(g, s, t, c, paid=None):
             by: [[*k, a, n] for (k, a), n in sorted(x.items(), key=repr)]
             for by, x in s.mute_at.items()}, "paid": paid or {},
         **{x.name: _rows(x.failed) for x in c},
+        # (the records a turn had no time to put in: follow.Search.put_in)
+        "owed": [{**_run(w), "unmake": unmake, "puts": [
+            [list(key), put, chain]
+            for key, put, chain in puts if key not in g.covered]}
+            for w, _, _, puts, unmake in s.owed
+            if any(key not in g.covered for key, _, _ in puts)],
         # (runs nearer to an outcome than any witness)
         "nearer": [{"decision": k[0], "way": k[1], "by": x.name, **_run(w)}
                    for x in c for k, (_, w, _) in sorted(x.nearer.items())
@@ -256,6 +266,13 @@ def load(g, s, t, c, source):
     s.mute_at = {by: {((d, way), a and tuple(a)): (n + 1) // 2
                       for d, way, a, n in rows}
                  for by, rows in data.get("mute_at", {}).items()}
+    for r in data.get("owed", ()):
+        puts = [(tuple(key), put, _tuples(chain))
+                for key, put, chain in r["puts"]]
+        if puts:
+            s.owed.append((Witness(r["entry"], r["results"], "owed",
+                                   r["rules"]), None, None, puts,
+                           r["unmake"]))
     by = {x.name: x for x in c}
     for x in c:
         for d, way, n in data.get(x.name, ()):

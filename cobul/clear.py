@@ -64,6 +64,8 @@ class Clear:
         self.name = "context" if by_map else "clear"
         self.got, self.took = 0, 0.0        # see together()
         self.failed = {}        # outcome -> runs it was tried from in vain
+        self.before = set()     # ... those tried when no run came to the
+        #                         decision yet
         self.turns = {}         # outcome -> times it was tried
         self.tried = set()      # (outcome, tape)
         self.nearer = {}        # outcome -> (Way.rank(), the run that is
@@ -185,6 +187,12 @@ class Clear:
         """The outcomes to try, those with fewest failures first"""
         s, g = self.s, self.s.g
         worth = s.wanted()
+        # (what was tried in vain from runs that did not come to the
+        # decision says nothing of the runs that do: the first that comes
+        # to it begins anew)
+        for k in [k for k in self.before if (k[0], not k[1]) in g.covered]:
+            self.before.discard(k)
+            self.failed.pop(k, None)
         had = self.map.had if self.map is not None else ()
         out = [k for k in worth if self.failed.get(k, 0) < FAILS
                and (s.static.writers(k[0]) or k in had)]
@@ -437,6 +445,8 @@ class Clear:
                 self.failed[key] = self.failed.get(key, 0) + 1
             elif got is None:
                 self.failed[key] = FAILS
+            if not got and (key[0], not key[1]) not in self.s.g.covered:
+                self.before.add(key)
             more = more or got is not None
         self.t += time.time() - t0
         return more

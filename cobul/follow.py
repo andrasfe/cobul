@@ -1891,6 +1891,7 @@ class Search:
         #                             (witness, decision, way, run it is from)
         self.end_secs = 0.0         # kid_runs(): time to end such runs
         self.owed = []              # put_in(): what a turn had no time for
+        self.ufirst = set()         # ... and what had its first pass
         self.vain = set()           # what the run followed was asked for and
         #                             no answer took (written())
         self.tests = {}             # decision -> the places it tests
@@ -1924,7 +1925,8 @@ class Search:
                            runs=0, kept=0,
                            took=0, choices=0, t_pass=0.0, t_ask=0.0,
                            t_run=0.0, gates=0, puts=0, put_kept=0,
-                           t_all=0.0, others=0, t_other=0.0)
+                           t_all=0.0, others=0, t_other=0.0,
+                           firsts=0, t_first=0.0)
         self.asked_on = {}          # outcome -> runs it was asked on
         self.ugiven = {}            # tape -> (the run as it was given, its trail)
         self.umode = {}             # records there or not -> answers
@@ -3181,6 +3183,18 @@ class Search:
             if time.time() > until - 1:
                 self.owed += rows[k:]
                 break
+            if f is None:
+                # (of the round before: the run as it was given, and
+                # its decisions, as followed() has them)
+                dg = self.plays([w])[0]
+                if not dg.get("end"):
+                    continue
+                # (the witness it is, if it is one)
+                w.id = next((v.id for v in self.g.witnesses
+                             if v.key() == w.key()), None)
+                f = w.clone()
+                f.id, f.results, f.rules = w.id, as_given(dg), []
+                real = [tuple(x) for x in dg.get("trail", ())]
             self.put_in(w, f, real, puts, until, unmake)
 
     def put_in(self, w, f, real, puts, until, unmake=False):
@@ -3195,7 +3209,14 @@ class Search:
         then to the outcome; what the run was given comes after it, as
         it was.  puts: (outcome, the READ, the arms to go toward).
         unmake: those of unmade(), which know what the record is for:
-        fewer passes each, and a time of their own."""
+        fewer passes each, and a time of their own.
+
+        Each of them has its first pass (the one toward the arms)
+        before any has all its passes: a run may give dozens of them,
+        in a large program all the passes of one take what there is for
+        a turn, and one that gives something often does so at once.
+        What there was no time for is kept, for the next turn and for
+        the next round (kept.py)."""
         import unroll as U
         g, st = self.g, self.ustats
         if not puts:
@@ -3204,6 +3225,24 @@ class Search:
             self.graph = U.Graph(self.p, g.ends)
         log = g.log if os.environ.get("FOLLOW_TRACE") else None
         worth = self.wanted()
+        for key, put, chain in () if unmake else puts:
+            row = w.key(), key, put, chain
+            if time.time() > until - 1 or st["t_pass"] + st["t_run"] \
+                    > U_SHARE * self.own_time() + 1:
+                break
+            if key in g.covered or row in self.udone or row in self.ufirst \
+                    or key[0] not in self.graph.test:
+                continue
+            self.ufirst.add(row)
+            t0 = time.time()
+            w2 = U.unroll(self, w, f, real, key, log, until, put, [chain],
+                          only=PUT_ONLY, passes=1, again=False)
+            if w2 is not None:
+                self.tell(key, "put_ran")
+            if self.ran_past(w, key, put, w2, log):
+                self.tell(key, "put_took")
+            st["firsts"] += 1
+            st["t_first"] += time.time() - t0
         for i, (key, put, chain) in enumerate(puts):
             # (of the time that runs followed past their records have;
             # more of it for what a part of the program waits behind)
@@ -4207,6 +4246,9 @@ class Search:
             log(f"unroll: {u['others']} of the passes were made again with "
                 f"a choice left as it was: {u['t_other']:.1f} of "
                 f"{u['t_all']:.1f} s")
+            log(f"unroll: {u['firsts']} times only the first pass with a "
+                f"record put in was made, before the others: "
+                f"{u['t_first']:.1f} s")
             log(f"unroll: {u['led']} runs that did not end were led out of "
                 f"the loop they stayed in: {u['led_runs']} run, "
                 f"{u['led_kept']} kept; {u['t_led']:.1f} s; "

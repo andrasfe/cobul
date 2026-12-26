@@ -2221,6 +2221,127 @@ def test_where_runs_take_longer_as_much_is_found(
     assert summary["stats"]["real_mismatch"] == 0
 
 
+def a_put_in(monkeypatch, a_pass=0.0):
+    """(a search that puts records in, and the passes it asks for)"""
+    import types
+
+    import unroll
+    NS, calls = types.SimpleNamespace, []
+    st = dict(t_pass=0.0, t_run=0.0, t_unmade=0.0, gates=0, puts=0,
+              firsts=0, t_first=0.0)
+
+    def vain(search, w, f, real, x, log, until, put, first, only=False,
+             passes=None, step=False, again=True):
+        calls.append((x[0], put, first[0], passes, again))
+        time.sleep(a_pass)
+        st["t_pass"] += (passes or 8) * 0.2
+    monkeypatch.setattr(unroll, "unroll", vain)
+    s = NS(g=NS(covered={(4, True)}, ends=()), ustats=st, owed=[],
+           graph=NS(test=dict.fromkeys(range(1, 9))), udone=set(),
+           ufirst=set(), unput={}, wanted=lambda: {}, tell=lambda *a: None,
+           own_time=lambda: 10.0, ran_past=lambda *a: False)
+    return s, calls
+
+
+def test_each_record_to_put_in_has_its_first_pass_before_any_has_all(
+        monkeypatch):
+    """A run that was followed may give dozens of records to put in, and
+    where all the passes of one take what there is for a turn, the one
+    that would have given something at once is never tried: each has
+    its first pass first, and what the time ends is kept for later."""
+    import types
+
+    import follow
+    S, w = follow.Search, types.SimpleNamespace(key=lambda: "w", id=1)
+    s, calls = a_put_in(monkeypatch)
+    arms = ((7, True), (8, False))
+    puts = [((d, True), 20 + d, arms) for d in range(1, 7)]
+    s.put_in = lambda *a: S.put_in(s, *a)
+    S.put_in(s, w, "f", [], puts, time.time() + 9)
+    # (its part of the time is 0.3 of 10 s and a second: five first
+    # passes of 0.2 s, not of what was taken; then two with all their
+    # passes of 1.6 s; the rest is owed)
+    first = [(d, 20 + d, arms, 1, False) for d in (1, 2, 3, 5, 6)]
+    assert calls == first + [(d, 20 + d, arms, None, True) for d in (1, 2)]
+    assert s.owed == [(w, "f", [], puts[2:], False)]
+    # (the next turn goes on with those, and makes no first pass again)
+    del calls[:]
+    s.own_time = lambda: 30.0
+    S.pay(s, time.time() + 9)
+    assert calls == [(d, 20 + d, arms, None, True) for d in (3, 5, 6)]
+    assert not s.owed
+    # (those that know what the record is for have few passes as it is)
+    del calls[:]
+    S.put_in(s, w, "f", [], [((7, True), 3, arms)], time.time() + 9, True)
+    assert [c[3:] for c in calls] == [(follow.UNMADE_PASSES, True)]
+
+
+def test_the_next_round_is_told_what_records_were_not_put_in(
+        tmp_path, monkeypatch):
+    """Where following one run is all a round has time for, what that
+    run says is to be put in would be lost with it."""
+    import types
+
+    import follow
+    import kept
+    from witgen import Witness
+    NS = types.SimpleNamespace
+
+    def parts(covered=()):
+        g = NS(witnesses=[], program="P", table=NS(decisions=[0] * 9),
+               said=[], runs=None, covered=set(covered), out=tmp_path,
+               log=lambda x: None)
+        s = NS(gone_on={}, before={}, mute={}, mute_at={}, owed=[])
+        c = [NS(name="clear", failed={}, nearer={}, map=None)]
+        return g, s, NS(fail={}, tried={}), c
+    arms = ((7, True), (8, False))
+    w = Witness(None, [{"status": "00"}, {"status": "10"}], "", [])
+    g, s, t, c = parts([(4, True)])
+    s.owed = [(w, "f", ["real"], [((3, True), 1, arms), ((4, True), 0, arms)],
+               False), (w, "f", ["real"], [((4, True), 0, ())], True)]
+    kept.save(g, s, t, c)
+    g, s, t, c = parts()
+    kept.load(g, s, t, c, tmp_path / "witnesses.jsonl")
+    # (not what was taken since)
+    [(w2, f, real, puts, unmake)] = s.owed
+    assert w2.key() == w.key() and f is None and not unmake
+    assert puts == [((3, True), 1, arms)]
+    # (the run is as followed() gives it: made, not followed again)
+    s2, calls = a_put_in(monkeypatch)
+    s2.owed, s2.g.witnesses = s.owed, [NS(key=w.key, id=7)]
+    s2.plays = lambda ws: [{"end": True, "trail": [[3, False]],
+                            "externals": []}]
+    seen = []
+    s2.put_in = lambda w, f, real, puts, until, unmake: seen.append(
+        (w.id, f.id, f.results, f.rules, real, puts, unmake))
+    monkeypatch.setattr(follow, "as_given", lambda dg: ["as given"])
+    follow.Search.pay(s2, time.time() + 9)
+    assert seen == [(7, 7, ["as given"], [], [(3, False)], puts, False)]
+
+
+def test_a_try_from_runs_that_did_not_come_there_is_no_failure_later():
+    """What is in the way of an outcome is cleared from the run nearest to
+    it.  Tried in vain before any run came to its decision, it is not put
+    behind the others once one does."""
+    import types
+
+    import clear
+    NS = types.SimpleNamespace
+    g = NS(covered=set(), witnesses=[None])
+    worth = {(5, False): 8, (6, False): 6}
+    cl = clear.Clear(NS(wanted=lambda: worth, g=g, told={}, map=None,
+                        static=NS(writers=lambda n: [(1, True)])))
+    cl.go = lambda key, until: False
+    cl.turn(float("inf"))
+    assert cl.keys() == [(5, False), (6, False)]
+    g.covered.add((6, True))
+    assert cl.keys() == [(6, False), (5, False)]
+    # (one that fails from there is a failure)
+    cl.turn(float("inf"))
+    assert cl.failed == {(5, False): 2, (6, False): 1}
+    assert cl.keys() == [(6, False), (5, False)]
+
+
 def test_what_was_copied_is_set_before_it_was_copied(tmp_path_factory):
     """programs/CLOAKS.cbl looks, after its loop, at a coat as it was
     when it was hung up; the coat itself is cleared by then.  What the
