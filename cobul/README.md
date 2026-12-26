@@ -2028,9 +2028,9 @@ Behind a gate there is often a row of decisions, each on a field of its own.
 A run for each of them shows one outcome at a time. `Direct.together` makes
 one run with the input that up to 64 of them ask for; where one of them sends
 the run another way, those left are asked for once more in one run, or half of
-them in each if the run had none. A generated program with 990 such fields
-behind its gate: 1,515 of 2,264 outcomes in 560 seconds without it, 2,262 in
-300 with it. `tests/programs/CUSTOMS.cbl` is a small one of the kind.
+them in each if the run had none. On a generated program with 990 such fields
+behind its gate, 300 seconds gave 1,271 of 2,264 outcomes without it and 2,263
+with it. `tests/programs/CUSTOMS.cbl` is a small one of the kind.
 
 An outcome is worth what waits behind it, also where a flag is between: what
 sets the flag is worth its share of what waits for the flag, in every search

@@ -48,6 +48,16 @@ def search(tmp_path_factory, name, source, includes=(), method="direct",
     return out, json.loads((out / "report.txt.json").read_text())
 
 
+def one_at_a_time(*a, **k):
+    """search(), with no run that is changed for many decisions at once
+    (Direct.together): for tests that look at how one of them was had,
+    which such a run would often be first with"""
+    import direct
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(direct, "JOIN_MIN", 1 << 30)
+        return search(*a, **k)
+
+
 def log_of(out):
     return (out / "logs" / "witgen.log").read_text(encoding="utf-8")
 
@@ -95,7 +105,7 @@ def test_what_is_left_is_said_with_its_reason(tabfill):
 
 @pytest.fixture(scope="module")
 def oneread(tmp_path_factory):
-    return search(tmp_path_factory, "oneread", own_program("ONEREAD"))
+    return one_at_a_time(tmp_path_factory, "oneread", own_program("ONEREAD"))
 
 
 def test_one_routine_that_reads_for_all(oneread):
@@ -126,7 +136,8 @@ def test_a_record_looked_at_ahead_and_held(tmp_path_factory):
     thing read before the test is the record held.  Which read it is the
     runs tell (a value put there changes how the decision comes out),
     and each of the three steps goes on only when its record says so."""
-    out, summary = search(tmp_path_factory, "ahead", own_program("AHEAD"))
+    out, summary = one_at_a_time(tmp_path_factory, "ahead",
+                                 own_program("AHEAD"))
     assert summary["outcomes_possible"] == 30
     assert summary["outcomes_covered"] == 30
     made = [w for w in witnesses(out) if "read 1 before" in w["origin"]]
@@ -418,7 +429,8 @@ def test_items_set_by_name_from_the_input(tmp_path_factory):
     = 'EAST' AND P-COUNT = 3 two of them, without making the first into
     the second.  P-DEBUG is given a fixed value under WHEN 'DEBUG' IF
     IN-TEXT = 'ON': the record has to say both."""
-    out, summary = search(tmp_path_factory, "byname", own_program("BYNAME"))
+    out, summary = one_at_a_time(tmp_path_factory, "byname",
+                                 own_program("BYNAME"))
     assert summary["outcomes_covered"] == summary["outcomes_possible"]
     # several WHENs of the routine's EVALUATE are taken by one run that
     # has a record for each
@@ -2177,6 +2189,30 @@ def test_runs_that_do_not_end_wait_for_their_turn(tmp_path_factory):
     assert summary["stats"]["real_mismatch"] == 0
 
 
+@pytest.mark.parametrize("slower", [0.05, 0.15])
+def test_where_runs_take_longer_as_much_is_found(
+        slower, tmp_path_factory, monkeypatch):
+    """programs/BELLHOP.cbl where every batch of runs takes a little
+    longer, as with a larger program.  The record that opens what is
+    behind the loop is put in at the second place that is tried: a turn
+    has to be long enough for that, or what it cuts off has to be gone on
+    with in the next (Search.unrolls)."""
+    pytest.importorskip("z3")
+    import direct
+    plays = direct.Direct.plays
+
+    def slow(self, *a, **k):
+        time.sleep(slower)
+        return plays(self, *a, **k)
+    monkeypatch.setattr(direct.Direct, "plays", slow)
+    _, summary = search(
+        tmp_path_factory, "bellhop", own_program("BELLHOP"),
+        method="units", seconds=90, more=(
+            "--skip-paragraphs", "^(NEXT-CARD|SEEK-CARD|TAKE-NOTES)$"))
+    assert summary["goal_outcomes_covered"] >= 43
+    assert summary["stats"]["real_mismatch"] == 0
+
+
 def test_what_was_copied_is_set_before_it_was_copied(tmp_path_factory):
     """programs/CLOAKS.cbl looks, after its loop, at a coat as it was
     when it was hung up; the coat itself is cleared by then.  What the
@@ -2591,9 +2627,11 @@ def test_a_place_with_many_arrivals_is_found_at_once(tmp_path, monkeypatch):
             made.append((n[0], sum(map(len, self.places.values())),
                          len(self.g.witnesses)))
     monkeypatch.setattr(units.Tables, "next", next_)
+    # (the run with the input of many decisions is a long one here, and
+    # to follow it takes seven seconds before this search has its turn)
     witgen.main(["--source", str(own_program("TILLROLL")), "--method",
                  "units", "--solvers", "0", "--threads", "2", "--seconds",
-                 "12", "--out", str(tmp_path / "out")])
+                 "25", "--out", str(tmp_path / "out")])
     assert made and any(rows > 3 * n for _, rows, n in made), made
     assert all(keys <= 3 * n + 3 for keys, _, n in made), made
 
